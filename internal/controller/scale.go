@@ -19,14 +19,17 @@ package controller
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
@@ -128,6 +131,24 @@ func (r *EtcdQuorumReconciler) membershipDrift(ctx context.Context, q *quorumv1a
 func (r *EtcdQuorumReconciler) reconcileMembership(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
 	placements []memberPlacement) error {
 
+	// Guard against stale snapshots: a spec change (e.g. a flip-back)
+	// queued behind this reconcile must not be fought by membership
+	// mutations computed from the old spec — a stale grow would re-add
+	// members a fresh shrink just removed, orphaning projections. Re-read
+	// and compare generations; the next reconcile re-classifies.
+	var live quorumv1alpha1.EtcdQuorum
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+		return err
+	}
+	logf.FromContext(ctx).Info("membership phase",
+		"snapshotGeneration", q.Generation, "snapshotMembers", q.Spec.Members,
+		"snapshotDataPlanes", len(q.Spec.DataPlanes),
+		"liveGeneration", live.Generation, "liveMembers", live.Spec.Members,
+		"liveDataPlanes", len(live.Spec.DataPlanes), "placements", len(placements))
+	if live.Generation != q.Generation {
+		return nil
+	}
+
 	cli, err := r.quorumClient(ctx, q)
 	if err != nil {
 		return err
@@ -180,6 +201,18 @@ func (r *EtcdQuorumReconciler) growMember(ctx context.Context, q *quorumv1alpha1
 	cli *clientv3.Client, p memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
 	member := memberName(p.Quorum, p.DataPlane)
+
+	// Stale data from a previous membership makes the joiner resume a
+	// dead member ID and never start (etcd ignores the --initial-* flags
+	// whenever a data dir exists) — wipe it before the pod starts. A
+	// started learner is already catching up on live data: skip it.
+	if started := learnerID != 0 && findMemberByID(ml.Members, learnerID) != nil &&
+		findMemberByID(ml.Members, learnerID).Name != ""; !started {
+		if err := r.cleanMemberData(ctx, q, dataPlaneRef(q.Spec.DataPlanes, p.DataPlane), p); err != nil {
+			return fmt.Errorf("cleaning stale data for %s: %w", member, err)
+		}
+	}
+
 	if learnerID == 0 {
 		cctx, cancel := etcdCallCtx(ctx)
 		resp, err := cli.MemberAddAsLearner(cctx, []string{memberPeerURL(p)})
@@ -266,13 +299,18 @@ func (r *EtcdQuorumReconciler) shrinkMember(ctx context.Context, q *quorumv1alph
 	}
 	r.record(q, "Normal", "MemberRemoved", fmt.Sprintf("Member %s removed from the quorum", name))
 
-	// Delete the data plane's projection. Members being shrunk away are
-	// started voters, so their name identifies the data plane; the
-	// kubeconfig ref comes from the quorum's known history (the plane is
-	// already gone from spec). Orphan learners with no name have no pod
-	// worth cleaning.
+	// Delete the data plane's projection. Started members identify their
+	// plane by name; unstarted learners (mid-growth flip-backs) are
+	// nameless and attribute via the remembered peer URLs (ADR-0019).
+	// The kubeconfig ref comes from the quorum's known history — the
+	// plane is already gone from spec.
+	dpName := ""
 	if m.Name != "" {
-		dpName := strings.TrimPrefix(m.Name, q.Name+"-")
+		dpName = strings.TrimPrefix(m.Name, q.Name+"-")
+	} else if km := knownMemberByPeerURLs(q, m.PeerURLs); km != nil {
+		dpName = km.DataPlane
+	}
+	if dpName != "" {
 		if dp, ok := resolveDataPlaneRef(q, dpName); ok {
 			if remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp); err == nil {
 				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
@@ -349,6 +387,90 @@ func currentLeader(ctx context.Context, cli *clientv3.Client, endpoints []string
 		}
 	}
 	return 0, fmt.Errorf("no leader found")
+}
+
+// cleanMemberData wipes a joining member's stale hostPath data on its
+// node via a short-lived busybox pod (ADR-0019). Data left behind by a
+// removed membership makes a rejoining etcd resume a dead member ID and
+// never start. The cleaner runs as root against a hostPath mount of the
+// data parent; production hardening (dedicated node class, scoped
+// hostPath, or agent-side cleanup) is a recorded follow-up.
+func (r *EtcdQuorumReconciler) cleanMemberData(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	dp quorumv1alpha1.DataPlaneRef, p memberPlacement) error {
+
+	remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+	if err != nil {
+		return err
+	}
+	if err := ensureNamespace(ctx, remote, q.Name, dp.Name); err != nil {
+		return err
+	}
+
+	member := memberName(q.Name, p.DataPlane)
+	dataDir := memberDataDir(q.Name, member)
+	hostPathType := corev1.HostPathDirectoryOrCreate
+	runAsRoot := int64(0)
+	cleaner := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: member + "-clean", Namespace: q.Name},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			NodeSelector:  map[string]string{"kubernetes.io/hostname": p.NodeName},
+			Tolerations: []corev1.Toleration{{
+				Key:      "node-role.kubernetes.io/control-plane",
+				Operator: corev1.TolerationOpExists,
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{
+						Path: filepath.Dir(dataDir), Type: &hostPathType,
+					},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name:    "clean",
+				Image:   "docker.io/library/busybox:1.36",
+				Command: []string{"sh", "-c", fmt.Sprintf("rm -rf /hostdata/%s && echo cleaned", member)},
+				VolumeMounts: []corev1.VolumeMount{{
+					Name: "data", MountPath: "/hostdata",
+				}},
+				SecurityContext: &corev1.SecurityContext{RunAsUser: &runAsRoot},
+			}},
+		},
+	}
+
+	key := client.ObjectKeyFromObject(cleaner)
+	var existing corev1.Pod
+	if err := remote.Get(ctx, key, &existing); err == nil {
+		if err := remote.Delete(ctx, &existing); err != nil {
+			return fmt.Errorf("deleting previous cleaner pod: %w", err)
+		}
+	}
+	if err := remote.Create(ctx, cleaner); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("creating cleaner pod: %w", err)
+		}
+	}
+
+	deadline := time.Now().Add(120 * time.Second)
+	for time.Now().Before(deadline) {
+		cctx, cancel := etcdCallCtx(ctx)
+		var pod corev1.Pod
+		err := remote.Get(cctx, key, &pod)
+		cancel()
+		if err == nil {
+			switch pod.Status.Phase {
+			case corev1.PodSucceeded:
+				_ = remote.Delete(ctx, &pod)
+				return nil
+			case corev1.PodFailed:
+				return fmt.Errorf("cleaner pod for %s failed", member)
+			}
+		}
+		time.Sleep(scaleGateInterval)
+	}
+	return fmt.Errorf("cleaner pod for %s did not complete in time", member)
 }
 
 func findMemberByID(members []*etcdserverpb.Member, id uint64) *etcdserverpb.Member {

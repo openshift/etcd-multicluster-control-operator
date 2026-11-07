@@ -53,6 +53,10 @@ const (
 // (ADR-0014), health aggregation, and controlled updates (ADR-0017).
 type EtcdQuorumReconciler struct {
 	client.Client
+	// APIReader bypasses the informer cache for freshest-truth reads —
+	// the membership generation guard must not compare a stale snapshot
+	// against an equally stale cache (ADR-0019).
+	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
@@ -105,6 +109,9 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		log.Error(err, "Failed to resolve data-plane placements")
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	if err := r.rememberMembers(ctx, &quorum, placements); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// PKI: per-quorum CA + per-member serving certs (node-IP SANs) +
@@ -356,6 +363,9 @@ func (r *EtcdQuorumReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache()
+	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&quorumv1alpha1.EtcdQuorum{}).

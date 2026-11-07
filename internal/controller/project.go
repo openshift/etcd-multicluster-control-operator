@@ -84,22 +84,8 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 		return err
 	}
 
-	// Per-quorum namespace on the member cluster (ADR-0009). A namespace
-	// still terminating (a just-deleted quorum's cleanup) must finish
-	// before content can be projected into its replacement — surface a
-	// retryable error instead of racing the deletion.
-	var ns corev1.Namespace
-	if err := remote.Get(ctx, client.ObjectKey{Name: q.Name}, &ns); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("reading namespace %s on %s: %w", q.Name, dp.Name, err)
-		}
-		if err := remote.Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: q.Name},
-		}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("creating namespace %s on %s: %w", q.Name, dp.Name, err)
-		}
-	} else if !ns.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("namespace %s on %s is still terminating", q.Name, dp.Name)
+	if err := ensureNamespace(ctx, remote, q.Name, dp.Name); err != nil {
+		return err
 	}
 
 	// PKI copies (renewals re-propagate via the source hash).
@@ -130,6 +116,7 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 			AdvertisedAddress:   placement.NodeIP,
 			ClientPort:          memberClientPort,
 			PeerPort:            memberPeerPort,
+			DataDir:             memberDataDir(q.Name, member),
 			InitialClusterToken: q.Name,
 			InitialClusterState: clusterState,
 			InitialCluster:      initialCluster,
@@ -154,6 +141,7 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 	desired.Spec.Image = existing.Spec.Image
 	desired.Spec.InitialCluster = existing.Spec.InitialCluster
 	desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
+	desired.Spec.DataDir = existing.Spec.DataDir
 	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		existing.Spec = desired.Spec
 		if err := remote.Update(ctx, &existing); err != nil {
@@ -210,6 +198,30 @@ func keysAsBytes(keys []string) []byte {
 		b = append(b, []byte(k)...)
 	}
 	return b
+}
+
+// ensureNamespace guarantees the per-quorum namespace on a member
+// cluster (ADR-0009). A namespace still terminating (a just-deleted
+// quorum's cleanup) must finish before content can be projected into
+// its replacement — surface a retryable error instead of racing the
+// deletion.
+func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane string) error {
+	var ns corev1.Namespace
+	if err := remote.Get(ctx, client.ObjectKey{Name: name}, &ns); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reading namespace %s on %s: %w", name, dataPlane, err)
+		}
+		if err := remote.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+		}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("creating namespace %s on %s: %w", name, dataPlane, err)
+		}
+		return nil
+	}
+	if !ns.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("namespace %s on %s is still terminating", name, dataPlane)
+	}
+	return nil
 }
 
 // cleanupDataplanes removes the per-quorum namespace (and with it the

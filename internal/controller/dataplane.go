@@ -70,7 +70,63 @@ func (r *EtcdQuorumReconciler) rememberDataPlanes(ctx context.Context, q *quorum
 	return r.Status().Update(ctx, q)
 }
 
-// resolveDataPlaneRef finds the kubeconfig reference for a data plane by
+// rememberMembers persists where each member is placed (name, data
+// plane, peer URL). Unstarted learners are nameless in etcd's member
+// list, so the peer URL is the attribution key for their cleanup
+// (ADR-0019).
+func (r *EtcdQuorumReconciler) rememberMembers(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	placements []memberPlacement) error {
+	known := append([]quorumv1alpha1.KnownMember{}, q.Status.KnownMembers...)
+	changed := false
+	for _, p := range placements {
+		km := quorumv1alpha1.KnownMember{
+			MemberName: memberName(p.Quorum, p.DataPlane),
+			DataPlane:  p.DataPlane,
+			PeerURL:    memberPeerURL(p),
+		}
+		found := false
+		for i := range known {
+			if known[i].MemberName == km.MemberName {
+				if known[i] != km {
+					known[i] = km // placement may have moved nodes
+					changed = true
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			known = append(known, km)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	q.Status.KnownMembers = known
+	return r.Status().Update(ctx, q)
+}
+
+// knownMemberByPeerURLs attributes a (possibly unstarted) etcd member to
+// its data plane via the remembered peer URLs.
+func knownMemberByPeerURLs(q *quorumv1alpha1.EtcdQuorum, peerURLs []string) *quorumv1alpha1.KnownMember {
+	for i := range q.Status.KnownMembers {
+		for _, u := range peerURLs {
+			if q.Status.KnownMembers[i].PeerURL == u {
+				return &q.Status.KnownMembers[i]
+			}
+		}
+	}
+	return nil
+}
+
+// memberDataDir is the member's hostPath data location — set explicitly
+// on projected QuorumMembers and shared with the stale-data cleaner
+// (ADR-0019).
+func memberDataDir(quorum, member string) string {
+	return fmt.Sprintf("/var/lib/etcd-quorum/%s/%s", quorum, member)
+}
+
 // name — current spec first, then the quorum's known history.
 func resolveDataPlaneRef(q *quorumv1alpha1.EtcdQuorum, name string) (quorumv1alpha1.DataPlaneRef, bool) {
 	for _, dp := range q.Spec.DataPlanes {

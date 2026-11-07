@@ -220,6 +220,28 @@ spec:
                   - name
                   type: object
                 type: array
+              knownMembers:
+                description: |-
+                  knownMembers records where each member was placed, so removal —
+                  including unstarted learners, which etcd lists namelessly — can
+                  attribute members to their data planes for projection cleanup
+                  (ADR-0019).
+                items:
+                  description: KnownMember maps a member identity to its placement.
+                  properties:
+                    dataPlane:
+                      description: dataPlane is the data plane hosting the member.
+                      type: string
+                    memberName:
+                      description: memberName is the etcd member name (<quorum>-<dataPlane>).
+                      type: string
+                    peerURL:
+                      description: |-
+                        peerURL is the member's advertised peer URL — the only identity an
+                        unstarted learner has.
+                      type: string
+                  type: object
+                type: array
               members:
                 description: |-
                   members is the observed per-member state, aggregated from the data

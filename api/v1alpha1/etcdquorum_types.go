@@ -60,6 +60,22 @@ type DataPlaneRef struct {
 	KubeconfigSecret KubeconfigSecretRef `json:"kubeconfigSecret"`
 }
 
+// KnownMember maps a member identity to its placement.
+type KnownMember struct {
+	// memberName is the etcd member name (<quorum>-<dataPlane>).
+	// +optional
+	MemberName string `json:"memberName,omitempty"`
+
+	// dataPlane is the data plane hosting the member.
+	// +optional
+	DataPlane string `json:"dataPlane,omitempty"`
+
+	// peerURL is the member's advertised peer URL — the only identity an
+	// unstarted learner has.
+	// +optional
+	PeerURL string `json:"peerURL,omitempty"`
+}
+
 // KubeconfigSecretRef locates a kubeconfig Secret.
 type KubeconfigSecretRef struct {
 	// name of the Secret in this namespace.
@@ -98,6 +114,13 @@ type EtcdQuorumStatus struct {
 	// resolved from here (ADR-0019).
 	// +optional
 	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
+
+	// knownMembers records where each member was placed, so removal —
+	// including unstarted learners, which etcd lists namelessly — can
+	// attribute members to their data planes for projection cleanup
+	// (ADR-0019).
+	// +optional
+	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
 
 	// endpoints are the member client URLs (https://<nodeIP>:12379).
 	// +optional
