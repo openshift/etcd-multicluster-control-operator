@@ -18,9 +18,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -132,6 +135,65 @@ func certificateReady(cert *certmanagerv1.Certificate) bool {
 		}
 	}
 	return false
+}
+
+// cleanupPKI removes the quorum's PKI explicitly: Certificates and
+// Issuers first, then — only once they are actually gone — the issued
+// Secrets. The ordering matters: deleting a target Secret wakes
+// cert-manager, which re-issues it for as long as the Certificate still
+// exists (it holds a finalizer through its own deletion), and cert-manager
+// deliberately leaves issued Secrets behind otherwise.
+func (r *EtcdQuorumReconciler) cleanupPKI(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+	issuers := []client.Object{
+		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
+		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
+	}
+	certs := []client.Object{
+		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
+		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
+	}
+	for _, dp := range q.Spec.DataPlanes {
+		certs = append(certs, &certmanagerv1.Certificate{
+			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
+		})
+	}
+	for _, obj := range append(issuers, certs...) {
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("deleting %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
+		}
+	}
+
+	// Wait out cert-manager's finalizer so it cannot re-issue the Secrets.
+	deadline := time.Now().Add(90 * time.Second)
+	for _, obj := range certs {
+		key := client.ObjectKeyFromObject(obj)
+		var probe certmanagerv1.Certificate
+		for {
+			err := r.Get(ctx, key, &probe)
+			if apierrors.IsNotFound(err) {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("reading %s during cleanup: %w", obj.GetName(), err)
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out waiting for certificate %s to be deleted", obj.GetName())
+			}
+			time.Sleep(2 * time.Second)
+		}
+	}
+
+	secrets := []string{q.Name + "-ca-tls", clientSecretName(q.Name)}
+	for _, dp := range q.Spec.DataPlanes {
+		secrets = append(secrets, memberName(q.Name, dp.Name)+"-tls")
+	}
+	for _, name := range secrets {
+		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace}}
+		if err := r.Delete(ctx, s); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("deleting secret %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func (r *EtcdQuorumReconciler) ensureIssuer(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,

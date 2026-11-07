@@ -61,8 +61,8 @@ type EtcdQuorumReconciler struct {
 // +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 // Reconcile moves the fleet toward the desired quorum, phase-gated:
 // validate → data-plane reachability → PKI → (projection → health →
@@ -269,8 +269,14 @@ func (r *EtcdQuorumReconciler) ensureFinalizer(ctx context.Context, q *quorumv1a
 }
 
 func (r *EtcdQuorumReconciler) finalize(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
-	// M6 lands data-plane cleanup here; local PKI is ownerRef'd (auto GC).
+	// Data-plane projection first, then local PKI (cert-manager leaves
+	// issued Secrets behind when Certificates are deleted, and would
+	// re-issue them while a Certificate still exists — so delete the
+	// Certificates/Issuers before the Secrets).
 	if err := r.cleanupDataplanes(ctx, q); err != nil {
+		return err
+	}
+	if err := r.cleanupPKI(ctx, q); err != nil {
 		return err
 	}
 	if containsString(q.Finalizers, finalizerName) {
