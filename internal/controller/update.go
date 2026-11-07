@@ -1,0 +1,200 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+)
+
+const (
+	updateGateTimeout  = 180 * time.Second // per member
+	updateGateInterval = 5 * time.Second
+)
+
+// rollUpdate moves the quorum to spec.image one member at a time,
+// leader last, with a quorum-health gate between steps (ADR-0017).
+// Membership is never mutated: the gate fails if the member list changes.
+func (r *EtcdQuorumReconciler) rollUpdate(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	placements []memberPlacement) error {
+
+	cli, err := r.quorumClient(ctx, q)
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+
+	// Invariance baseline: the member set must be identical before,
+	// during, and after the roll.
+	baseline, err := memberIDs(ctx, cli)
+	if err != nil {
+		return err
+	}
+
+	// Leader last.
+	leaderEp, err := leaderEndpoint(ctx, cli, q.Status.Endpoints)
+	if err != nil {
+		return fmt.Errorf("finding leader: %w", err)
+	}
+	order := make([]memberPlacement, 0, len(placements))
+	for _, p := range placements {
+		if memberEndpoint(p) != leaderEp {
+			order = append(order, p)
+		}
+	}
+	for _, p := range placements {
+		if memberEndpoint(p) == leaderEp {
+			order = append(order, p)
+		}
+	}
+
+	targetVersion := imageVersion(q.Spec.Image)
+	for _, p := range order {
+		member := memberName(q.Name, p.DataPlane)
+		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace,
+			dataPlaneRef(q.Spec.DataPlanes, p.DataPlane))
+		if err != nil {
+			return err
+		}
+		var qm memberv1alpha1.QuorumMember
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
+			return fmt.Errorf("reading QuorumMember %s: %w", member, err)
+		}
+		if qm.Spec.Image == q.Spec.Image {
+			continue // already on the target
+		}
+		qm.Spec.Image = q.Spec.Image
+		if err := remote.Update(ctx, &qm); err != nil {
+			return fmt.Errorf("patching QuorumMember %s to %s: %w", member, q.Spec.Image, err)
+		}
+		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
+
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, targetVersion); err != nil {
+			return fmt.Errorf("health gate failed for %s: %w", member, err)
+		}
+		r.record(q, "Normal", "MemberUpdated", fmt.Sprintf("Member %s is healthy on %s", member, q.Spec.Image))
+	}
+	return nil
+}
+
+// gateMember waits until the rolled member is back and the quorum is
+// healthy again: pod ready on the new image, all endpoints answering, a
+// leader present, the member list unchanged, and the rolled member
+// reporting the target etcd version.
+func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	cli *clientv3.Client, remote client.Client, p memberPlacement,
+	baseline []uint64, targetVersion string) error {
+
+	member := memberName(q.Name, p.DataPlane)
+	ep := memberEndpoint(p)
+	deadline := time.Now().Add(updateGateTimeout)
+
+	for time.Now().Before(deadline) {
+		// QuorumMember status on the data plane.
+		var qm memberv1alpha1.QuorumMember
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil ||
+			!qm.Status.Ready || qm.Status.Image != q.Spec.Image {
+			time.Sleep(updateGateInterval)
+			continue
+		}
+
+		// Quorum health, membership invariance, and target version.
+		snap, err := r.probeHealth(ctx, q, q.Spec.Members)
+		ids, idErr := memberIDs(ctx, cli)
+		if err == nil && snap.Healthy && idErr == nil && idsEqual(ids, baseline) &&
+			(targetVersion == "" || snap.versionFor(ep) == targetVersion) {
+			return nil
+		}
+		time.Sleep(updateGateInterval)
+	}
+	return fmt.Errorf("member %s did not become healthy on %s within %s",
+		member, q.Spec.Image, updateGateTimeout)
+}
+
+func memberIDs(ctx context.Context, cli *clientv3.Client) ([]uint64, error) {
+	ml, err := cli.MemberList(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing members: %w", err)
+	}
+	ids := make([]uint64, 0, len(ml.Members))
+	for _, m := range ml.Members {
+		ids = append(ids, uint64(m.ID))
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+// leaderEndpoint returns the current leader's first client URL ("" when
+// no leader is found — the roll then proceeds in placement order).
+func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []string) (string, error) {
+	for _, ep := range endpoints {
+		st, err := cli.Status(ctx, ep)
+		if err != nil || st.Leader == 0 {
+			continue
+		}
+		ml, err := cli.MemberList(ctx)
+		if err != nil {
+			continue
+		}
+		for _, m := range ml.Members {
+			if m.ID == st.Leader && len(m.ClientURLs) > 0 {
+				return m.ClientURLs[0], nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func memberEndpoint(p memberPlacement) string {
+	return fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort)
+}
+
+func idsEqual(a, b []uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// imageVersion extracts the etcd version from an operand image tag
+// (kind-registry:5000/etcd-member:v3.6.16 -> "3.6.16"); empty when the
+// tag does not look like a version, which skips the version check.
+func imageVersion(image string) string {
+	i := strings.LastIndex(image, ":")
+	if i < 0 || i == len(image)-1 {
+		return ""
+	}
+	tag := image[i+1:]
+	if !strings.HasPrefix(tag, "v") {
+		return ""
+	}
+	return strings.TrimPrefix(tag, "v")
+}

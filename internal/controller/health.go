@@ -43,13 +43,9 @@ type healthSnapshot struct {
 	Errors      map[string]string // endpoint -> probe error
 }
 
-// probeHealth connects to every member endpoint with the quorum client
-// certificate and reports membership + per-endpoint health. Healthy means:
-// exactly the expected voters, no learners, no unstarted members, every
-// endpoint answering, and a leader present.
-func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
-	expectedMembers int) (*healthSnapshot, error) {
-
+// quorumClient builds a clientv3 connection to the quorum using the
+// consumer client certificate.
+func (r *EtcdQuorumReconciler) quorumClient(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) (*clientv3.Client, error) {
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: clientSecretName(q.Name)}, secret); err != nil {
 		return nil, fmt.Errorf("reading client secret: %w", err)
@@ -62,14 +58,11 @@ func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha
 	if !pool.AppendCertsFromPEM(secret.Data["ca.crt"]) {
 		return nil, fmt.Errorf("parsing client CA bundle")
 	}
-
-	endpoints := q.Status.Endpoints
-	if len(endpoints) == 0 {
+	if len(q.Status.Endpoints) == 0 {
 		return nil, fmt.Errorf("no member endpoints in status")
 	}
-
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:   endpoints,
+	return clientv3.New(clientv3.Config{
+		Endpoints:   q.Status.Endpoints,
 		DialTimeout: 5 * time.Second,
 		TLS: &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -77,8 +70,18 @@ func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha
 			MinVersion:   tls.VersionTLS12,
 		},
 	})
+}
+
+// probeHealth connects to every member endpoint with the quorum client
+// certificate and reports membership + per-endpoint health. Healthy means:
+// exactly the expected voters, no learners, no unstarted members, every
+// endpoint answering, and a leader present.
+func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	expectedMembers int) (*healthSnapshot, error) {
+
+	cli, err := r.quorumClient(ctx, q)
 	if err != nil {
-		return nil, fmt.Errorf("connecting to quorum: %w", err)
+		return nil, err
 	}
 	defer cli.Close()
 
@@ -98,7 +101,7 @@ func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha
 		}
 	}
 
-	for _, ep := range endpoints {
+	for _, ep := range q.Status.Endpoints {
 		st, err := cli.Status(ctx, ep)
 		if err != nil {
 			snap.Errors[ep] = err.Error()

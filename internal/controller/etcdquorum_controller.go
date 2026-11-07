@@ -41,6 +41,7 @@ const (
 	conditionMembersReady  = "MembersReady"
 	conditionPKIReady      = "PKIReady"
 	conditionQuorumHealthy = "QuorumHealthy"
+	conditionUpdating      = "Updating"
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
@@ -148,7 +149,9 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			var qm memberv1alpha1.QuorumMember
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
 				m.PodPhase = qm.Status.PodPhase
-				if !qm.Status.Ready || qm.Status.Image != quorum.Spec.Image {
+				// Compare against the member's OWN spec: during a roll the
+				// fleet is intentionally mixed-version.
+				if !qm.Status.Ready || qm.Status.Image != qm.Spec.Image {
 					allReady = false
 				}
 			} else {
@@ -188,12 +191,37 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
+	// Controlled update (ADR-0017): when the image changes, roll members
+	// one at a time — leader last — with the health gate between steps.
+	// A fresh cluster (empty appliedImage) starts directly at spec.image.
+	// appliedImage only advances after a successful roll.
+	if quorum.Status.AppliedImage != "" && quorum.Status.AppliedImage != quorum.Spec.Image {
+		from := quorum.Status.AppliedImage
+		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionTrue, "RollingUpdate",
+			fmt.Sprintf("Rolling members from %s to %s", from, quorum.Spec.Image))
+		if err := r.rollUpdate(ctx, &quorum, placements); err != nil {
+			log.Error(err, "Controlled update stopped at the health gate")
+			setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
+			return ctrl.Result{}, err
+		}
+		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "Completed",
+			fmt.Sprintf("All members updated to %s", quorum.Spec.Image))
+		// Refresh health and versions after the roll.
+		snap, err = r.probeHealth(ctx, &quorum, quorum.Spec.Members)
+		if err != nil || !snap.Healthy {
+			return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		}
+		for i := range status.Members {
+			status.Members[i].Health = snap.healthFor(status.Members[i].ClientEndpoint)
+			status.Members[i].ServerVersion = snap.versionFor(status.Members[i].ClientEndpoint)
+		}
+	}
+
 	status.AppliedImage = quorum.Spec.Image
 	quorum.Status = status
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
 
-	// M5 lands controlled updates here (image roll, one member at a time).
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
 }
 

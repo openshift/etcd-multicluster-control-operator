@@ -103,7 +103,10 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 			return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
 		}
 
-		// The projected QuorumMember.
+		// The projected QuorumMember. NOTE: on existing CRs the image is
+		// deliberately NOT reconciled here — a blanket image update would
+		// restart every member at once and drop the quorum. Image changes
+		// are rolled one member at a time by rollUpdate (ADR-0017).
 		desired := &memberv1alpha1.QuorumMember{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
 			Spec: memberv1alpha1.QuorumMemberSpec{
@@ -133,6 +136,7 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 		if err != nil {
 			return fmt.Errorf("reading QuorumMember on %s: %w", dp.Name, err)
 		}
+		desired.Spec.Image = existing.Spec.Image
 		if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 			existing.Spec = desired.Spec
 			if err := remote.Update(ctx, &existing); err != nil {
