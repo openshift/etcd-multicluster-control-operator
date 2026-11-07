@@ -1,0 +1,26 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-quorum-io-v1alpha1-etcdquorum
+  failurePolicy: Fail
+  name: vetcdquorum-v1alpha1.kb.io
+  rules:
+  - apiGroups:
+    - quorum.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - etcdquorums
+  sideEffects: None

@@ -84,8 +84,8 @@ func (r *EtcdQuorumReconciler) ensurePKI(ctx context.Context, q *quorumv1alpha1.
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
 			Spec: certmanagerv1.CertificateSpec{
-				CommonName: member,
-				DNSNames:   []string{p.NodeName},
+				CommonName:  member,
+				DNSNames:    []string{p.NodeName},
 				IPAddresses: []string{p.NodeIP},
 				Usages: []certmanagerv1.KeyUsage{
 					certmanagerv1.UsageServerAuth,

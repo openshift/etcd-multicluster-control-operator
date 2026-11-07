@@ -54,7 +54,15 @@ var _ = Describe("EtcdQuorum Controller", func() {
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: quorumv1alpha1.EtcdQuorumSpec{
+						Members: 3,
+						Image:   "kind-registry:5000/etcd-member:v3.5.35",
+						DataPlanes: []quorumv1alpha1.DataPlaneRef{
+							{Name: "dp1", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"}},
+							{Name: "dp2", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp2-kubeconfig"}},
+							{Name: "dp3", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp3-kubeconfig"}},
+						},
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}

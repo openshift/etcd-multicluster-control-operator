@@ -38,6 +38,7 @@ import (
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/controller"
+	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -190,6 +191,13 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdquorum")
 		os.Exit(1)
+	}
+	// nolint:goconst
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := webhookv1alpha1.SetupEtcdQuorumWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "EtcdQuorum")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

@@ -20,13 +20,13 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/version"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
 )
 
@@ -184,17 +184,14 @@ func idsEqual(a, b []uint64) bool {
 	return true
 }
 
-// imageVersion extracts the etcd version from an operand image tag
-// (kind-registry:5000/etcd-member:v3.6.16 -> "3.6.16"); empty when the
-// tag does not look like a version, which skips the version check.
+// imageVersion extracts the core etcd version from an operand image tag
+// ("kind-registry:5000/etcd-member:v3.6.16-hotfix1" -> "3.6.16" — the
+// form etcd reports as its server version); empty when the tag carries
+// no parseable core, which skips the version check.
 func imageVersion(image string) string {
-	i := strings.LastIndex(image, ":")
-	if i < 0 || i == len(image)-1 {
+	v, ok := version.Parse(image)
+	if !ok {
 		return ""
 	}
-	tag := image[i+1:]
-	if !strings.HasPrefix(tag, "v") {
-		return ""
-	}
-	return strings.TrimPrefix(tag, "v")
+	return v.String()
 }
