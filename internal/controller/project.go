@@ -43,7 +43,8 @@ const sourceHashAnnotation = "quorum.io/source-hash"
 func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
 	placements []memberPlacement) error {
 
-	// The full static member list, identical on every member (ADR-0017).
+	// The founding member list, identical on every member (ADR-0017):
+	// a fresh quorum bootstraps statically, whatever its size.
 	initialCluster := make([]memberv1alpha1.MemberPeer, 0, len(placements))
 	for _, p := range placements {
 		initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
@@ -52,26 +53,7 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 		})
 	}
 
-	// Local PKI secrets to copy.
-	caSecret := &corev1.Secret{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: q.Name + "-ca-tls"}, caSecret); err != nil {
-		return fmt.Errorf("reading CA secret: %w", err)
-	}
-	memberSecrets := map[string]*corev1.Secret{}
-	for _, p := range placements {
-		s := &corev1.Secret{}
-		name := memberName(q.Name, p.DataPlane) + "-tls"
-		if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: name}, s); err != nil {
-			return fmt.Errorf("reading member secret %s: %w", name, err)
-		}
-		memberSecrets[p.DataPlane] = s
-	}
-
 	for _, dp := range q.Spec.DataPlanes {
-		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
-		if err != nil {
-			return err
-		}
 		var placement memberPlacement
 		for _, p := range placements {
 			if p.DataPlane == dp.Name {
@@ -79,69 +61,103 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 				break
 			}
 		}
-
-		// Per-quorum namespace on the member cluster (ADR-0009).
-		var ns corev1.Namespace
-		if err := remote.Get(ctx, client.ObjectKey{Name: q.Name}, &ns); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return fmt.Errorf("reading namespace %s on %s: %w", q.Name, dp.Name, err)
-			}
-			if err := remote.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{Name: q.Name},
-			}); err != nil && !apierrors.IsAlreadyExists(err) {
-				return fmt.Errorf("creating namespace %s on %s: %w", q.Name, dp.Name, err)
-			}
+		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new"); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		// PKI copies (renewals re-propagate via the source hash).
-		if err := copySecret(ctx, remote, caSecret, q.Name, q.Name+"-ca", []string{"ca.crt"}); err != nil {
-			return fmt.Errorf("copying CA secret to %s: %w", dp.Name, err)
-		}
-		member := memberName(q.Name, dp.Name)
-		if err := copySecret(ctx, remote, memberSecrets[dp.Name], q.Name, member+"-tls",
-			[]string{"tls.crt", "tls.key"}); err != nil {
-			return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
-		}
+// projectMember ensures one data plane's namespace, copied PKI Secrets,
+// and QuorumMember CR. initialCluster and clusterState apply only at CR
+// creation (etcd ignores the --initial-* flags whenever a data dir
+// exists, so preserving them avoids pointless restarts); on existing CRs
+// the image is also deliberately NOT reconciled — a blanket image update
+// would restart every member at once and drop the quorum. Image changes
+// are rolled one member at a time by rollUpdate (ADR-0017).
+func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	dp quorumv1alpha1.DataPlaneRef, placement memberPlacement,
+	initialCluster []memberv1alpha1.MemberPeer, clusterState string) error {
 
-		// The projected QuorumMember. NOTE: on existing CRs the image is
-		// deliberately NOT reconciled here — a blanket image update would
-		// restart every member at once and drop the quorum. Image changes
-		// are rolled one member at a time by rollUpdate (ADR-0017).
-		desired := &memberv1alpha1.QuorumMember{
-			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
-			Spec: memberv1alpha1.QuorumMemberSpec{
-				QuorumName:          q.Name,
-				MemberName:          member,
-				Image:               q.Spec.Image,
-				NodeName:            placement.NodeName,
-				AdvertisedAddress:   placement.NodeIP,
-				ClientPort:          memberClientPort,
-				PeerPort:            memberPeerPort,
-				InitialClusterToken: q.Name,
-				InitialCluster:      initialCluster,
-				TLS: memberv1alpha1.QuorumMemberTLS{
-					CASecretName:   q.Name + "-ca",
-					CertSecretName: member + "-tls",
-				},
+	remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+	if err != nil {
+		return err
+	}
+
+	// Per-quorum namespace on the member cluster (ADR-0009). A namespace
+	// still terminating (a just-deleted quorum's cleanup) must finish
+	// before content can be projected into its replacement — surface a
+	// retryable error instead of racing the deletion.
+	var ns corev1.Namespace
+	if err := remote.Get(ctx, client.ObjectKey{Name: q.Name}, &ns); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reading namespace %s on %s: %w", q.Name, dp.Name, err)
+		}
+		if err := remote.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: q.Name},
+		}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("creating namespace %s on %s: %w", q.Name, dp.Name, err)
+		}
+	} else if !ns.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("namespace %s on %s is still terminating", q.Name, dp.Name)
+	}
+
+	// PKI copies (renewals re-propagate via the source hash).
+	caSecret := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: q.Name + "-ca-tls"}, caSecret); err != nil {
+		return fmt.Errorf("reading CA secret: %w", err)
+	}
+	if err := copySecret(ctx, remote, caSecret, q.Name, q.Name+"-ca", []string{"ca.crt"}); err != nil {
+		return fmt.Errorf("copying CA secret to %s: %w", dp.Name, err)
+	}
+	member := memberName(q.Name, dp.Name)
+	memberSecret := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: member + "-tls"}, memberSecret); err != nil {
+		return fmt.Errorf("reading member secret %s: %w", member+"-tls", err)
+	}
+	if err := copySecret(ctx, remote, memberSecret, q.Name, member+"-tls",
+		[]string{"tls.crt", "tls.key"}); err != nil {
+		return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
+	}
+
+	desired := &memberv1alpha1.QuorumMember{
+		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
+		Spec: memberv1alpha1.QuorumMemberSpec{
+			QuorumName:          q.Name,
+			MemberName:          member,
+			Image:               q.Spec.Image,
+			NodeName:            placement.NodeName,
+			AdvertisedAddress:   placement.NodeIP,
+			ClientPort:          memberClientPort,
+			PeerPort:            memberPeerPort,
+			InitialClusterToken: q.Name,
+			InitialClusterState: clusterState,
+			InitialCluster:      initialCluster,
+			TLS: memberv1alpha1.QuorumMemberTLS{
+				CASecretName:   q.Name + "-ca",
+				CertSecretName: member + "-tls",
 			},
+		},
+	}
+	var existing memberv1alpha1.QuorumMember
+	err = remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	if apierrors.IsNotFound(err) {
+		if err := remote.Create(ctx, desired); err != nil {
+			return fmt.Errorf("creating QuorumMember on %s: %w", dp.Name, err)
 		}
-		var existing memberv1alpha1.QuorumMember
-		err = remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
-		if apierrors.IsNotFound(err) {
-			if err := remote.Create(ctx, desired); err != nil {
-				return fmt.Errorf("creating QuorumMember on %s: %w", dp.Name, err)
-			}
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("reading QuorumMember on %s: %w", dp.Name, err)
-		}
-		desired.Spec.Image = existing.Spec.Image
-		if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
-			existing.Spec = desired.Spec
-			if err := remote.Update(ctx, &existing); err != nil {
-				return fmt.Errorf("updating QuorumMember on %s: %w", dp.Name, err)
-			}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading QuorumMember on %s: %w", dp.Name, err)
+	}
+	// Immutable-after-creation fields keep their live values.
+	desired.Spec.Image = existing.Spec.Image
+	desired.Spec.InitialCluster = existing.Spec.InitialCluster
+	desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
+	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
+		existing.Spec = desired.Spec
+		if err := remote.Update(ctx, &existing); err != nil {
+			return fmt.Errorf("updating QuorumMember on %s: %w", dp.Name, err)
 		}
 	}
 	return nil
@@ -198,9 +214,9 @@ func keysAsBytes(keys []string) []byte {
 
 // cleanupDataplanes removes the per-quorum namespace (and with it the
 // projected QuorumMembers, pods, and copied Secrets) from every data
-// plane. Used by the finalizer path.
+// plane the quorum has ever used. Used by the finalizer path.
 func (r *EtcdQuorumReconciler) cleanupDataplanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range allDataPlaneRefs(q) {
 		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
 		if err != nil {
 			// kubeconfig Secret may already be gone; nothing more to do.

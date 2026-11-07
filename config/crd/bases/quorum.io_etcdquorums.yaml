@@ -58,7 +58,10 @@ spec:
                 description: |-
                   dataPlanes lists the member clusters and how to reach their
                   Kubernetes APIs (kubeconfig Secrets on this cluster; ADR-0014).
-                  Exactly one etcd member is placed on each.
+                  Exactly one etcd member is placed on each; the count must equal
+                  spec.members. The founding member set is static (ADR-0017);
+                  growth and shrink go through the learner/member-removal flows
+                  (ADR-0019).
                 items:
                   description: DataPlaneRef references one member cluster.
                   properties:
@@ -87,7 +90,7 @@ spec:
                   - name
                   type: object
                 maxItems: 3
-                minItems: 3
+                minItems: 1
                 type: array
               image:
                 description: image is the operand image reference for every member.
@@ -95,10 +98,11 @@ spec:
                 type: string
               members:
                 description: |-
-                  members is the quorum size. The MVP supports exactly 3 (one member
-                  per data plane; ADR-0017).
-                maximum: 3
-                minimum: 3
+                  members is the quorum size: 1 (single-member, can grow) or 3
+                  (ADR-0019). Exactly one etcd member is placed on each data plane.
+                enum:
+                - 1
+                - 3
                 type: integer
             required:
             - dataPlanes
@@ -181,6 +185,40 @@ spec:
                 description: endpoints are the member client URLs (https://<nodeIP>:12379).
                 items:
                   type: string
+                type: array
+              knownDataPlanes:
+                description: |-
+                  knownDataPlanes records every data plane this quorum has used.
+                  Shrunk-away planes leave spec but still need their projections
+                  cleaned up (member removal, finalizer) — their kubeconfig refs are
+                  resolved from here (ADR-0019).
+                items:
+                  description: DataPlaneRef references one member cluster.
+                  properties:
+                    kubeconfigSecret:
+                      description: kubeconfigSecret locates the data-plane kubeconfig
+                        on this cluster.
+                      properties:
+                        key:
+                          description: key holding the kubeconfig (default "kubeconfig").
+                          minLength: 1
+                          type: string
+                        name:
+                          description: name of the Secret in this namespace.
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    name:
+                      description: name is a short data-plane identifier (used in
+                        member names).
+                      minLength: 1
+                      type: string
+                  required:
+                  - kubeconfigSecret
+                  - name
+                  type: object
                 type: array
               members:
                 description: |-

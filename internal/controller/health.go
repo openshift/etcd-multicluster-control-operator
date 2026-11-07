@@ -43,9 +43,25 @@ type healthSnapshot struct {
 	Errors      map[string]string // endpoint -> probe error
 }
 
+// etcdCallCtx bounds a single etcd RPC: membership changes can leave
+// endpoints dead mid-flight, and clientv3 calls carry no deadline of
+// their own — an unbounded call would wedge the reconcile worker.
+func etcdCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 5*time.Second)
+}
+
 // quorumClient builds a clientv3 connection to the quorum using the
 // consumer client certificate.
 func (r *EtcdQuorumReconciler) quorumClient(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) (*clientv3.Client, error) {
+	return r.quorumClientFor(ctx, q, q.Status.Endpoints)
+}
+
+// quorumClientFor builds a clientv3 connection pinned to the given
+// endpoints — callers with fresh placement data pass those; stale
+// status endpoints can include members that no longer exist.
+func (r *EtcdQuorumReconciler) quorumClientFor(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	endpoints []string) (*clientv3.Client, error) {
+
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: clientSecretName(q.Name)}, secret); err != nil {
 		return nil, fmt.Errorf("reading client secret: %w", err)
@@ -58,11 +74,11 @@ func (r *EtcdQuorumReconciler) quorumClient(ctx context.Context, q *quorumv1alph
 	if !pool.AppendCertsFromPEM(secret.Data["ca.crt"]) {
 		return nil, fmt.Errorf("parsing client CA bundle")
 	}
-	if len(q.Status.Endpoints) == 0 {
-		return nil, fmt.Errorf("no member endpoints in status")
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no member endpoints")
 	}
 	return clientv3.New(clientv3.Config{
-		Endpoints:   q.Status.Endpoints,
+		Endpoints:   endpoints,
 		DialTimeout: 5 * time.Second,
 		TLS: &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -77,9 +93,9 @@ func (r *EtcdQuorumReconciler) quorumClient(ctx context.Context, q *quorumv1alph
 // exactly the expected voters, no learners, no unstarted members, every
 // endpoint answering, and a leader present.
 func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
-	expectedMembers int) (*healthSnapshot, error) {
+	expectedMembers int, endpoints []string) (*healthSnapshot, error) {
 
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.quorumClientFor(ctx, q, endpoints)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +103,9 @@ func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha
 
 	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
 
-	ml, err := cli.MemberList(ctx)
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("listing members: %w", err)
 	}
@@ -101,8 +119,10 @@ func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha
 		}
 	}
 
-	for _, ep := range q.Status.Endpoints {
-		st, err := cli.Status(ctx, ep)
+	for _, ep := range endpoints {
+		cctx, cancel := etcdCallCtx(ctx)
+		st, err := cli.Status(cctx, ep)
+		cancel()
 		if err != nil {
 			snap.Errors[ep] = err.Error()
 			continue

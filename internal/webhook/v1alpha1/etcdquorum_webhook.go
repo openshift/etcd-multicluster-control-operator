@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -52,7 +53,10 @@ type EtcdQuorumValidator struct{}
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
 func (v *EtcdQuorumValidator) ValidateCreate(_ context.Context, obj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
 	etcdquorumlog.Info("Validation for EtcdQuorum upon creation", "name", obj.GetName())
-	return nil, validateImageTag(obj)
+	if err := validateImageTag(obj); err != nil {
+		return nil, err
+	}
+	return nil, validateShape(obj)
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
@@ -60,6 +64,12 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 	etcdquorumlog.Info("Validation for EtcdQuorum upon update", "name", newObj.GetName())
 
 	if err := validateImageTag(newObj); err != nil {
+		return nil, err
+	}
+	if err := validateShape(newObj); err != nil {
+		return nil, err
+	}
+	if err := validateDataPlaneTransition(oldObj, newObj); err != nil {
 		return nil, err
 	}
 	if oldObj.Spec.Image == newObj.Spec.Image {
@@ -104,4 +114,98 @@ func validateImageTag(obj *quorumv1alpha1.EtcdQuorum) error {
 			field.Invalid(field.NewPath("spec", "image"), obj.Spec.Image,
 				"operand image tag must carry a vX.Y.Z version core (build suffixes such as -hotfix1 or -dev are allowed)"),
 		})
+}
+
+// validateShape enforces the size grammar (ADR-0019): members is 1 or 3,
+// dataPlanes matches the count, and the names are distinct.
+func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
+	var errs field.ErrorList
+	if obj.Spec.Members != 1 && obj.Spec.Members != 3 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "members"), obj.Spec.Members,
+			"quorum size must be 1 or 3 (ADR-0019)"))
+	}
+	if len(obj.Spec.DataPlanes) != obj.Spec.Members {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "dataPlanes"), len(obj.Spec.DataPlanes),
+			fmt.Sprintf("must list exactly %d data plane(s) to match spec.members", obj.Spec.Members)))
+	}
+	seen := map[string]bool{}
+	for _, dp := range obj.Spec.DataPlanes {
+		if dp.Name == "" {
+			errs = append(errs, field.Required(field.NewPath("spec", "dataPlanes"), "dataPlane name is required"))
+			continue
+		}
+		if seen[dp.Name] {
+			errs = append(errs, field.Duplicate(field.NewPath("spec", "dataPlanes"), dp.Name))
+		}
+		seen[dp.Name] = true
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return apierrors.NewInvalid(schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"}, obj.Name, errs)
+}
+
+// validateDataPlaneTransition enforces growth and shrink direction
+// (ADR-0019): at the same size the set must be unchanged (member
+// replacement is not supported); growing must keep every existing member
+// (superset); shrinking must keep only current members (subset).
+func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) error {
+	oldSet := dataPlaneNames(oldObj)
+	newSet := dataPlaneNames(newObj)
+
+	var msg string
+	switch {
+	case len(newSet) == len(oldSet):
+		if !equalSets(oldSet, newSet) {
+			msg = "member replacement is not supported: at the same size the data plane set must be unchanged (ADR-0019)"
+		}
+	case len(newSet) > len(oldSet):
+		if !isSuperset(newSet, oldSet) {
+			msg = "growing must keep every existing member: the new data plane set must be a superset of the old (ADR-0019)"
+		}
+	default:
+		if !isSuperset(oldSet, newSet) {
+			msg = "shrinking must keep only current members: the new data plane set must be a subset of the old (ADR-0019)"
+		}
+	}
+	if msg == "" {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+		newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "dataPlanes"), sortedSet(newSet), msg),
+		})
+}
+
+func dataPlaneNames(q *quorumv1alpha1.EtcdQuorum) map[string]bool {
+	set := map[string]bool{}
+	for _, dp := range q.Spec.DataPlanes {
+		if dp.Name != "" {
+			set[dp.Name] = true
+		}
+	}
+	return set
+}
+
+func equalSets(a, b map[string]bool) bool {
+	return isSuperset(a, b) && isSuperset(b, a)
+}
+
+func isSuperset(sup, sub map[string]bool) bool {
+	for name := range sub {
+		if !sup[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedSet(set map[string]bool) []string {
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }

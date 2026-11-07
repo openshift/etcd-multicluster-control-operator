@@ -41,6 +41,7 @@ const (
 	conditionMembersReady  = "MembersReady"
 	conditionPKIReady      = "PKIReady"
 	conditionQuorumHealthy = "QuorumHealthy"
+	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
 
 	requeuePKI    = 5 * time.Second
@@ -94,6 +95,9 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.rememberDataPlanes(ctx, &quorum); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Resolve data-plane clients and each member's node (name + IP).
 	placements, err := r.resolvePlacements(ctx, &quorum)
@@ -120,6 +124,26 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	quorum.Status.PKIReady = true
 	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
 		"All member and client certificates are ready")
+
+	// Membership reconciliation (ADR-0019): align live membership with
+	// spec before steady-state projection — a joining member's pod must
+	// not start before its learner entry exists. An unreachable quorum
+	// (fresh bootstrap or outage) skips this phase; the health gate
+	// surfaces real outages.
+	if drift, err := r.membershipDrift(ctx, &quorum, placements); err != nil {
+		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
+	} else if drift.needsChange() {
+		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "Scaling",
+			fmt.Sprintf("aligning membership with spec: %d to add, %d to remove, %d learners to promote",
+				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
+		if err := r.reconcileMembership(ctx, &quorum, placements); err != nil {
+			log.Error(err, "Membership change failed")
+			setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "MembershipError", err.Error())
+			return ctrl.Result{}, err
+		}
+		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "Completed",
+			"membership matches spec.dataPlanes")
+	}
 
 	// Projection: per-quorum namespace, copied PKI, and the QuorumMember
 	// CR on every data plane (ADR-0014).
@@ -174,7 +198,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		"All projected members are running the desired image")
 
 	// Health gate: probe every member with the quorum client certificate.
-	snap, err := r.probeHealth(ctx, &quorum, quorum.Spec.Members)
+	snap, err := r.probeHealth(ctx, &quorum, quorum.Spec.Members, status.Endpoints)
 	if err != nil {
 		log.Error(err, "Failed to probe quorum health")
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
@@ -207,7 +231,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "Completed",
 			fmt.Sprintf("All members updated to %s", quorum.Spec.Image))
 		// Refresh health and versions after the roll.
-		snap, err = r.probeHealth(ctx, &quorum, quorum.Spec.Members)
+		snap, err = r.probeHealth(ctx, &quorum, quorum.Spec.Members, status.Endpoints)
 		if err != nil || !snap.Healthy {
 			return ctrl.Result{RequeueAfter: requeueSteady}, nil
 		}
@@ -234,15 +258,15 @@ func dataPlaneRef(refs []quorumv1alpha1.DataPlaneRef, name string) quorumv1alpha
 	return quorumv1alpha1.DataPlaneRef{Name: name}
 }
 
-// validate enforces the MVP shape: exactly 3 members on 3 distinct data
-// planes (ADR-0017).
+// validate enforces the size grammar (ADR-0019): 1 or 3 members, one
+// per distinct data plane.
 func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
 	if q.Spec.Members != len(q.Spec.DataPlanes) {
 		return fmt.Errorf("spec.members (%d) must equal the number of dataPlanes (%d)",
 			q.Spec.Members, len(q.Spec.DataPlanes))
 	}
-	if q.Spec.Members != 3 {
-		return fmt.Errorf("spec.members must be 3 in the MVP (got %d)", q.Spec.Members)
+	if q.Spec.Members != 1 && q.Spec.Members != 3 {
+		return fmt.Errorf("spec.members must be 1 or 3 (got %d)", q.Spec.Members)
 	}
 	if q.Spec.Image == "" {
 		return fmt.Errorf("spec.image is required")

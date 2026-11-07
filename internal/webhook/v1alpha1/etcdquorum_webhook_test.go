@@ -27,17 +27,23 @@ import (
 const validImage = "kind-registry:5000/etcd-member:v3.5.35"
 
 func quorumWithImage(name, image string) *quorumv1alpha1.EtcdQuorum {
+	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
+	q.Spec.Image = image
+	return q
+}
+
+// quorumWithShape builds a quorum with members count and the given data
+// planes (dpN gets kubeconfig secret dpN-kubeconfig).
+func quorumWithShape(name string, members int, dps ...string) *quorumv1alpha1.EtcdQuorum {
+	refs := make([]quorumv1alpha1.DataPlaneRef, 0, len(dps))
+	for _, dp := range dps {
+		refs = append(refs, quorumv1alpha1.DataPlaneRef{
+			Name: dp, KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: dp + "-kubeconfig"},
+		})
+	}
 	return &quorumv1alpha1.EtcdQuorum{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec: quorumv1alpha1.EtcdQuorumSpec{
-			Members: 3,
-			Image:   image,
-			DataPlanes: []quorumv1alpha1.DataPlaneRef{
-				{Name: "dp1", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"}},
-				{Name: "dp2", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp2-kubeconfig"}},
-				{Name: "dp3", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp3-kubeconfig"}},
-			},
-		},
+		Spec:       quorumv1alpha1.EtcdQuorumSpec{Members: members, Image: validImage, DataPlanes: refs},
 	}
 }
 
@@ -110,6 +116,54 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 		})
 	})
 
+	Context("validating scale shape and transitions (ADR-0019)", func() {
+		DescribeTable("ValidateCreate shape",
+			func(members int, dps []string, admitted bool) {
+				obj := quorumWithShape("quorum-shape", members, dps...)
+				_, err := validator.ValidateCreate(ctx, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+			},
+			Entry("single member", 1, []string{"dp1"}, true),
+			Entry("three members", 3, []string{"dp1", "dp2", "dp3"}, true),
+			Entry("two members rejected", 2, []string{"dp1", "dp2"}, false),
+			Entry("five members rejected", 5, []string{"dp1", "dp2", "dp3", "dp4", "dp5"}, false),
+			Entry("count mismatch rejected", 3, []string{"dp1"}, false),
+			Entry("duplicate data planes rejected", 3, []string{"dp1", "dp1", "dp2"}, false),
+		)
+
+		DescribeTable("ValidateUpdate transitions",
+			func(oldMembers int, oldDps []string, newMembers int, newDps []string, admitted bool) {
+				oldObj = quorumWithShape("quorum-scale", oldMembers, oldDps...)
+				obj = quorumWithShape("quorum-scale", newMembers, newDps...)
+				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+			},
+			Entry("grow 1->3 keeping the founder", 1, []string{"dp1"}, 3, []string{"dp1", "dp2", "dp3"}, true),
+			Entry("grow losing the founder rejected", 1, []string{"dp1"}, 3, []string{"dp2", "dp3", "dp4"}, false),
+			Entry("shrink 3->1 keeping a member", 3, []string{"dp1", "dp2", "dp3"}, 1, []string{"dp2"}, true),
+			Entry("shrink keeping a foreign data plane rejected", 3, []string{"dp1", "dp2", "dp3"}, 1, []string{"dp4"}, false),
+			Entry("same-size swap rejected", 3, []string{"dp1", "dp2", "dp3"}, 3, []string{"dp1", "dp2", "dp4"}, false),
+			Entry("same size unchanged", 3, []string{"dp1", "dp2", "dp3"}, 3, []string{"dp1", "dp2", "dp3"}, true),
+			Entry("two members rejected on update", 3, []string{"dp1", "dp2", "dp3"}, 2, []string{"dp1", "dp2"}, false),
+		)
+
+		It("explains the superset rule when growth drops a member", func() {
+			oldObj = quorumWithShape("quorum-scale", 1, "dp1")
+			obj = quorumWithShape("quorum-scale", 3, "dp2", "dp3", "dp4")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("superset"))
+		})
+	})
+
 	Context("admission through the API server", func() {
 		It("admits a create with a versioned image", func() {
 			By("creating an EtcdQuorum via the API server")
@@ -144,6 +198,36 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 			q.Spec.Image = "etcd-member:v3.6.16"
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
+		})
+
+		It("admits the scale lifecycle: create at 1, grow to 3, shrink to 1", func() {
+			By("creating a single-member quorum")
+			q := quorumWithShape("quorum-scale-lifecycle", 1, "dp1")
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			By("growing to three members, keeping the founder")
+			grow := quorumWithShape("quorum-scale-lifecycle", 3, "dp1", "dp2", "dp3")
+			grow.ResourceVersion = q.ResourceVersion
+			Expect(k8sClient.Update(ctx, grow)).To(Succeed())
+			q = grow
+
+			By("shrinking back to one member, keeping a current member")
+			shrink := quorumWithShape("quorum-scale-lifecycle", 1, "dp2")
+			shrink.ResourceVersion = q.ResourceVersion
+			Expect(k8sClient.Update(ctx, shrink)).To(Succeed())
+		})
+
+		It("rejects growing through the API server when the founder is dropped", func() {
+			q := quorumWithShape("quorum-scale-reject", 1, "dp1")
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.Members = 3
+			q.Spec.DataPlanes = quorumWithShape("x", 3, "dp2", "dp3", "dp4").Spec.DataPlanes
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("superset"))
 		})
 	})
 })

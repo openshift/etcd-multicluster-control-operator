@@ -33,6 +33,7 @@ import (
 // Member placement facts resolved from a data plane (ADR-0013: node-IP
 // addressing; single control-plane node in the MVP harness).
 type memberPlacement struct {
+	Quorum    string
 	DataPlane string
 	NodeName  string
 	NodeIP    string
@@ -43,7 +44,70 @@ const (
 	memberPeerPort   = 12380
 )
 
+// rememberDataPlanes persists every data plane the quorum has used:
+// shrunk-away planes leave spec, but their cleanup (member removal,
+// finalizer) still needs their kubeconfig refs (ADR-0019).
+func (r *EtcdQuorumReconciler) rememberDataPlanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+	known := append([]quorumv1alpha1.DataPlaneRef{}, q.Status.KnownDataPlanes...)
+	changed := false
+	for _, dp := range q.Spec.DataPlanes {
+		found := false
+		for _, k := range known {
+			if k.Name == dp.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			known = append(known, dp)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	q.Status.KnownDataPlanes = known
+	return r.Status().Update(ctx, q)
+}
+
+// resolveDataPlaneRef finds the kubeconfig reference for a data plane by
+// name — current spec first, then the quorum's known history.
+func resolveDataPlaneRef(q *quorumv1alpha1.EtcdQuorum, name string) (quorumv1alpha1.DataPlaneRef, bool) {
+	for _, dp := range q.Spec.DataPlanes {
+		if dp.Name == name {
+			return dp, true
+		}
+	}
+	for _, dp := range q.Status.KnownDataPlanes {
+		if dp.Name == name {
+			return dp, true
+		}
+	}
+	return quorumv1alpha1.DataPlaneRef{}, false
+}
+
+// allDataPlaneRefs returns every data plane the quorum has used — current
+// spec plus known history (ADR-0019): teardown paths must clean up
+// shrunk-away planes too.
+func allDataPlaneRefs(q *quorumv1alpha1.EtcdQuorum) []quorumv1alpha1.DataPlaneRef {
+	seen := map[string]bool{}
+	var refs []quorumv1alpha1.DataPlaneRef
+	for _, dp := range append(append([]quorumv1alpha1.DataPlaneRef{}, q.Spec.DataPlanes...), q.Status.KnownDataPlanes...) {
+		if seen[dp.Name] {
+			continue
+		}
+		seen[dp.Name] = true
+		refs = append(refs, dp)
+	}
+	return refs
+}
+
 func memberName(quorum, dataPlane string) string { return quorum + "-" + dataPlane }
+
+// memberPeerURL is the member's advertised peer URL (ADR-0013).
+func memberPeerURL(p memberPlacement) string {
+	return fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort)
+}
 
 // dataplaneCache caches per-data-plane clients built from kubeconfig
 // Secrets (ADR-0014), keyed by the Secret's resourceVersion so rotation
@@ -141,7 +205,7 @@ func (r *EtcdQuorumReconciler) resolvePlacements(ctx context.Context, q *quorumv
 			return nil, fmt.Errorf("node %s on %s has no internal IP", node.Name, dp.Name)
 		}
 		placements = append(placements, memberPlacement{
-			DataPlane: dp.Name, NodeName: node.Name, NodeIP: ip,
+			Quorum: q.Name, DataPlane: dp.Name, NodeName: node.Name, NodeIP: ip,
 		})
 	}
 	return placements, nil

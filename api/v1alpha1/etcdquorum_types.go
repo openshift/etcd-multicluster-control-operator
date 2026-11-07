@@ -25,11 +25,10 @@ import (
 // spanning data-plane clusters, one member per data plane (ADR-0009's
 // placement invariant, fixed at three members in the MVP).
 type EtcdQuorumSpec struct {
-	// members is the quorum size. The MVP supports exactly 3 (one member
-	// per data plane; ADR-0017).
+	// members is the quorum size: 1 (single-member, can grow) or 3
+	// (ADR-0019). Exactly one etcd member is placed on each data plane.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Minimum=3
-	// +kubebuilder:validation:Maximum=3
+	// +kubebuilder:validation:Enum=1;3
 	Members int `json:"members"`
 
 	// image is the operand image reference for every member.
@@ -39,9 +38,12 @@ type EtcdQuorumSpec struct {
 
 	// dataPlanes lists the member clusters and how to reach their
 	// Kubernetes APIs (kubeconfig Secrets on this cluster; ADR-0014).
-	// Exactly one etcd member is placed on each.
+	// Exactly one etcd member is placed on each; the count must equal
+	// spec.members. The founding member set is static (ADR-0017);
+	// growth and shrink go through the learner/member-removal flows
+	// (ADR-0019).
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinItems=3
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
 	DataPlanes []DataPlaneRef `json:"dataPlanes"`
 }
@@ -89,6 +91,13 @@ type EtcdQuorumStatus struct {
 	// (ca.crt/tls.crt/tls.key) on this cluster.
 	// +optional
 	ClientSecretRef string `json:"clientSecretRef,omitempty"`
+
+	// knownDataPlanes records every data plane this quorum has used.
+	// Shrunk-away planes leave spec but still need their projections
+	// cleaned up (member removal, finalizer) — their kubeconfig refs are
+	// resolved from here (ADR-0019).
+	// +optional
+	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
 
 	// endpoints are the member client URLs (https://<nodeIP>:12379).
 	// +optional

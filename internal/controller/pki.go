@@ -152,7 +152,7 @@ func (r *EtcdQuorumReconciler) cleanupPKI(ctx context.Context, q *quorumv1alpha1
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
 	}
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range allDataPlaneRefs(q) {
 		certs = append(certs, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
 		})
@@ -183,8 +183,11 @@ func (r *EtcdQuorumReconciler) cleanupPKI(ctx context.Context, q *quorumv1alpha1
 		}
 	}
 
+	// Member secrets for every plane the quorum has EVER used: a stale
+	// secret from a shrunk-away plane makes cert-manager serve the old
+	// (dead-CA) certificate to the next generation instead of re-issuing.
 	secrets := []string{q.Name + "-ca-tls", clientSecretName(q.Name)}
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range allDataPlaneRefs(q) {
 		secrets = append(secrets, memberName(q.Name, dp.Name)+"-tls")
 	}
 	for _, name := range secrets {

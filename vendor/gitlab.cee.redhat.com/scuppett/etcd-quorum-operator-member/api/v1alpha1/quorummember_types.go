@@ -71,9 +71,20 @@ type QuorumMemberSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	InitialClusterToken string `json:"initialClusterToken"`
 
-	// initialCluster is the full static member list, identical on every
-	// member of the quorum (ADR-0017 static bootstrap). etcd ignores the
-	// --initial-* flags when a data dir exists, so restarts are safe.
+	// initialClusterState is "new" for founding members and "existing"
+	// for members joining a running cluster (learner flow, ADR-0019).
+	// Immutable in effect: etcd ignores the --initial-* flags whenever a
+	// data dir exists. Empty means "new" (pre-existing CRs).
+	// +kubebuilder:validation:Enum=new;existing
+	// +kubebuilder:default=new
+	// +optional
+	InitialClusterState string `json:"initialClusterState,omitempty"`
+
+	// initialCluster is the member list the member boots with: for
+	// founding members the full static list (ADR-0017); for joining
+	// members the current voters plus themselves with state "existing".
+	// etcd ignores the --initial-* flags when a data dir exists, so
+	// restarts are safe.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	InitialCluster []MemberPeer `json:"initialCluster"`

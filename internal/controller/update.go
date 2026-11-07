@@ -122,7 +122,7 @@ func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1
 		}
 
 		// Quorum health, membership invariance, and target version.
-		snap, err := r.probeHealth(ctx, q, q.Spec.Members)
+		snap, err := r.probeHealth(ctx, q, q.Spec.Members, q.Status.Endpoints)
 		ids, idErr := memberIDs(ctx, cli)
 		if err == nil && snap.Healthy && idErr == nil && idsEqual(ids, baseline) &&
 			(targetVersion == "" || snap.versionFor(ep) == targetVersion) {
@@ -135,7 +135,9 @@ func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1
 }
 
 func memberIDs(ctx context.Context, cli *clientv3.Client) ([]uint64, error) {
-	ml, err := cli.MemberList(ctx)
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("listing members: %w", err)
 	}
@@ -151,11 +153,15 @@ func memberIDs(ctx context.Context, cli *clientv3.Client) ([]uint64, error) {
 // no leader is found — the roll then proceeds in placement order).
 func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []string) (string, error) {
 	for _, ep := range endpoints {
-		st, err := cli.Status(ctx, ep)
+		cctx, cancel := etcdCallCtx(ctx)
+		st, err := cli.Status(cctx, ep)
+		cancel()
 		if err != nil || st.Leader == 0 {
 			continue
 		}
-		ml, err := cli.MemberList(ctx)
+		cctx, cancel = etcdCallCtx(ctx)
+		ml, err := cli.MemberList(cctx)
+		cancel()
 		if err != nil {
 			continue
 		}
