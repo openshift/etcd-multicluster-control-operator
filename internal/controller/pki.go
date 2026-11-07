@@ -1,0 +1,175 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+)
+
+// PKI layout per quorum (ADR-0015), all ownerRef'd to the EtcdQuorum:
+//
+//	Issuer     <q>-selfsigned   (selfSigned: {})
+//	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
+//	Issuer     <q>-issuer        (CA backed by <q>-ca-tls)
+//	Certificate <q>-<dp>          (member serving cert, node-IP SANs,
+//	                              server auth + client auth, secret <q>-<dp>-tls)
+//	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
+func clientSecretName(quorum string) string { return quorum + "-client-tls" }
+
+func (r *EtcdQuorumReconciler) ensurePKI(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	placements []memberPlacement) (bool, error) {
+
+	if err := r.ensureIssuer(ctx, q, &certmanagerv1.Issuer{
+		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace},
+		Spec: certmanagerv1.IssuerSpec{IssuerConfig: certmanagerv1.IssuerConfig{
+			SelfSigned: &certmanagerv1.SelfSignedIssuer{},
+		}},
+	}); err != nil {
+		return false, err
+	}
+
+	if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace},
+		Spec: certmanagerv1.CertificateSpec{
+			IsCA:       true,
+			CommonName: q.Name + "-ca",
+			SecretName: q.Name + "-ca-tls",
+			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-selfsigned", Kind: "Issuer"},
+		},
+	}); err != nil {
+		return false, err
+	}
+
+	if err := r.ensureIssuer(ctx, q, &certmanagerv1.Issuer{
+		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace},
+		Spec: certmanagerv1.IssuerSpec{IssuerConfig: certmanagerv1.IssuerConfig{
+			CA: &certmanagerv1.CAIssuer{SecretName: q.Name + "-ca-tls"},
+		}},
+	}); err != nil {
+		return false, err
+	}
+
+	// One serving certificate per member: SANs cover the advertised node
+	// IP (peers and clients connect there — ADR-0013) and the node name.
+	// A single cert serves both listeners and the peer client-auth role.
+	for _, p := range placements {
+		member := memberName(q.Name, p.DataPlane)
+		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
+			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
+			Spec: certmanagerv1.CertificateSpec{
+				CommonName: member,
+				DNSNames:   []string{p.NodeName},
+				IPAddresses: []string{p.NodeIP},
+				Usages: []certmanagerv1.KeyUsage{
+					certmanagerv1.UsageServerAuth,
+					certmanagerv1.UsageClientAuth,
+				},
+				SecretName: member + "-tls",
+				IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: "Issuer"},
+			},
+		}); err != nil {
+			return false, err
+		}
+	}
+
+	if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace},
+		Spec: certmanagerv1.CertificateSpec{
+			CommonName: q.Name + "-client",
+			Usages:     []certmanagerv1.KeyUsage{certmanagerv1.UsageClientAuth},
+			SecretName: clientSecretName(q.Name),
+			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: "Issuer"},
+		},
+	}); err != nil {
+		return false, err
+	}
+
+	// Readiness: every certificate must report Ready=True.
+	names := []string{q.Name + "-ca", q.Name + "-client"}
+	for _, p := range placements {
+		names = append(names, memberName(q.Name, p.DataPlane))
+	}
+	for _, name := range names {
+		var cert certmanagerv1.Certificate
+		if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: name}, &cert); err != nil {
+			return false, err
+		}
+		if !certificateReady(&cert) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func certificateReady(cert *certmanagerv1.Certificate) bool {
+	for _, c := range cert.Status.Conditions {
+		if c.Type == certmanagerv1.CertificateConditionReady {
+			return c.Status == cmmeta.ConditionTrue
+		}
+	}
+	return false
+}
+
+func (r *EtcdQuorumReconciler) ensureIssuer(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	desired *certmanagerv1.Issuer) error {
+	var existing certmanagerv1.Issuer
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	if apierrors.IsNotFound(err) {
+		if err := controllerutil.SetControllerReference(q, desired, r.Scheme); err != nil {
+			return err
+		}
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	if equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
+		return nil
+	}
+	existing.Spec = desired.Spec
+	return r.Update(ctx, &existing)
+}
+
+func (r *EtcdQuorumReconciler) ensureCertificate(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	desired *certmanagerv1.Certificate) error {
+	var existing certmanagerv1.Certificate
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	if apierrors.IsNotFound(err) {
+		if err := controllerutil.SetControllerReference(q, desired, r.Scheme); err != nil {
+			return err
+		}
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	if equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
+		return nil
+	}
+	existing.Spec = desired.Spec
+	return r.Update(ctx, &existing)
+}

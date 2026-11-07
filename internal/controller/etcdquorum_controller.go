@@ -1,0 +1,245 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+)
+
+const (
+	// finalizerName gates teardown of projected resources on the data
+	// planes (ADR-0017: never silently force).
+	finalizerName = "quorum.io/cleanup"
+
+	conditionMembersReady  = "MembersReady"
+	conditionPKIReady      = "PKIReady"
+	conditionQuorumHealthy = "QuorumHealthy"
+
+	requeuePKI    = 5 * time.Second
+	requeueSteady = 30 * time.Second
+)
+
+// EtcdQuorumReconciler reconciles an EtcdQuorum object on the management
+// cluster: PKI (ADR-0015), projection of QuorumMembers onto data planes
+// (ADR-0014), health aggregation, and controlled updates (ADR-0017).
+type EtcdQuorumReconciler struct {
+	client.Client
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
+	dataplane *dataplaneCache
+}
+
+// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/finalizers,verbs=update
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+// Reconcile moves the fleet toward the desired quorum, phase-gated:
+// validate → data-plane reachability → PKI → (projection → health →
+// updates as the following milestones land).
+func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx).WithValues("etcdquorum", req.NamespacedName)
+
+	var quorum quorumv1alpha1.EtcdQuorum
+	if err := r.Get(ctx, req.NamespacedName, &quorum); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Deletion: projected QuorumMembers and copied Secrets live on the
+	// data planes and need explicit cleanup (M6); local PKI is ownerRef'd
+	// and garbage-collected with the quorum.
+	if !quorum.DeletionTimestamp.IsZero() {
+		if err := r.finalize(ctx, &quorum); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.validate(&quorum); err != nil {
+		r.record(&quorum, "Warning", "InvalidSpec", err.Error())
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
+		return ctrl.Result{}, nil // terminal until the spec changes
+	}
+
+	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Resolve data-plane clients and each member's node (name + IP).
+	placements, err := r.resolvePlacements(ctx, &quorum)
+	if err != nil {
+		log.Error(err, "Failed to resolve data-plane placements")
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+
+	// PKI: per-quorum CA + per-member serving certs (node-IP SANs) +
+	// consumer client cert, all issued by cert-manager on this cluster.
+	ready, err := r.ensurePKI(ctx, &quorum, placements)
+	if err != nil {
+		log.Error(err, "Failed to ensure PKI")
+		setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionFalse, "PKIError", err.Error())
+		return ctrl.Result{}, err
+	}
+	if !ready {
+		quorum.Status.PKIReady = false
+		setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionFalse, "Issuing",
+			"cert-manager has not finished issuing member and client certificates")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+	quorum.Status.PKIReady = true
+	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
+		"All member and client certificates are ready")
+
+	// Status: members, endpoints, client secret.
+	status := quorum.Status
+	status.ObservedGeneration = quorum.Generation
+	status.ClientSecretRef = clientSecretName(quorum.Name)
+	status.Members = nil
+	status.Endpoints = nil
+	for _, p := range placements {
+		m := quorumv1alpha1.MemberStatus{
+			Name:              memberName(quorum.Name, p.DataPlane),
+			DataPlane:         p.DataPlane,
+			AdvertisedAddress: p.NodeIP,
+			PeerEndpoint:      fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
+			ClientEndpoint:    fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort),
+		}
+		status.Members = append(status.Members, m)
+		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
+	}
+	quorum.Status = status
+	if err := r.Status().Update(ctx, &quorum); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// M4+: project QuorumMembers, aggregate health, roll updates.
+	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// validate enforces the MVP shape: exactly 3 members on 3 distinct data
+// planes (ADR-0017).
+func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
+	if q.Spec.Members != len(q.Spec.DataPlanes) {
+		return fmt.Errorf("spec.members (%d) must equal the number of dataPlanes (%d)",
+			q.Spec.Members, len(q.Spec.DataPlanes))
+	}
+	if q.Spec.Members != 3 {
+		return fmt.Errorf("spec.members must be 3 in the MVP (got %d)", q.Spec.Members)
+	}
+	if q.Spec.Image == "" {
+		return fmt.Errorf("spec.image is required")
+	}
+	seen := map[string]bool{}
+	for _, dp := range q.Spec.DataPlanes {
+		if seen[dp.Name] {
+			return fmt.Errorf("duplicate dataPlane name %q", dp.Name)
+		}
+		seen[dp.Name] = true
+		if dp.KubeconfigSecret.Name == "" {
+			return fmt.Errorf("dataPlane %q: kubeconfigSecret.name is required", dp.Name)
+		}
+	}
+	return nil
+}
+
+func (r *EtcdQuorumReconciler) ensureFinalizer(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+	if containsString(q.Finalizers, finalizerName) {
+		return nil
+	}
+	q.Finalizers = append(q.Finalizers, finalizerName)
+	return r.Update(ctx, q)
+}
+
+func (r *EtcdQuorumReconciler) finalize(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+	// M6 lands data-plane cleanup here; local PKI is ownerRef'd (auto GC).
+	if err := r.cleanupDataplanes(ctx, q); err != nil {
+		return err
+	}
+	if containsString(q.Finalizers, finalizerName) {
+		q.Finalizers = removeString(q.Finalizers, finalizerName)
+		return r.Update(ctx, q)
+	}
+	return nil
+}
+
+func (r *EtcdQuorumReconciler) record(q *quorumv1alpha1.EtcdQuorum, t, reason, msg string) {
+	if r.Recorder != nil {
+		r.Recorder.Event(q, t, reason, msg)
+	}
+}
+
+func setCondition(ctx context.Context, r *EtcdQuorumReconciler, q *quorumv1alpha1.EtcdQuorum,
+	t string, status metav1.ConditionStatus, reason, message string) {
+	changed := meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{
+		Type: t, Status: status, Reason: reason, Message: message,
+		ObservedGeneration: q.Generation,
+	})
+	if !changed {
+		return
+	}
+	if err := r.Status().Update(ctx, q); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to update EtcdQuorum condition", "type", t)
+	}
+}
+
+func containsString(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func removeString(s []string, v string) []string {
+	out := s[:0]
+	for _, x := range s {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *EtcdQuorumReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorderFor("etcdquorum-controller")
+	}
+	if r.dataplane == nil {
+		r.dataplane = newDataplaneCache()
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&quorumv1alpha1.EtcdQuorum{}).
+		Named("etcdquorum").
+		Complete(r)
+}
