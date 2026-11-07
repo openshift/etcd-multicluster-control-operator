@@ -146,11 +146,3 @@ func (r *EtcdQuorumReconciler) resolvePlacements(ctx context.Context, q *quorumv
 	}
 	return placements, nil
 }
-
-// cleanupDataplanes removes projected resources; implemented with the
-// projection milestone (M6). Referenced by the finalizer path.
-func (r *EtcdQuorumReconciler) cleanupDataplanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
-	// Projected QuorumMembers/namespaces are removed in M6; the MVP
-	// currently removes only what ownerRefs already garbage-collect.
-	return nil
-}

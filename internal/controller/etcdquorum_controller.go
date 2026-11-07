@@ -30,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
 )
 
 const (
@@ -119,12 +120,21 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
 		"All member and client certificates are ready")
 
-	// Status: members, endpoints, client secret.
+	// Projection: per-quorum namespace, copied PKI, and the QuorumMember
+	// CR on every data plane (ADR-0014).
+	if err := r.projectMembers(ctx, &quorum, placements); err != nil {
+		log.Error(err, "Failed to project members to data planes")
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "ProjectionFailed", err.Error())
+		return ctrl.Result{}, err
+	}
+
+	// Build status: members, endpoints, client secret, pod phases.
 	status := quorum.Status
 	status.ObservedGeneration = quorum.Generation
 	status.ClientSecretRef = clientSecretName(quorum.Name)
 	status.Members = nil
 	status.Endpoints = nil
+	allReady := true
 	for _, p := range placements {
 		m := quorumv1alpha1.MemberStatus{
 			Name:              memberName(quorum.Name, p.DataPlane),
@@ -133,16 +143,67 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			PeerEndpoint:      fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
 			ClientEndpoint:    fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort),
 		}
+		if remote, err := r.dataplane.dpClient(ctx, r.Client, quorum.Namespace,
+			dataPlaneRef(quorum.Spec.DataPlanes, p.DataPlane)); err == nil {
+			var qm memberv1alpha1.QuorumMember
+			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
+				m.PodPhase = qm.Status.PodPhase
+				if !qm.Status.Ready || qm.Status.Image != quorum.Spec.Image {
+					allReady = false
+				}
+			} else {
+				allReady = false
+			}
+		} else {
+			allReady = false
+		}
 		status.Members = append(status.Members, m)
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
-	quorum.Status = status
-	if err := r.Status().Update(ctx, &quorum); err != nil {
-		return ctrl.Result{}, err
-	}
 
-	// M4+: project QuorumMembers, aggregate health, roll updates.
+	if !allReady {
+		quorum.Status = status
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
+			"Projected members are not all running the desired image yet")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+	setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionTrue, "MembersReady",
+		"All projected members are running the desired image")
+
+	// Health gate: probe every member with the quorum client certificate.
+	snap, err := r.probeHealth(ctx, &quorum, quorum.Spec.Members)
+	if err != nil {
+		log.Error(err, "Failed to probe quorum health")
+		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	for i := range status.Members {
+		status.Members[i].Health = snap.healthFor(status.Members[i].ClientEndpoint)
+		status.Members[i].ServerVersion = snap.versionFor(status.Members[i].ClientEndpoint)
+	}
+	if !snap.Healthy {
+		quorum.Status = status
+		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
+			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
+				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	status.AppliedImage = quorum.Spec.Image
+	quorum.Status = status
+	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
+		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
+
+	// M5 lands controlled updates here (image roll, one member at a time).
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+func dataPlaneRef(refs []quorumv1alpha1.DataPlaneRef, name string) quorumv1alpha1.DataPlaneRef {
+	for _, r := range refs {
+		if r.Name == name {
+			return r
+		}
+	}
+	return quorumv1alpha1.DataPlaneRef{Name: name}
 }
 
 // validate enforces the MVP shape: exactly 3 members on 3 distinct data

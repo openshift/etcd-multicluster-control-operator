@@ -1,0 +1,131 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+)
+
+// healthSnapshot is the quorum state as probed with the client
+// certificate (clientv3, pinned to the 3.5 line — it speaks to both 3.5
+// and 3.6 servers during mixed-version windows).
+type healthSnapshot struct {
+	Healthy     bool
+	HasLeader   bool
+	MemberCount int
+	Learners    int
+	Unstarted   int
+	Versions    map[string]string // endpoint -> server version
+	Errors      map[string]string // endpoint -> probe error
+}
+
+// probeHealth connects to every member endpoint with the quorum client
+// certificate and reports membership + per-endpoint health. Healthy means:
+// exactly the expected voters, no learners, no unstarted members, every
+// endpoint answering, and a leader present.
+func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+	expectedMembers int) (*healthSnapshot, error) {
+
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: clientSecretName(q.Name)}, secret); err != nil {
+		return nil, fmt.Errorf("reading client secret: %w", err)
+	}
+	cert, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"])
+	if err != nil {
+		return nil, fmt.Errorf("loading client keypair: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(secret.Data["ca.crt"]) {
+		return nil, fmt.Errorf("parsing client CA bundle")
+	}
+
+	endpoints := q.Status.Endpoints
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no member endpoints in status")
+	}
+
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   endpoints,
+		DialTimeout: 5 * time.Second,
+		TLS: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			RootCAs:      pool,
+			MinVersion:   tls.VersionTLS12,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("connecting to quorum: %w", err)
+	}
+	defer cli.Close()
+
+	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
+
+	ml, err := cli.MemberList(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing members: %w", err)
+	}
+	snap.MemberCount = len(ml.Members)
+	for _, m := range ml.Members {
+		if m.IsLearner {
+			snap.Learners++
+		}
+		if m.Name == "" {
+			snap.Unstarted++
+		}
+	}
+
+	for _, ep := range endpoints {
+		st, err := cli.Status(ctx, ep)
+		if err != nil {
+			snap.Errors[ep] = err.Error()
+			continue
+		}
+		snap.Versions[ep] = st.Version
+		if st.Leader != 0 {
+			snap.HasLeader = true
+		}
+	}
+
+	snap.Healthy = snap.MemberCount == expectedMembers &&
+		snap.Learners == 0 && snap.Unstarted == 0 &&
+		len(snap.Errors) == 0 && snap.HasLeader
+	return snap, nil
+}
+
+// healthOf returns the health string for the member whose client endpoint
+// matches, for status reporting.
+func (s *healthSnapshot) healthFor(endpoint string) string {
+	if _, ok := s.Errors[endpoint]; ok {
+		return "Unhealthy"
+	}
+	if _, ok := s.Versions[endpoint]; ok {
+		return "Healthy"
+	}
+	return "Unknown"
+}
+
+func (s *healthSnapshot) versionFor(endpoint string) string { return s.Versions[endpoint] }
