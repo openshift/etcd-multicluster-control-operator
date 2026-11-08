@@ -193,6 +193,30 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
 
+	// Single stable endpoint: publish the VIP URL and report its
+	// reachability with a TCP probe — the same check an L4 load balancer
+	// performs. EndpointReady is reported, never required for
+	// QuorumHealthy: a quorum whose VIP is down still has a healthy raft
+	// group.
+	status.Endpoint = endpointURL(quorum.Spec.Endpoint)
+	if err := probeEndpoint(ctx, status.Endpoint, 2*time.Second); err != nil {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               quorumv1alpha1.ConditionEndpointReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             "VIPUnreachable",
+			Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
+			ObservedGeneration: quorum.Generation,
+		})
+	} else {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               quorumv1alpha1.ConditionEndpointReady,
+			Status:             metav1.ConditionTrue,
+			Reason:             "VIPReachable",
+			Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
+			ObservedGeneration: quorum.Generation,
+		})
+	}
+
 	if !allReady {
 		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",

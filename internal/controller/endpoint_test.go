@@ -1,0 +1,58 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"net"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+)
+
+var _ = Describe("Endpoint reporting", func() {
+	DescribeTable("endpointURL",
+		func(ep quorumv1alpha1.EndpointSpec, want string) {
+			Expect(endpointURL(ep)).To(Equal(want))
+		},
+		Entry("defaults the port to 2379",
+			quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local"}, "https://quorum1-vip.quorum.local:2379"),
+		Entry("keeps an explicit port",
+			quorumv1alpha1.EndpointSpec{Host: "10.0.0.5", Port: 22379}, "https://10.0.0.5:22379"),
+	)
+
+	It("probes a listening TCP endpoint successfully", func() {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = l.Close() })
+		Expect(probeEndpoint(ctx, "https://"+l.Addr().String(), 2*time.Second)).To(Succeed())
+	})
+
+	It("fails to probe a closed port", func() {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
+		addr := l.Addr().String()
+		Expect(l.Close()).To(Succeed())
+		Expect(probeEndpoint(ctx, "https://"+addr, 2*time.Second)).NotTo(Succeed())
+	})
+
+	It("fails to probe a URL without a port", func() {
+		Expect(probeEndpoint(ctx, "https://quorum1-vip.quorum.local", 2*time.Second)).NotTo(Succeed())
+	})
+})
