@@ -1,6 +1,6 @@
 # The fleet CR (ADR-0014): one EtcdQuorum on the management cluster; the
 # data-plane kubeconfig Secrets are provisioned by harness/deploy.sh.
-apiVersion: quorum.io/v1alpha1
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdQuorum
 metadata:
   name: quorum1

@@ -29,13 +29,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 // sourceHashAnnotation carries a hash of the source Secret's data so
 // cert-manager renewals re-propagate on the next reconcile (ADR-0015).
-const sourceHashAnnotation = "quorum.io/source-hash"
+const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash"
 
 // projectMembers creates, on every data plane, the per-quorum namespace,
 // copies of the issued PKI Secrets, and the projected QuorumMember CR

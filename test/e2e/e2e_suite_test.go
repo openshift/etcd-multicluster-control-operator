@@ -28,7 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/test/utils"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/test/utils"
 )
 
 var (

@@ -28,8 +28,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/version"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
 )
 
 // nolint:unused
@@ -43,7 +43,7 @@ func SetupEtcdQuorumWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-quorum-io-v1alpha1-etcdquorum,mutating=false,failurePolicy=fail,sideEffects=None,groups=quorum.io,resources=etcdquorums,verbs=create;update,versions=v1alpha1,name=vetcdquorum-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdquorum,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=etcdquorums,verbs=create;update,versions=v1alpha1,name=vetcdquorum-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // EtcdQuorumValidator validates EtcdQuorum resources: spec.etcdVersion
 // must be a comparable X.Y.Z core, and the desired etcd version may never
@@ -88,7 +88,7 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
 	if newV.Before(oldV) {
 		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+			schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdQuorum"},
 			newObj.Name, field.ErrorList{
 				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
 					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
@@ -111,7 +111,7 @@ func validateEtcdVersion(obj *quorumv1alpha1.EtcdQuorum) error {
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdQuorum"},
 		obj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "etcdVersion"), obj.Spec.EtcdVersion,
 				"etcdVersion must be an X.Y.Z version core (for example 3.6.16)"),
@@ -144,7 +144,7 @@ func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
 	if len(errs) == 0 {
 		return nil
 	}
-	return apierrors.NewInvalid(schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"}, obj.Name, errs)
+	return apierrors.NewInvalid(schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdQuorum"}, obj.Name, errs)
 }
 
 // validateDataPlaneTransition enforces the transition grammar: growing
@@ -180,7 +180,7 @@ func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) erro
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdQuorum"},
 		newObj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "dataPlanes"), sortedSet(newSet), msg),
 		})

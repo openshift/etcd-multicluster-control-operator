@@ -340,7 +340,7 @@ parent design repository is the authority, and
 
 Plans, priorities, TODOs and open questions are **never** written into this
 repository's documents or code comments. They live as GitLab work items on
-the `scuppett/etcd-quorum-operator` project, which is the single place work
+the `scuppett/etcd-multicluster-operator` project, which is the single place work
 is prioritized and coordinated.
 
 - Documents (`README.md`, `AGENTS.md`) and ADRs in the parent repository

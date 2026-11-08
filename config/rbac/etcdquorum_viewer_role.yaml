@@ -1,7 +1,7 @@
 # This rule is not used by the project control itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants read-only access to quorum.io resources.
+# Grants read-only access to etcd-multicluster.managed.openshift.io resources.
 # This role is intended for users who need visibility into these resources
 # without permissions to modify them. It is ideal for monitoring purposes and limited-access viewing.
 
@@ -14,7 +14,7 @@ metadata:
   name: etcdquorum-viewer-role
 rules:
 - apiGroups:
-  - quorum.io
+  - etcd-multicluster.managed.openshift.io
   resources:
   - etcdquorums
   verbs:
@@ -22,7 +22,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - quorum.io
+  - etcd-multicluster.managed.openshift.io
   resources:
   - etcdquorums/status
   verbs:

@@ -3,20 +3,20 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: io
+domain: managed.openshift.io
 layout:
 - go.kubebuilder.io/v4
 projectName: control
-repo: gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control
+repo: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: io
-  group: quorum
+  domain: managed.openshift.io
+  group: etcd-multicluster
   kind: EtcdQuorum
-  path: gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1
+  path: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1
   version: v1alpha1
   webhooks:
     validation: true

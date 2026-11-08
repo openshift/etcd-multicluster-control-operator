@@ -29,14 +29,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
 	// finalizerName gates teardown of projected resources on the data
 	// planes (ADR-0017: never silently force).
-	finalizerName = "quorum.io/cleanup"
+	finalizerName = "etcd-multicluster.managed.openshift.io/cleanup"
 
 	conditionMembersReady  = "MembersReady"
 	conditionPKIReady      = "PKIReady"
@@ -62,9 +62,9 @@ type EtcdQuorumReconciler struct {
 	dataplane *dataplaneCache
 }
 
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/finalizers,verbs=update
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdquorums,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdquorums/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdquorums/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch

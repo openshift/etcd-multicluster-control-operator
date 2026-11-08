@@ -34,7 +34,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - quorum.io
+  - etcd-multicluster.managed.openshift.io
   resources:
   - etcdquorums
   verbs:
@@ -46,13 +46,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - quorum.io
+  - etcd-multicluster.managed.openshift.io
   resources:
   - etcdquorums/finalizers
   verbs:
   - update
 - apiGroups:
-  - quorum.io
+  - etcd-multicluster.managed.openshift.io
   resources:
   - etcdquorums/status
   verbs:

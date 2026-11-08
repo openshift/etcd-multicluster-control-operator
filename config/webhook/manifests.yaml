@@ -10,12 +10,12 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-quorum-io-v1alpha1-etcdquorum
+      path: /validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdquorum
   failurePolicy: Fail
   name: vetcdquorum-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - quorum.io
+    - etcd-multicluster.managed.openshift.io
     apiVersions:
     - v1alpha1
     operations:

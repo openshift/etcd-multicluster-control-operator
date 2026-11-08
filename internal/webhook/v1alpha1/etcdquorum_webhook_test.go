@@ -20,7 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -74,7 +74,7 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstru
 		})
 	}
 	return &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "quorum.io/v1alpha1",
+		"apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",
 		"kind":       "EtcdQuorum",
 		"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
 		"spec": map[string]interface{}{

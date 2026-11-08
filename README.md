@@ -6,7 +6,7 @@ desired state of a multi-cluster etcd quorum, and drives member clusters
 
 ## What it does
 
-- **`EtcdQuorum` API** (`quorum.io/v1alpha1`): the desired quorum — member
+- **`EtcdQuorum` API** (`etcd-multicluster.managed.openshift.io/v1alpha1`): the desired quorum — member
   count (1 or 3), operand image, and the data planes that host members,
   each referenced by a kubeconfig Secret on the management cluster.
 - **Projection**: creates and maintains one `QuorumMember` per member on
@@ -42,4 +42,4 @@ The decisions behind this operator are the ADRs in the parent
 repository (`../docs/adr/`), and API changes must pass the conventions in
 `ADR-0020` and `../docs/api-review-checklist.md`. Priorities and planned
 work are tracked as GitLab work items on the
-`scuppett/etcd-quorum-operator` project, not in this repository.
+`scuppett/etcd-multicluster-operator` project, not in this repository.

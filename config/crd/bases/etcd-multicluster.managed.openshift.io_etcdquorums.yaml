@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: etcdquorums.quorum.io
+  name: etcdquorums.etcd-multicluster.managed.openshift.io
 spec:
-  group: quorum.io
+  group: etcd-multicluster.managed.openshift.io
   names:
     kind: EtcdQuorum
     listKind: EtcdQuorumList
