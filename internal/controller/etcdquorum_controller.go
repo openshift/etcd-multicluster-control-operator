@@ -177,7 +177,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			dataPlaneRef(quorum.Spec.DataPlanes, p.DataPlane)); err == nil {
 			var qm memberv1alpha1.QuorumMember
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
-				m.PodStatus = qm.Status.PodName
+				m.PodStatus = memberPodStatus(&qm)
 				// Compare against the member's OWN spec: during a roll the
 				// fleet is intentionally mixed-version.
 				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {

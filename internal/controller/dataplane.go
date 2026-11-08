@@ -172,6 +172,16 @@ func memberReady(qm *memberv1alpha1.QuorumMember) metav1.ConditionStatus {
 	return metav1.ConditionUnknown
 }
 
+// memberPodStatus derives the member pod's state for status reporting
+// from the PodRunning condition reason (Running, Pending, Failed,
+// NotReady, or Unknown when no condition exists yet).
+func memberPodStatus(qm *memberv1alpha1.QuorumMember) string {
+	if c := meta.FindStatusCondition(qm.Status.Conditions, "PodRunning"); c != nil {
+		return c.Reason
+	}
+	return "Unknown"
+}
+
 // memberPeerURL is the member's advertised peer URL (ADR-0013).
 func memberPeerURL(p memberPlacement) string {
 	return fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort)
