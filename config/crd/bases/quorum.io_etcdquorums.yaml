@@ -251,10 +251,11 @@ spec:
               knownDataPlanes:
                 description: |-
                   knownDataPlanes records every data plane this quorum has used.
-                  Shrunk-away planes leave the spec but still need their projections
-                  cleaned up during member removal and finalization; their kubeconfig
-                  references are resolved from here. The list must contain at least
-                  one and at most three entries.
+                  Shrunk-away and replaced planes leave the spec but still need their
+                  projections cleaned up during member removal, retirement, and
+                  finalization; their kubeconfig references are resolved from here.
+                  The list grows with the quorum's history, not its size: it must
+                  contain at least one and at most 32 entries.
                 items:
                   description: DataPlaneRef references one member cluster.
                   properties:
@@ -294,7 +295,7 @@ spec:
                   - kubeconfigSecret
                   - name
                   type: object
-                maxItems: 3
+                maxItems: 32
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
@@ -304,8 +305,9 @@ spec:
                   plane, peer URL) so removal — including unstarted learners, which
                   etcd lists namelessly — can attribute members to their data planes
                   for projection cleanup. The peer URL is the only identity an
-                  unstarted learner has. The list must contain at least one and at
-                  most three entries.
+                  unstarted learner has. The list grows with the quorum's history of
+                  replacements, not its size: it must contain at least one and at
+                  most 32 entries.
                 items:
                   description: KnownMember maps a member identity to its placement.
                   properties:
@@ -335,7 +337,7 @@ spec:
                   required:
                   - memberName
                   type: object
-                maxItems: 3
+                maxItems: 32
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic

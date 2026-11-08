@@ -122,8 +122,9 @@ type QuorumMemberSpec struct {
 
 	// initialCluster is the member list the member boots with: for
 	// founding members the full static list, for joining members the
-	// current voters plus themselves. It must contain at least one and at
-	// most three entries.
+	// current voters plus themselves — at most four entries, since a
+	// joiner starts against every voter of a three-member quorum plus
+	// itself. It must contain at least one entry.
 	//
 	// + ---
 	//
@@ -133,7 +134,7 @@ type QuorumMemberSpec struct {
 	//
 	// +required
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:MaxItems=4
 	// +listType=atomic
 	InitialCluster []MemberPeer `json:"initialCluster,omitempty"`
 

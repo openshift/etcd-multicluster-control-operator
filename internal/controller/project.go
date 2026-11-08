@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
@@ -61,7 +62,7 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 				break
 			}
 		}
-		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new"); err != nil {
+		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false); err != nil {
 			return err
 		}
 	}
@@ -69,15 +70,20 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 }
 
 // projectMember ensures one data plane's namespace, copied PKI Secrets,
-// and QuorumMember CR. initialCluster and clusterState apply only at CR
-// creation (etcd ignores the --initial-* flags whenever a data dir
-// exists, so preserving them avoids pointless restarts); on existing CRs
-// the image is also deliberately NOT reconciled — a blanket image update
-// would restart every member at once and drop the quorum. Image changes
-// are rolled one member at a time by rollUpdate (ADR-0017).
+// and QuorumMember CR. initialCluster and clusterState are preserved on
+// existing CRs only when refreshInitial is false (etcd ignores the
+// --initial-* flags whenever a data dir exists, so preserving them
+// avoids pointless restarts) — a joining member is (re)projected with
+// refreshInitial true, because its data dir is wiped first and the
+// flags then MUST match the live member set (a stale initial-cluster
+// fails etcd's join validation with "member count is unequal"). On
+// existing CRs the image is also deliberately NOT reconciled — a
+// blanket image update would restart every member at once and drop the
+// quorum. Image changes are rolled one member at a time by rollUpdate
+// (ADR-0017).
 func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
 	dp quorumv1alpha1.DataPlaneRef, placement memberPlacement,
-	initialCluster []memberv1alpha1.MemberPeer, clusterState string) error {
+	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool) error {
 
 	remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
 	if err != nil {
@@ -137,10 +143,14 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 	if err != nil {
 		return fmt.Errorf("reading QuorumMember on %s: %w", dp.Name, err)
 	}
-	// Immutable-after-creation fields keep their live values.
+	// Immutable-after-creation fields keep their live values — except
+	// the bootstrap flags of a joining member, which must match the live
+	// member set (see the comment on refreshInitial).
 	desired.Spec.Image = existing.Spec.Image
-	desired.Spec.InitialCluster = existing.Spec.InitialCluster
-	desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
+	if !refreshInitial {
+		desired.Spec.InitialCluster = existing.Spec.InitialCluster
+		desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
+	}
 	desired.Spec.DataDir = existing.Spec.DataDir
 	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		existing.Spec = desired.Spec
@@ -240,4 +250,37 @@ func (r *EtcdQuorumReconciler) cleanupDataplanes(ctx context.Context, q *quorumv
 		}
 	}
 	return nil
+}
+
+// cleanupRetiredPlanes deletes the quorum's namespace on known data
+// planes that the live spec no longer includes (ADR-0021). Member
+// removal skips namespace deletion when a plane is unreachable, and a
+// same-size replacement retires a plane mid-flight — this steady-state
+// pass cleans the residue once the plane is reachable again. The live
+// spec is re-read through the uncached API reader so a concurrent
+// re-add cannot race the deletion.
+func (r *EtcdQuorumReconciler) cleanupRetiredPlanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) {
+	var live quorumv1alpha1.EtcdQuorum
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+		return
+	}
+	specPlanes := map[string]bool{}
+	for _, dp := range live.Spec.DataPlanes {
+		specPlanes[dp.Name] = true
+	}
+	for _, dp := range q.Status.KnownDataPlanes {
+		if specPlanes[dp.Name] {
+			continue
+		}
+		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+		if err != nil {
+			// Unreachable (the revived-plane case retries next reconcile)
+			// or the kubeconfig Secret is gone; nothing to do.
+			continue
+		}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
+		if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
+			logf.FromContext(ctx).Error(err, "Failed to clean retired plane", "dataPlane", dp.Name)
+		}
+	}
 }

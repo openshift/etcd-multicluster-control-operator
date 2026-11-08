@@ -177,14 +177,15 @@ type EtcdQuorumStatus struct {
 	MemberStatuses []MemberStatus `json:"memberStatuses,omitempty"`
 
 	// knownDataPlanes records every data plane this quorum has used.
-	// Shrunk-away planes leave the spec but still need their projections
-	// cleaned up during member removal and finalization; their kubeconfig
-	// references are resolved from here. The list must contain at least
-	// one and at most three entries.
+	// Shrunk-away and replaced planes leave the spec but still need their
+	// projections cleaned up during member removal, retirement, and
+	// finalization; their kubeconfig references are resolved from here.
+	// The list grows with the quorum's history, not its size: it must
+	// contain at least one and at most 32 entries.
 	//
 	// +optional
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
 
@@ -192,12 +193,13 @@ type EtcdQuorumStatus struct {
 	// plane, peer URL) so removal — including unstarted learners, which
 	// etcd lists namelessly — can attribute members to their data planes
 	// for projection cleanup. The peer URL is the only identity an
-	// unstarted learner has. The list must contain at least one and at
-	// most three entries.
+	// unstarted learner has. The list grows with the quorum's history of
+	// replacements, not its size: it must contain at least one and at
+	// most 32 entries.
 	//
 	// +optional
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
 }

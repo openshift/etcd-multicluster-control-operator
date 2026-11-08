@@ -127,12 +127,12 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("single member", 1, []string{"dp1"}, true),
-			Entry("three members", 3, []string{"dp1", "dp2", "dp3"}, true),
-			Entry("two members rejected", 2, []string{"dp1", "dp2"}, false),
-			Entry("five members rejected", 5, []string{"dp1", "dp2", "dp3", "dp4", "dp5"}, false),
-			Entry("count mismatch rejected", 3, []string{"dp1"}, false),
-			Entry("duplicate data planes rejected", 3, []string{"dp1", "dp1", "dp2"}, false),
+			Entry("single member", int32(1), []string{"dp1"}, true),
+			Entry("three members", int32(3), []string{"dp1", "dp2", "dp3"}, true),
+			Entry("two members rejected", int32(2), []string{"dp1", "dp2"}, false),
+			Entry("five members rejected", int32(5), []string{"dp1", "dp2", "dp3", "dp4", "dp5"}, false),
+			Entry("count mismatch rejected", int32(3), []string{"dp1"}, false),
+			Entry("duplicate data planes rejected", int32(3), []string{"dp1", "dp1", "dp2"}, false),
 		)
 
 		DescribeTable("ValidateUpdate transitions",
@@ -146,13 +146,15 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("grow 1->3 keeping the founder", 1, []string{"dp1"}, 3, []string{"dp1", "dp2", "dp3"}, true),
-			Entry("grow losing the founder rejected", 1, []string{"dp1"}, 3, []string{"dp2", "dp3", "dp4"}, false),
-			Entry("shrink 3->1 keeping a member", 3, []string{"dp1", "dp2", "dp3"}, 1, []string{"dp2"}, true),
-			Entry("shrink keeping a foreign data plane rejected", 3, []string{"dp1", "dp2", "dp3"}, 1, []string{"dp4"}, false),
-			Entry("same-size swap rejected", 3, []string{"dp1", "dp2", "dp3"}, 3, []string{"dp1", "dp2", "dp4"}, false),
-			Entry("same size unchanged", 3, []string{"dp1", "dp2", "dp3"}, 3, []string{"dp1", "dp2", "dp3"}, true),
-			Entry("two members rejected on update", 3, []string{"dp1", "dp2", "dp3"}, 2, []string{"dp1", "dp2"}, false),
+			Entry("grow 1->3 keeping the founder", int32(1), []string{"dp1"}, int32(3), []string{"dp1", "dp2", "dp3"}, true),
+			Entry("grow losing the founder rejected", int32(1), []string{"dp1"}, int32(3), []string{"dp2", "dp3", "dp4"}, false),
+			Entry("shrink 3->1 keeping a member", int32(3), []string{"dp1", "dp2", "dp3"}, int32(1), []string{"dp2"}, true),
+			Entry("shrink keeping a foreign data plane rejected", int32(3), []string{"dp1", "dp2", "dp3"}, int32(1), []string{"dp4"}, false),
+			Entry("one-for-one swap admitted", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp1", "dp2", "dp4"}, true),
+			Entry("same size unchanged", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp1", "dp2", "dp3"}, true),
+			Entry("double swap rejected", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp4", "dp5", "dp3"}, false),
+			Entry("swap at size 1 admitted", int32(1), []string{"dp1"}, int32(1), []string{"dp2"}, true),
+			Entry("two members rejected on update", int32(3), []string{"dp1", "dp2", "dp3"}, int32(2), []string{"dp1", "dp2"}, false),
 		)
 
 		It("explains the superset rule when growth drops a member", func() {
@@ -216,6 +218,12 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 			shrink := quorumWithShape("quorum-scale-lifecycle", 1, "dp2")
 			shrink.ResourceVersion = q.ResourceVersion
 			Expect(k8sClient.Update(ctx, shrink)).To(Succeed())
+			q = shrink
+
+			By("replacing the sole member with a one-for-one swap")
+			swap := quorumWithShape("quorum-scale-lifecycle", 1, "dp9")
+			swap.ResourceVersion = q.ResourceVersion
+			Expect(k8sClient.Update(ctx, swap)).To(Succeed())
 		})
 
 		It("rejects growing through the API server when the founder is dropped", func() {

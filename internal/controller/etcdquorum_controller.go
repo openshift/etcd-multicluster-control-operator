@@ -251,6 +251,12 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
 
+	// Steady state: clean up projections left on retired planes. Removal
+	// skips namespace deletion when a plane is unreachable; a plane that
+	// returns (or a same-size replacement's retired plane) gets cleaned
+	// here on a later reconcile (ADR-0021).
+	r.cleanupRetiredPlanes(ctx, &quorum)
+
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
 }
 

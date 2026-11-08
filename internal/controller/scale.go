@@ -155,6 +155,28 @@ func (r *EtcdQuorumReconciler) reconcileMembership(ctx context.Context, q *quoru
 	}
 	defer cli.Close()
 
+	// Dead-retiree exception to join-first ordering: etcd refuses to add
+	// members ("etcdserver: unhealthy cluster") while a voting member is
+	// down, so a replacement whose retiree is unreachable must remove it
+	// first. Safe: a down member contributes nothing, and its removal
+	// restores a fully healthy (smaller) quorum before the join proceeds.
+	// Healthy retirees keep join-first (ADR-0005/0021).
+	{
+		ml, err := cli.MemberList(ctx)
+		if err != nil {
+			return fmt.Errorf("listing members: %w", err)
+		}
+		drift := classifyMembership(ml.Members, placements)
+		for _, m := range drift.toRemove {
+			if memberReachable(ctx, cli, m) {
+				continue
+			}
+			if err := r.shrinkMember(ctx, q, cli, m, placements); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Grow (resume interrupted learners first, then new members).
 	for _, p := range placements {
 		cctx, cancel := etcdCallCtx(ctx)
@@ -238,7 +260,7 @@ func (r *EtcdQuorumReconciler) growMember(ctx context.Context, q *quorumv1alpha1
 		Name: member, PeerURL: memberPeerURL(p),
 	})
 	if err := r.projectMember(ctx, q, dataPlaneRef(q.Spec.DataPlanes, p.DataPlane), p,
-		initialCluster, "existing"); err != nil {
+		initialCluster, "existing", true); err != nil {
 		return err
 	}
 
@@ -375,6 +397,20 @@ func (r *EtcdQuorumReconciler) moveLeadership(ctx context.Context, q *quorumv1al
 	_, err = cli.MoveLeader(mctx, transferee)
 	mcancel()
 	return err
+}
+
+// memberReachable reports whether a live member answers Status on any of
+// its client URLs (bounded by the per-call timeout).
+func memberReachable(ctx context.Context, cli *clientv3.Client, m *etcdserverpb.Member) bool {
+	for _, ep := range m.ClientURLs {
+		cctx, cancel := etcdCallCtx(ctx)
+		_, err := cli.Status(cctx, ep)
+		cancel()
+		if err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func currentLeader(ctx context.Context, cli *clientv3.Client, endpoints []string) (uint64, error) {

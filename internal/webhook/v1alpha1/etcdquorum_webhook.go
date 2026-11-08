@@ -145,10 +145,11 @@ func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
 	return apierrors.NewInvalid(schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"}, obj.Name, errs)
 }
 
-// validateDataPlaneTransition enforces growth and shrink direction
-// (ADR-0019): at the same size the set must be unchanged (member
-// replacement is not supported); growing must keep every existing member
-// (superset); shrinking must keep only current members (subset).
+// validateDataPlaneTransition enforces the transition grammar: growing
+// must keep every existing member (superset); shrinking must keep only
+// current members (subset); at the same size at most one data plane may
+// be replaced per update — the replacement member joins as a learner
+// and catches up before the retired member is removed.
 func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) error {
 	oldSet := dataPlaneNames(oldObj)
 	newSet := dataPlaneNames(newObj)
@@ -156,8 +157,13 @@ func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) erro
 	var msg string
 	switch {
 	case len(newSet) == len(oldSet):
-		if !equalSets(oldSet, newSet) {
-			msg = "member replacement is not supported: at the same size the data plane set must be unchanged"
+		switch removed := len(setDiff(oldSet, newSet)); {
+		case removed == 0:
+			// unchanged
+		case removed == 1:
+			// one-for-one member replacement
+		default:
+			msg = "at most one data plane may be replaced per update: the replacement member joins as a learner and catches up before the retired member is removed"
 		}
 	case len(newSet) > len(oldSet):
 		if !isSuperset(newSet, oldSet) {
@@ -190,6 +196,17 @@ func dataPlaneNames(q *quorumv1alpha1.EtcdQuorum) map[string]bool {
 
 func equalSets(a, b map[string]bool) bool {
 	return isSuperset(a, b) && isSuperset(b, a)
+}
+
+// setDiff returns the names present in a but absent from b.
+func setDiff(a, b map[string]bool) map[string]bool {
+	diff := map[string]bool{}
+	for name := range a {
+		if !b[name] {
+			diff[name] = true
+		}
+	}
+	return diff
 }
 
 func isSuperset(sup, sub map[string]bool) bool {
