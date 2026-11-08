@@ -121,4 +121,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator => ../operator
+replace gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator => ../member-operator

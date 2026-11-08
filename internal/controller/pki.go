@@ -32,10 +32,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
-// PKI layout per quorum (ADR-0015), all ownerRef'd to the EtcdQuorum:
+// PKI layout per quorum (ADR-0015), all ownerRef'd to the EtcdCluster:
 //
 //	Issuer     <q>-selfsigned   (selfSigned: {})
 //	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
@@ -45,7 +45,7 @@ import (
 //	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
 func clientSecretName(quorum string) string { return quorum + "-client-tls" }
 
-func (r *EtcdQuorumReconciler) ensurePKI(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) (bool, error) {
 
 	if err := r.ensureIssuer(ctx, q, &certmanagerv1.Issuer{
@@ -146,7 +146,7 @@ func certificateReady(cert *certmanagerv1.Certificate) bool {
 // cert-manager needs: a DNS name goes to DNSNames, an IP literal to
 // IPAddresses. The host is taken from the spec, not discovered from the
 // load balancer, so the SAN stays stable across LB recreation.
-func endpointSANs(ep quorumv1alpha1.EndpointSpec) (out struct{ dns, ips []string }) {
+func endpointSANs(ep etcdclusterv1alpha1.EndpointSpec) (out struct{ dns, ips []string }) {
 	host := strings.TrimSpace(ep.Host)
 	if host == "" {
 		return
@@ -165,7 +165,7 @@ func endpointSANs(ep quorumv1alpha1.EndpointSpec) (out struct{ dns, ips []string
 // cert-manager, which re-issues it for as long as the Certificate still
 // exists (it holds a finalizer through its own deletion), and cert-manager
 // deliberately leaves issued Secrets behind otherwise.
-func (r *EtcdQuorumReconciler) cleanupPKI(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	issuers := []client.Object{
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
@@ -221,7 +221,7 @@ func (r *EtcdQuorumReconciler) cleanupPKI(ctx context.Context, q *quorumv1alpha1
 	return nil
 }
 
-func (r *EtcdQuorumReconciler) ensureIssuer(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) ensureIssuer(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	desired *certmanagerv1.Issuer) error {
 	var existing certmanagerv1.Issuer
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
@@ -241,7 +241,7 @@ func (r *EtcdQuorumReconciler) ensureIssuer(ctx context.Context, q *quorumv1alph
 	return r.Update(ctx, &existing)
 }
 
-func (r *EtcdQuorumReconciler) ensureCertificate(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) ensureCertificate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	desired *certmanagerv1.Certificate) error {
 	var existing certmanagerv1.Certificate
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)

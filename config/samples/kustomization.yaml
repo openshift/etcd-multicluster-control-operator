@@ -1,4 +1,4 @@
 ## Append samples of your project ##
 resources:
-- etcd-multicluster_v1alpha1_etcdquorum.yaml
+- etcd-multicluster_v1alpha1_etcdcluster.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

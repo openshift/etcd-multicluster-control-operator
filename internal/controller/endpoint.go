@@ -23,13 +23,13 @@ import (
 	"strings"
 	"time"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
 // endpointURL renders the single stable client URL from the spec. The
 // port mirrors the CRD default so the published URL always carries an
 // explicit port.
-func endpointURL(ep quorumv1alpha1.EndpointSpec) string {
+func endpointURL(ep etcdclusterv1alpha1.EndpointSpec) string {
 	port := ep.Port
 	if port == 0 {
 		port = 2379

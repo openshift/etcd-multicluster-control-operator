@@ -23,18 +23,18 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
 var _ = Describe("Endpoint reporting", func() {
 	DescribeTable("endpointURL",
-		func(ep quorumv1alpha1.EndpointSpec, want string) {
+		func(ep etcdclusterv1alpha1.EndpointSpec, want string) {
 			Expect(endpointURL(ep)).To(Equal(want))
 		},
 		Entry("defaults the port to 2379",
-			quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local"}, "https://quorum1-vip.quorum.local:2379"),
+			etcdclusterv1alpha1.EndpointSpec{Host: "cluster1-vip.quorum.local"}, "https://cluster1-vip.quorum.local:2379"),
 		Entry("keeps an explicit port",
-			quorumv1alpha1.EndpointSpec{Host: "10.0.0.5", Port: 22379}, "https://10.0.0.5:22379"),
+			etcdclusterv1alpha1.EndpointSpec{Host: "10.0.0.5", Port: 22379}, "https://10.0.0.5:22379"),
 	)
 
 	It("probes a listening TCP endpoint successfully", func() {
@@ -53,6 +53,6 @@ var _ = Describe("Endpoint reporting", func() {
 	})
 
 	It("fails to probe a URL without a port", func() {
-		Expect(probeEndpoint(ctx, "https://quorum1-vip.quorum.local", 2*time.Second)).NotTo(Succeed())
+		Expect(probeEndpoint(ctx, "https://cluster1-vip.quorum.local", 2*time.Second)).NotTo(Succeed())
 	})
 })

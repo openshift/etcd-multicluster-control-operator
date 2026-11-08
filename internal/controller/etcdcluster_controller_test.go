@@ -27,10 +27,10 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
-var _ = Describe("EtcdQuorum Controller", func() {
+var _ = Describe("EtcdCluster Controller", func() {
 	Context("When reconciling a resource", func() {
 		const (
 			resourceName      = "test-resource"
@@ -43,29 +43,29 @@ var _ = Describe("EtcdQuorum Controller", func() {
 			Name:      resourceName,
 			Namespace: resourceNamespace,
 		}
-		etcdquorum := &quorumv1alpha1.EtcdQuorum{}
+		etcdcluster := &etcdclusterv1alpha1.EtcdCluster{}
 
 		BeforeEach(func() {
-			By("creating the custom resource for the Kind EtcdQuorum")
-			err := k8sClient.Get(ctx, typeNamespacedName, etcdquorum)
+			By("creating the custom resource for the Kind EtcdCluster")
+			err := k8sClient.Get(ctx, typeNamespacedName, etcdcluster)
 			if err != nil && errors.IsNotFound(err) {
-				resource := &quorumv1alpha1.EtcdQuorum{
+				resource := &etcdclusterv1alpha1.EtcdCluster{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					Spec: quorumv1alpha1.EtcdQuorumSpec{
+					Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 						Members:     3,
 						Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
 						EtcdVersion: "3.6.16",
-						Endpoint: quorumv1alpha1.EndpointSpec{
-							Host: "quorum1-vip.quorum.local",
+						Endpoint: etcdclusterv1alpha1.EndpointSpec{
+							Host: "cluster1-vip.quorum.local",
 							Port: 22379,
 						},
-						DataPlanes: []quorumv1alpha1.DataPlaneRef{
-							{Name: "dp1", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"}},
-							{Name: "dp2", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp2-kubeconfig"}},
-							{Name: "dp3", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp3-kubeconfig"}},
+						DataPlanes: []etcdclusterv1alpha1.DataPlaneRef{
+							{Name: "dp1", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"}},
+							{Name: "dp2", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp2-kubeconfig"}},
+							{Name: "dp3", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp3-kubeconfig"}},
 						},
 					},
 				}
@@ -74,16 +74,16 @@ var _ = Describe("EtcdQuorum Controller", func() {
 		})
 
 		AfterEach(func() {
-			resource := &quorumv1alpha1.EtcdQuorum{}
+			resource := &etcdclusterv1alpha1.EtcdCluster{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Cleanup the specific resource instance EtcdQuorum")
+			By("Cleanup the specific resource instance EtcdCluster")
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		})
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
-			controllerReconciler := &EtcdQuorumReconciler{
+			controllerReconciler := &EtcdClusterReconciler{
 				Client: k8sClient,
 				Scheme: k8sClient.Scheme(),
 			}

@@ -20,20 +20,20 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
 
-func quorumWithImage(name, image string) *quorumv1alpha1.EtcdQuorum {
+func quorumWithImage(name, image string) *etcdclusterv1alpha1.EtcdCluster {
 	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
 	q.Spec.Image = image
 	return q
 }
 
-func quorumWithVersion(name, etcdVersion string) *quorumv1alpha1.EtcdQuorum {
+func quorumWithVersion(name, etcdVersion string) *etcdclusterv1alpha1.EtcdCluster {
 	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
 	q.Spec.EtcdVersion = etcdVersion
 	return q
@@ -42,21 +42,21 @@ func quorumWithVersion(name, etcdVersion string) *quorumv1alpha1.EtcdQuorum {
 // quorumWithShape builds a quorum with members count and the given data
 // planes (dpN gets kubeconfig secret dpN-kubeconfig), fronted by the
 // standard test VIP.
-func quorumWithShape(name string, members int32, dps ...string) *quorumv1alpha1.EtcdQuorum {
-	refs := make([]quorumv1alpha1.DataPlaneRef, 0, len(dps))
+func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1alpha1.EtcdCluster {
+	refs := make([]etcdclusterv1alpha1.DataPlaneRef, 0, len(dps))
 	for _, dp := range dps {
-		refs = append(refs, quorumv1alpha1.DataPlaneRef{
-			Name: dp, KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: dp + "-kubeconfig"},
+		refs = append(refs, etcdclusterv1alpha1.DataPlaneRef{
+			Name: dp, KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: dp + "-kubeconfig"},
 		})
 	}
-	return &quorumv1alpha1.EtcdQuorum{
+	return &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec: quorumv1alpha1.EtcdQuorumSpec{
+		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 			Members:     members,
 			Image:       validImage,
 			EtcdVersion: "3.6.16",
 			DataPlanes:  refs,
-			Endpoint:    quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local", Port: 22379},
+			Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: "cluster1-vip.quorum.local", Port: 22379},
 		},
 	}
 }
@@ -75,7 +75,7 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstru
 	}
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",
-		"kind":       "EtcdQuorum",
+		"kind":       "EtcdCluster",
 		"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
 		"spec": map[string]interface{}{
 			"members":     int64(3),
@@ -87,17 +87,17 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstru
 	}}
 }
 
-var _ = Describe("EtcdQuorum Webhook", func() {
+var _ = Describe("EtcdCluster Webhook", func() {
 	var (
-		obj       *quorumv1alpha1.EtcdQuorum
-		oldObj    *quorumv1alpha1.EtcdQuorum
-		validator EtcdQuorumValidator
+		obj       *etcdclusterv1alpha1.EtcdCluster
+		oldObj    *etcdclusterv1alpha1.EtcdCluster
+		validator EtcdClusterCustomValidator
 	)
 
 	BeforeEach(func() {
 		obj = quorumWithImage("quorum-unit", validImage)
 		oldObj = quorumWithImage("quorum-unit", validImage)
-		validator = EtcdQuorumValidator{}
+		validator = EtcdClusterCustomValidator{}
 	})
 
 	Context("validating individual functions", func() {
@@ -220,7 +220,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 	Context("admission through the API server", func() {
 		It("admits a create with a versioned field", func() {
-			By("creating an EtcdQuorum via the API server")
+			By("creating an EtcdCluster via the API server")
 			q := quorumWithImage("quorum-admit-create", validImage)
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, q)).To(Succeed())
@@ -302,7 +302,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 		It("rejects a create with endpoint port 0", func() {
 			q := rawQuorumWithEndpoint("quorum-port-zero",
-				map[string]interface{}{"host": "quorum1-vip.quorum.local", "port": int64(0)})
+				map[string]interface{}{"host": "cluster1-vip.quorum.local", "port": int64(0)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
@@ -310,7 +310,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 		It("rejects a create with endpoint port 65536", func() {
 			q := rawQuorumWithEndpoint("quorum-port-high",
-				map[string]interface{}{"host": "quorum1-vip.quorum.local", "port": int64(65536)})
+				map[string]interface{}{"host": "cluster1-vip.quorum.local", "port": int64(65536)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
@@ -329,7 +329,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
-			q.Spec.Endpoint.Host = "quorum1-vip.example.com"
+			q.Spec.Endpoint.Host = "cluster1-vip.example.com"
 			q.Spec.Endpoint.Port = 2379
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})

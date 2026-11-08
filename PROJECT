@@ -15,7 +15,7 @@ resources:
   controller: true
   domain: managed.openshift.io
   group: etcd-multicluster
-  kind: EtcdQuorum
+  kind: EtcdCluster
   path: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1
   version: v1alpha1
   webhooks:

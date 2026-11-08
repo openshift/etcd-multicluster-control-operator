@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -103,7 +103,7 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 // membershipDrift probes the live quorum and classifies drift. Errors
 // when the quorum is unreachable or not yet bootstrapped (callers skip
 // membership reconciliation then; the health gate surfaces real outages).
-func (r *EtcdQuorumReconciler) membershipDrift(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) (membershipDrift, error) {
 
 	cli, err := r.quorumClient(ctx, q)
@@ -126,7 +126,7 @@ func (r *EtcdQuorumReconciler) membershipDrift(ctx context.Context, q *quorumv1a
 // (add -> join -> catch up -> promote; ADR-0005's safe ordering), shrink
 // removes members one at a time with leader safety and a health gate
 // between steps.
-func (r *EtcdQuorumReconciler) reconcileMembership(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
 	// Guard against stale snapshots: a spec change (e.g. a flip-back)
@@ -134,7 +134,7 @@ func (r *EtcdQuorumReconciler) reconcileMembership(ctx context.Context, q *quoru
 	// mutations computed from the old spec — a stale grow would re-add
 	// members a fresh shrink just removed, orphaning projections. Re-read
 	// and compare generations; the next reconcile re-classifies.
-	var live quorumv1alpha1.EtcdQuorum
+	var live etcdclusterv1alpha1.EtcdCluster
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 		return err
 	}
@@ -217,7 +217,7 @@ func (r *EtcdQuorumReconciler) reconcileMembership(ctx context.Context, q *quoru
 // (unless an interrupted run already did), project the joining member
 // (state=existing), then promote once etcd accepts it — etcd itself
 // refuses promotion until the learner has caught up.
-func (r *EtcdQuorumReconciler) growMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli *clientv3.Client, p memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
 	member := memberName(p.Quorum, p.DataPlane)
@@ -292,10 +292,10 @@ func (r *EtcdQuorumReconciler) growMember(ctx context.Context, q *quorumv1alpha1
 
 // shrinkMember removes one member: leadership is moved off it first if
 // needed (etcd refuses leader removal), then it is removed from etcd and
-// its data-plane projection (namespace, cascading the QuorumMember, pod,
+// its data-plane projection (namespace, cascading the Member, pod,
 // and copied Secrets) is deleted. Gated on the remaining quorum being
 // healthy with a leader.
-func (r *EtcdQuorumReconciler) shrinkMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli *clientv3.Client, m *etcdserverpb.Member, placements []memberPlacement) error {
 
 	name := m.Name
@@ -365,7 +365,7 @@ func (r *EtcdQuorumReconciler) shrinkMember(ctx context.Context, q *quorumv1alph
 
 // moveLeadership transfers leadership to a surviving voter. MoveLeader
 // must reach the current leader, so it runs on a one-endpoint client.
-func (r *EtcdQuorumReconciler) moveLeadership(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli *clientv3.Client, placements []memberPlacement, leaderID uint64) error {
 
 	cctx, cancel := etcdCallCtx(ctx)

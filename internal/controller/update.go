@@ -27,7 +27,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
@@ -40,7 +40,7 @@ const (
 // rollUpdate moves the quorum to spec.image one member at a time,
 // leader last, with a quorum-health gate between steps (ADR-0017).
 // Membership is never mutated: the gate fails if the member list changes.
-func (r *EtcdQuorumReconciler) rollUpdate(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
 	cli, err := r.quorumClient(ctx, q)
@@ -81,16 +81,16 @@ func (r *EtcdQuorumReconciler) rollUpdate(ctx context.Context, q *quorumv1alpha1
 		if err != nil {
 			return err
 		}
-		var qm memberv1alpha1.QuorumMember
+		var qm memberv1alpha1.Member
 		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
-			return fmt.Errorf("reading QuorumMember %s: %w", member, err)
+			return fmt.Errorf("reading Member %s: %w", member, err)
 		}
 		if qm.Spec.Image == q.Spec.Image {
 			continue // already on the target
 		}
 		qm.Spec.Image = q.Spec.Image
 		if err := remote.Update(ctx, &qm); err != nil {
-			return fmt.Errorf("patching QuorumMember %s to %s: %w", member, q.Spec.Image, err)
+			return fmt.Errorf("patching Member %s to %s: %w", member, q.Spec.Image, err)
 		}
 		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
 
@@ -106,7 +106,7 @@ func (r *EtcdQuorumReconciler) rollUpdate(ctx context.Context, q *quorumv1alpha1
 // healthy again: pod ready on the new image, all endpoints answering, a
 // leader present, the member list unchanged, and the rolled member
 // reporting the target etcd version.
-func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli *clientv3.Client, remote client.Client, p memberPlacement,
 	baseline []uint64, targetVersion string) error {
 
@@ -115,8 +115,8 @@ func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1
 	deadline := time.Now().Add(updateGateTimeout)
 
 	for time.Now().Before(deadline) {
-		// QuorumMember status on the data plane.
-		var qm memberv1alpha1.QuorumMember
+		// Member status on the data plane.
+		var qm memberv1alpha1.Member
 		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil ||
 			memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != q.Spec.Image {
 			time.Sleep(updateGateInterval)

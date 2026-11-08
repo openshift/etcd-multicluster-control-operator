@@ -10,9 +10,9 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdquorum
+      path: /validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdcluster
   failurePolicy: Fail
-  name: vetcdquorum-v1alpha1.kb.io
+  name: vetcdcluster-v1alpha1.kb.io
   rules:
   - apiGroups:
     - etcd-multicluster.managed.openshift.io
@@ -22,5 +22,5 @@ webhooks:
     - CREATE
     - UPDATE
     resources:
-    - etcdquorums
+    - etcdclusters
   sideEffects: None
