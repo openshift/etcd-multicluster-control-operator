@@ -7,7 +7,10 @@ metadata:
   namespace: quorum-system
 spec:
   members: 3
-  image: kind-registry:5000/etcd-member:v3.5.35
+  # Digest-pinned OKD origin-etcd = etcd 3.6.16 (tag 5.1); the
+  # tag->digest / tag->version map lives in harness/lib.sh (#16).
+  image: quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5
+  etcdVersion: "3.6.16"
   endpoint:
     host: quorum1-vip.quorum.local
     port: 22379

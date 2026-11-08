@@ -73,7 +73,7 @@ func (r *EtcdQuorumReconciler) rollUpdate(ctx context.Context, q *quorumv1alpha1
 		}
 	}
 
-	targetVersion := imageVersion(q.Spec.Image)
+	targetVersion := imageVersion(q.Spec.EtcdVersion)
 	for _, p := range order {
 		member := memberName(q.Name, p.DataPlane)
 		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace,
@@ -192,12 +192,13 @@ func idsEqual(a, b []uint64) bool {
 	return true
 }
 
-// imageVersion extracts the core etcd version from an operand image tag
-// ("kind-registry:5000/etcd-member:v3.6.16-hotfix1" -> "3.6.16" — the
-// form etcd reports as its server version); empty when the tag carries
-// no parseable core, which skips the version check.
-func imageVersion(image string) string {
-	v, ok := version.Parse(image)
+// imageVersion normalizes spec.etcdVersion into the form etcd reports as
+// its server version ("3.6.16"); empty when the field carries no
+// parseable core, which skips the version check. The version comes from
+// the explicit spec field, not the image reference — digest-pinned
+// OpenShift etcd images carry no parseable tag (ADR-0025).
+func imageVersion(etcdVersion string) string {
+	v, ok := version.Parse(etcdVersion)
 	if !ok {
 		return ""
 	}

@@ -24,36 +24,33 @@ import (
 )
 
 var _ = Describe("Parse", func() {
-	DescribeTable("extracting the core version",
-		func(image string, expected version.Version) {
-			v, ok := version.Parse(image)
+	DescribeTable("parsing a core version string",
+		func(s string, expected version.Version) {
+			v, ok := version.Parse(s)
 			Expect(ok).To(BeTrue())
 			Expect(v).To(Equal(expected))
 		},
-		Entry("bare v-prefixed tag", "etcd-member:v3.5.35", version.Version{3, 5, 35}),
-		Entry("tag without the v", "etcd-member:3.6.16", version.Version{3, 6, 16}),
-		Entry("registry with port", "kind-registry:5000/etcd-member:v3.6.16", version.Version{3, 6, 16}),
-		Entry("registry without port", "quay.io/org/etcd-member:v4.0.0", version.Version{4, 0, 0}),
-		Entry("zero components", "etcd-member:v0.0.0", version.Version{0, 0, 0}),
-		Entry("dev suffix", "etcd-member:v3.6.16-dev", version.Version{3, 6, 16}),
-		Entry("hotfix suffix", "etcd-member:v3.6.16-hotfix1", version.Version{3, 6, 16}),
-		Entry("sha suffix", "etcd-member:v3.5.35-sha8675abc", version.Version{3, 5, 35}),
-		Entry("suffix without v prefix", "etcd-member:3.5.35-customer7", version.Version{3, 5, 35}),
+		Entry("bare", "3.6.16", version.Version{3, 6, 16}),
+		Entry("leading v", "v3.6.16", version.Version{3, 6, 16}),
+		Entry("zero components", "0.0.0", version.Version{0, 0, 0}),
+		Entry("large components", "12.34.56", version.Version{12, 34, 56}),
 	)
 
-	DescribeTable("rejecting references without a numeric core",
-		func(image string) {
-			_, ok := version.Parse(image)
-			Expect(ok).To(BeFalse(), "expected %q to be unparseable", image)
+	DescribeTable("rejecting non-core strings",
+		func(s string) {
+			_, ok := version.Parse(s)
+			Expect(ok).To(BeFalse(), "expected %q to be unparseable", s)
 		},
-		Entry("latest", "etcd-member:latest"),
-		Entry("bare dev", "etcd-member:dev"),
-		Entry("empty tag", "etcd-member:"),
-		Entry("no tag separator", "etcd-member"),
-		Entry("two components", "etcd-member:v3.5"),
-		Entry("four components", "etcd-member:v3.5.35.1"),
-		Entry("non-numeric component", "etcd-member:v3.x.35"),
-		Entry("only a suffix", "etcd-member:-hotfix1"),
+		Entry("empty", ""),
+		Entry("latest", "latest"),
+		Entry("two components", "3.6"),
+		Entry("four components", "3.6.16.1"),
+		Entry("non-numeric component", "3.x.16"),
+		Entry("negative component", "3.6.-1"),
+		Entry("leading zero", "3.06.16"),
+		Entry("build suffix", "3.6.16-hotfix1"),
+		Entry("an image reference", "quay.io/openshift/origin-etcd@sha256:b525b63b"),
+		Entry("an OCP-style tag", "5.1"),
 	)
 })
 
@@ -73,7 +70,7 @@ var _ = Describe("Before", func() {
 })
 
 var _ = Describe("String", func() {
-	It("renders the core without a suffix or v prefix", func() {
+	It("renders the core without a v prefix", func() {
 		Expect(version.Version{3, 6, 16}.String()).To(Equal("3.6.16"))
 	})
 })

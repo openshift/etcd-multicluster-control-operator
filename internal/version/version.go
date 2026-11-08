@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package version parses and orders etcd operand image versions
-// (ADR-0018). Only the core vX.Y.Z participates in ordering; build
-// suffixes after the first hyphen (-dev, -hotfix1, -sha1…) are tolerated
-// and ignored, so customer-fix image swaps do not trip the downgrade
-// guard.
+// Package version parses and orders etcd versions (ADR-0018, amended by
+// ADR-0025). The version lives in the explicit spec.etcdVersion field —
+// OpenShift etcd images are tagged by OCP version and pinned by digest,
+// so the image reference itself carries no parseable etcd version.
 package version
 
 import (
@@ -27,34 +26,25 @@ import (
 	"strings"
 )
 
-// Version is the comparable core of an operand image tag.
+// Version is the comparable core of an etcd version.
 type Version struct {
 	Major, Minor, Patch int
 }
 
-// Parse extracts and parses the core version from an image reference
-// (registry[:port]/name:vX.Y.Z[-suffix]). The leading "v" is optional.
-// ok is false when the reference carries no parseable numeric core —
-// for example :latest, :dev, or digest pinning.
-func Parse(image string) (Version, bool) {
-	i := strings.LastIndex(image, ":")
-	if i < 0 || i == len(image)-1 {
-		return Version{}, false
-	}
-	tag := image[i+1:]
-	if j := strings.Index(tag, "-"); j >= 0 {
-		tag = tag[:j]
-	}
-	tag = strings.TrimPrefix(tag, "v")
-
-	parts := strings.Split(tag, ".")
+// Parse parses a core version string (X.Y.Z; a leading "v" is
+// tolerated). ok is false for anything without exactly three numeric
+// components — the form the CRD pattern on spec.etcdVersion already
+// restricts, so the webhook never sees a half-parsed field.
+func Parse(s string) (Version, bool) {
+	s = strings.TrimPrefix(s, "v")
+	parts := strings.Split(s, ".")
 	if len(parts) != 3 {
 		return Version{}, false
 	}
 	nums := make([]int, 3)
 	for k, p := range parts {
 		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
+		if err != nil || n < 0 || p != strconv.Itoa(n) {
 			return Version{}, false
 		}
 		nums[k] = n
@@ -75,8 +65,8 @@ func (v Version) Before(o Version) bool {
 	return v.Patch < o.Patch
 }
 
-// String renders the core version (no suffix), the form etcd reports as
-// its server version.
+// String renders the core version — the form etcd reports as its
+// server version.
 func (v Version) String() string {
 	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
 }
