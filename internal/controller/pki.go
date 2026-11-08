@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -38,8 +40,8 @@ import (
 //	Issuer     <q>-selfsigned   (selfSigned: {})
 //	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
 //	Issuer     <q>-issuer        (CA backed by <q>-ca-tls)
-//	Certificate <q>-<dp>          (member serving cert, node-IP SANs,
-//	                              server auth + client auth, secret <q>-<dp>-tls)
+//	Certificate <q>-<dp>          (member serving cert, node-IP and VIP
+//	                              SANs, server auth + client auth, secret <q>-<dp>-tls)
 //	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
 func clientSecretName(quorum string) string { return quorum + "-client-tls" }
 
@@ -77,16 +79,19 @@ func (r *EtcdQuorumReconciler) ensurePKI(ctx context.Context, q *quorumv1alpha1.
 	}
 
 	// One serving certificate per member: SANs cover the advertised node
-	// IP (peers and clients connect there — ADR-0013) and the node name.
-	// A single cert serves both listeners and the peer client-auth role.
+	// IP (peers and clients connect there — ADR-0013), the node name, and
+	// the quorum VIP (clients reaching a member through the endpoint —
+	// ADR-0010/0022). A single cert serves both listeners and the peer
+	// client-auth role.
+	vipSANs := endpointSANs(q.Spec.Endpoint)
 	for _, p := range placements {
 		member := memberName(q.Name, p.DataPlane)
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
 			Spec: certmanagerv1.CertificateSpec{
 				CommonName:  member,
-				DNSNames:    []string{p.NodeName},
-				IPAddresses: []string{p.NodeIP},
+				DNSNames:    append([]string{p.NodeName}, vipSANs.dns...),
+				IPAddresses: append([]string{p.NodeIP}, vipSANs.ips...),
 				Usages: []certmanagerv1.KeyUsage{
 					certmanagerv1.UsageServerAuth,
 					certmanagerv1.UsageClientAuth,
@@ -135,6 +140,23 @@ func certificateReady(cert *certmanagerv1.Certificate) bool {
 		}
 	}
 	return false
+}
+
+// endpointSANs splits the declared VIP host into the SAN kinds
+// cert-manager needs: a DNS name goes to DNSNames, an IP literal to
+// IPAddresses. The host is taken from the spec, not discovered from the
+// load balancer, so the SAN stays stable across LB recreation.
+func endpointSANs(ep quorumv1alpha1.EndpointSpec) (out struct{ dns, ips []string }) {
+	host := strings.TrimSpace(ep.Host)
+	if host == "" {
+		return
+	}
+	if net.ParseIP(host) != nil {
+		out.ips = []string{host}
+		return
+	}
+	out.dns = []string{host}
+	return
 }
 
 // cleanupPKI removes the quorum's PKI explicitly: Certificates and
