@@ -335,3 +335,17 @@ parent design repository is the authority, and
 - Developer notes (ADR references) go below `// + ---` in godoc.
 - After changing the member API in `operator/`, re-vendor here
   (`go mod vendor`) and regenerate manifests.
+
+## Work tracking (binding)
+
+Plans, priorities, TODOs and open questions are **never** written into this
+repository's documents or code comments. They live as GitLab work items on
+the `scuppett/etcd-quorum-operator` project, which is the single place work
+is prioritized and coordinated.
+
+- Documents (`README.md`, `AGENTS.md`) and ADRs in the parent repository
+  describe **current state and history only**. A known limitation may be
+  stated; the plan to fix it belongs to a work item, cited by number.
+- Do not add `TODO`, `FIXME`, "deferred", "future work" or "next milestone"
+  notes. If work is discovered mid-change, open or update a work item and
+  reference it.
