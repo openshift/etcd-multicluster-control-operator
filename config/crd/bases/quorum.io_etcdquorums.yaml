@@ -113,6 +113,44 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
+              endpoint:
+                description: |-
+                  endpoint declares the single stable VIP that fronts the members.
+                  Consumers (kube-apiservers) use it and never the per-member URLs in
+                  status.endpoints.
+                properties:
+                  host:
+                    description: |-
+                      host is the VIP's DNS name or IP address. A DNS name is required
+                      where the load balancer's address is provider-generated; declaring
+                      it here keeps the member certificate SANs stable across LB
+                      recreation. It must not be empty and at most 253 characters.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  port:
+                    default: 2379
+                    description: |-
+                      port is the VIP's client port. When omitted, the default is 2379.
+                      It must be between 1 and 65535, inclusive.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  provider:
+                    default: external
+                    description: |-
+                      provider names who owns the VIP's implementation. External means
+                      the VIP is provisioned outside the operator (harness HAProxy, IaC
+                      NLB) and the operator only declares and health-reports it. When
+                      omitted, the default is external. Must be external or aws-nlb.
+                    enum:
+                    - external
+                    - aws-nlb
+                    type: string
+                required:
+                - host
+                type: object
               image:
                 description: |-
                   image is the operand image reference for every member. The tag must
@@ -140,6 +178,7 @@ spec:
                 type: integer
             required:
             - dataPlanes
+            - endpoint
             - image
             - members
             type: object
@@ -172,9 +211,11 @@ spec:
                   all member and client certificates are issued; MembersReady is true
                   when every projected member runs the desired image; QuorumHealthy
                   is true when the etcd quorum has the expected voters, all endpoints
-                  answer, and a leader exists; Scaling and Updating report in-flight
-                  membership and image changes. The list must contain at least one
-                  and at most 32 entries.
+                  answer, and a leader exists; EndpointReady is true when the declared
+                  VIP answers a health probe (reported, never required for
+                  QuorumHealthy); Scaling and Updating report in-flight membership
+                  and image changes. The list must contain at least one and at most
+                  32 entries.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -235,6 +276,14 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              endpoint:
+                description: |-
+                  endpoint is the single stable client URL, ready for a consumer's
+                  --etcd-servers (for example https://quorum1-vip.example:2379). It
+                  must be at least 1 and at most 320 characters.
+                maxLength: 320
+                minLength: 1
+                type: string
               endpoints:
                 description: |-
                   endpoints are the member client URLs. The list must contain at

@@ -21,6 +21,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// ConditionEndpointReady is True when the VIP is declared, its SAN is
+// present on every member certificate and the VIP answers a health
+// probe. It is reported alongside QuorumHealthy but never gates it: a
+// quorum whose VIP is down still has a healthy raft group.
+const ConditionEndpointReady = "EndpointReady"
+
 // EtcdQuorumSpec defines the desired state of EtcdQuorum: an etcd quorum
 // spanning data-plane clusters, one member per data plane.
 //
@@ -68,6 +74,47 @@ type EtcdQuorumSpec struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +listType=atomic
 	DataPlanes []DataPlaneRef `json:"dataPlanes,omitempty"`
+
+	// endpoint declares the single stable VIP that fronts the members.
+	// Consumers (kube-apiservers) use it and never the per-member URLs in
+	// status.endpoints.
+	//
+	// +required
+	Endpoint EndpointSpec `json:"endpoint,omitzero"`
+}
+
+// EndpointSpec declares the single stable client endpoint (VIP) that
+// fronts every member. Consumers (kube-apiservers) use this and never
+// the per-member URLs in status.endpoints.
+type EndpointSpec struct {
+	// host is the VIP's DNS name or IP address. A DNS name is required
+	// where the load balancer's address is provider-generated; declaring
+	// it here keeps the member certificate SANs stable across LB
+	// recreation. It must not be empty and at most 253 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Host string `json:"host,omitempty"`
+
+	// port is the VIP's client port. When omitted, the default is 2379.
+	// It must be between 1 and 65535, inclusive.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +default=2379
+	Port int32 `json:"port,omitempty"`
+
+	// provider names who owns the VIP's implementation. External means
+	// the VIP is provisioned outside the operator (harness HAProxy, IaC
+	// NLB) and the operator only declares and health-reports it. When
+	// omitted, the default is external. Must be external or aws-nlb.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=external;aws-nlb
+	// +default="external"
+	Provider string `json:"provider,omitempty"`
 }
 
 // DataPlaneRef references one member cluster.
@@ -117,9 +164,11 @@ type EtcdQuorumStatus struct {
 	// all member and client certificates are issued; MembersReady is true
 	// when every projected member runs the desired image; QuorumHealthy
 	// is true when the etcd quorum has the expected voters, all endpoints
-	// answer, and a leader exists; Scaling and Updating report in-flight
-	// membership and image changes. The list must contain at least one
-	// and at most 32 entries.
+	// answer, and a leader exists; EndpointReady is true when the declared
+	// VIP answers a health probe (reported, never required for
+	// QuorumHealthy); Scaling and Updating report in-flight membership
+	// and image changes. The list must contain at least one and at most
+	// 32 entries.
 	//
 	// +optional
 	// +listType=map
@@ -153,6 +202,15 @@ type EtcdQuorumStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	ClientSecretName string `json:"clientSecretName,omitempty"`
+
+	// endpoint is the single stable client URL, ready for a consumer's
+	// --etcd-servers (for example https://quorum1-vip.example:2379). It
+	// must be at least 1 and at most 320 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=320
+	Endpoint string `json:"endpoint,omitempty"`
 
 	// endpoints are the member client URLs. The list must contain at
 	// least one and at most three entries, each between 1 and 1024
