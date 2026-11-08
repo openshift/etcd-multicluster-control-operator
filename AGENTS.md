@@ -318,3 +318,20 @@ make docker-build docker-push IMG=$IMG
 - **controller-runtime**: https://github.com/kubernetes-sigs/controller-runtime
 - **controller-tools**: https://github.com/kubernetes-sigs/controller-tools
 - **Kubebuilder Repo**: https://github.com/kubernetes-sigs/kubebuilder
+
+## Project API Conventions (binding)
+
+All API changes follow the OpenShift API conventions — ADR-0020 in the
+parent design repository is the authority, and
+`docs/api-review-checklist.md` there is the distilled checklist.
+
+- Every API change must pass `make api-lint` (kube-api-linter with the
+  openshift/api rule set) — zero findings.
+- No booleans, int32/int64 only, no `Phase`/`Ref`/`Timestamp` field
+  names, bounded strings/arrays, `+listType` on every array, conditions
+  first in status, documented constraints and enum values, "when
+  omitted" behavior on optional fields, CEL `XValidation` for
+  documented field relationships.
+- Developer notes (ADR references) go below `// + ---` in godoc.
+- After changing the member API in `operator/`, re-vendor here
+  (`go mod vendor`) and regenerate manifests.

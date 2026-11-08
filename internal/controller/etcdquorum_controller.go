@@ -123,12 +123,10 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		quorum.Status.PKIReady = false
 		setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionFalse, "Issuing",
 			"cert-manager has not finished issuing member and client certificates")
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
-	quorum.Status.PKIReady = true
 	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
 		"All member and client certificates are ready")
 
@@ -163,8 +161,8 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// Build status: members, endpoints, client secret, pod phases.
 	status := quorum.Status
 	status.ObservedGeneration = quorum.Generation
-	status.ClientSecretRef = clientSecretName(quorum.Name)
-	status.Members = nil
+	status.ClientSecretName = clientSecretName(quorum.Name)
+	status.MemberStatuses = nil
 	status.Endpoints = nil
 	allReady := true
 	for _, p := range placements {
@@ -179,10 +177,10 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			dataPlaneRef(quorum.Spec.DataPlanes, p.DataPlane)); err == nil {
 			var qm memberv1alpha1.QuorumMember
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
-				m.PodPhase = qm.Status.PodPhase
+				m.PodStatus = qm.Status.PodName
 				// Compare against the member's OWN spec: during a roll the
 				// fleet is intentionally mixed-version.
-				if !qm.Status.Ready || qm.Status.Image != qm.Spec.Image {
+				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
 					allReady = false
 				}
 			} else {
@@ -191,7 +189,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		} else {
 			allReady = false
 		}
-		status.Members = append(status.Members, m)
+		status.MemberStatuses = append(status.MemberStatuses, m)
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
 
@@ -205,15 +203,15 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		"All projected members are running the desired image")
 
 	// Health gate: probe every member with the quorum client certificate.
-	snap, err := r.probeHealth(ctx, &quorum, quorum.Spec.Members, status.Endpoints)
+	snap, err := r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
 	if err != nil {
 		log.Error(err, "Failed to probe quorum health")
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	for i := range status.Members {
-		status.Members[i].Health = snap.healthFor(status.Members[i].ClientEndpoint)
-		status.Members[i].ServerVersion = snap.versionFor(status.Members[i].ClientEndpoint)
+	for i := range status.MemberStatuses {
+		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
+		status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
 	}
 	if !snap.Healthy {
 		quorum.Status = status
@@ -238,13 +236,13 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "Completed",
 			fmt.Sprintf("All members updated to %s", quorum.Spec.Image))
 		// Refresh health and versions after the roll.
-		snap, err = r.probeHealth(ctx, &quorum, quorum.Spec.Members, status.Endpoints)
+		snap, err = r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
 		if err != nil || !snap.Healthy {
 			return ctrl.Result{RequeueAfter: requeueSteady}, nil
 		}
-		for i := range status.Members {
-			status.Members[i].Health = snap.healthFor(status.Members[i].ClientEndpoint)
-			status.Members[i].ServerVersion = snap.versionFor(status.Members[i].ClientEndpoint)
+		for i := range status.MemberStatuses {
+			status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
+			status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
 		}
 	}
 
@@ -268,7 +266,7 @@ func dataPlaneRef(refs []quorumv1alpha1.DataPlaneRef, name string) quorumv1alpha
 // validate enforces the size grammar (ADR-0019): 1 or 3 members, one
 // per distinct data plane.
 func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
-	if q.Spec.Members != len(q.Spec.DataPlanes) {
+	if int(q.Spec.Members) != len(q.Spec.DataPlanes) {
 		return fmt.Errorf("spec.members (%d) must equal the number of dataPlanes (%d)",
 			q.Spec.Members, len(q.Spec.DataPlanes))
 	}

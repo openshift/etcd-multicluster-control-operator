@@ -22,164 +22,293 @@ import (
 )
 
 // EtcdQuorumSpec defines the desired state of EtcdQuorum: an etcd quorum
-// spanning data-plane clusters, one member per data plane (ADR-0009's
-// placement invariant, fixed at three members in the MVP).
+// spanning data-plane clusters, one member per data plane.
+//
+// +kubebuilder:validation:XValidation:rule="self.members == self.dataPlanes.size()",message="members must equal the number of dataPlanes"
 type EtcdQuorumSpec struct {
-	// members is the quorum size: 1 (single-member, can grow) or 3
-	// (ADR-0019). Exactly one etcd member is placed on each data plane.
-	// +kubebuilder:validation:Required
+	// members is the quorum size: exactly one etcd member is placed on
+	// each data plane. When set to 1, the quorum runs a single member,
+	// which can later grow to 3. When set to 3, the quorum runs three
+	// members with quorum-of-two semantics. The value must be 1 or 3,
+	// and must equal the number of dataPlanes. The value must be between
+	// 1 and 3, inclusive.
+	//
+	// +required
 	// +kubebuilder:validation:Enum=1;3
-	Members int `json:"members"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3
+	Members int32 `json:"members,omitempty"`
 
-	// image is the operand image reference for every member.
-	// +kubebuilder:validation:Required
+	// image is the operand image reference for every member. The tag must
+	// carry a vX.Y.Z version core; build suffixes such as -hotfix1 are
+	// allowed, but the version may never move backwards (etcd supports
+	// rolling upgrades only). It must not be empty and must be at most 512
+	// characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	Image string `json:"image"`
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
 
 	// dataPlanes lists the member clusters and how to reach their
-	// Kubernetes APIs (kubeconfig Secrets on this cluster; ADR-0014).
-	// Exactly one etcd member is placed on each; the count must equal
-	// spec.members. The founding member set is static (ADR-0017);
-	// growth and shrink go through the learner/member-removal flows
-	// (ADR-0019).
-	// +kubebuilder:validation:Required
+	// Kubernetes APIs, through kubeconfig Secrets on this cluster. Exactly
+	// one etcd member is placed on each; the count must equal members.
+	// Growth must keep every existing data plane (superset), shrink must
+	// keep only current ones (subset), and at the same size the set must
+	// be unchanged. The list must contain at least one and at most three
+	// entries.
+	//
+	// + ---
+	//
+	// Transition rules are enforced by the validating webhook; see
+	// ADR-0019 in the design repository.
+	//
+	// +required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
-	DataPlanes []DataPlaneRef `json:"dataPlanes"`
+	// +listType=atomic
+	DataPlanes []DataPlaneRef `json:"dataPlanes,omitempty"`
 }
 
 // DataPlaneRef references one member cluster.
 type DataPlaneRef struct {
-	// name is a short data-plane identifier (used in member names).
-	// +kubebuilder:validation:Required
+	// name is a short data-plane identifier, used to derive member names
+	// (quorumName-name). It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name,omitempty"`
 
 	// kubeconfigSecret locates the data-plane kubeconfig on this cluster.
-	// +kubebuilder:validation:Required
-	KubeconfigSecret KubeconfigSecretRef `json:"kubeconfigSecret"`
-}
-
-// KnownMember maps a member identity to its placement.
-type KnownMember struct {
-	// memberName is the etcd member name (<quorum>-<dataPlane>).
-	// +optional
-	MemberName string `json:"memberName,omitempty"`
-
-	// dataPlane is the data plane hosting the member.
-	// +optional
-	DataPlane string `json:"dataPlane,omitempty"`
-
-	// peerURL is the member's advertised peer URL — the only identity an
-	// unstarted learner has.
-	// +optional
-	PeerURL string `json:"peerURL,omitempty"`
+	// It is required.
+	//
+	// +required
+	KubeconfigSecret KubeconfigSecretRef `json:"kubeconfigSecret,omitzero"`
 }
 
 // KubeconfigSecretRef locates a kubeconfig Secret.
 type KubeconfigSecretRef struct {
-	// name of the Secret in this namespace.
-	// +kubebuilder:validation:Required
+	// name is the name of the Secret in this namespace. It must not be
+	// empty and must be at most 253 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name,omitempty"`
 
-	// key holding the kubeconfig (default "kubeconfig").
-	// +kubebuilder:validation:MinLength=1
+	// key is the key of the Secret holding the kubeconfig. When omitted,
+	// the default is kubeconfig, which is part of the API contract. It
+	// must not be empty and must be at most 253 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +default="kubeconfig"
 	Key string `json:"key,omitempty"`
 }
 
 // EtcdQuorumStatus defines the observed state of EtcdQuorum.
+//
+// +kubebuilder:validation:MinProperties=1
 type EtcdQuorumStatus struct {
-	// observedGeneration is the generation most recently reconciled.
+	// conditions represent the state of the quorum. PKIReady is true when
+	// all member and client certificates are issued; MembersReady is true
+	// when every projected member runs the desired image; QuorumHealthy
+	// is true when the etcd quorum has the expected voters, all endpoints
+	// answer, and a leader exists; Scaling and Updating report in-flight
+	// membership and image changes. The list must contain at least one
+	// and at most 32 entries.
+	//
 	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-
-	// appliedImage is the image every member currently runs.
-	// +optional
-	AppliedImage string `json:"appliedImage,omitempty"`
-
-	// pkiReady is true when all member and client certificates are issued.
-	// +optional
-	PKIReady bool `json:"pkiReady,omitempty"`
-
-	// clientSecretRef names the consumer client Certificate's Secret
-	// (ca.crt/tls.crt/tls.key) on this cluster.
-	// +optional
-	ClientSecretRef string `json:"clientSecretRef,omitempty"`
-
-	// knownDataPlanes records every data plane this quorum has used.
-	// Shrunk-away planes leave spec but still need their projections
-	// cleaned up (member removal, finalizer) — their kubeconfig refs are
-	// resolved from here (ADR-0019).
-	// +optional
-	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
-
-	// knownMembers records where each member was placed, so removal —
-	// including unstarted learners, which etcd lists namelessly — can
-	// attribute members to their data planes for projection cleanup
-	// (ADR-0019).
-	// +optional
-	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
-
-	// endpoints are the member client URLs (https://<nodeIP>:12379).
-	// +optional
-	Endpoints []string `json:"endpoints,omitempty"`
-
-	// members is the observed per-member state, aggregated from the data
-	// planes.
-	// +optional
-	Members []MemberStatus `json:"members,omitempty"`
-
-	// conditions represent the current state of the EtcdQuorum resource.
 	// +listType=map
 	// +listMapKey=type
-	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// observedGeneration is the generation most recently reconciled. It
+	// must be at least 1; the apiserver assigns generation 1 at creation,
+	// so 0 is never a valid observation.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// appliedImage is the image every member currently runs; it advances
+	// only after a controlled update completes. It must not be empty and
+	// must be at most 512 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	AppliedImage string `json:"appliedImage,omitempty"`
+
+	// clientSecretName is the name of the Secret holding the consumer
+	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
+	// must not be empty and must be at most 253 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClientSecretName string `json:"clientSecretName,omitempty"`
+
+	// endpoints are the member client URLs. The list must contain at
+	// least one and at most three entries, each between 1 and 1024
+	// characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +listType=atomic
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=1024
+	Endpoints []string `json:"endpoints,omitempty"`
+
+	// memberStatuses is the observed per-member state, aggregated from
+	// the data planes. The list must contain at least one and at most
+	// three entries.
+	//
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +listType=atomic
+	MemberStatuses []MemberStatus `json:"memberStatuses,omitempty"`
+
+	// knownDataPlanes records every data plane this quorum has used.
+	// Shrunk-away planes leave the spec but still need their projections
+	// cleaned up during member removal and finalization; their kubeconfig
+	// references are resolved from here. The list must contain at least
+	// one and at most three entries.
+	//
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +listType=atomic
+	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
+
+	// knownMembers records where each member has been placed (name, data
+	// plane, peer URL) so removal — including unstarted learners, which
+	// etcd lists namelessly — can attribute members to their data planes
+	// for projection cleanup. The peer URL is the only identity an
+	// unstarted learner has. The list must contain at least one and at
+	// most three entries.
+	//
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +listType=atomic
+	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
 }
 
 // MemberStatus is the observed state of one quorum member.
 type MemberStatus struct {
-	// name is the etcd member name (<quorum>-<dataPlane>).
-	// +optional
+	// name is the etcd member name (quorumName-dataPlane). It must not be
+	// empty and must be at most 63 characters. It is always set by the
+	// controller.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name,omitempty"`
 
-	// dataPlane is the member cluster's identifier.
+	// dataPlane is the data plane hosting the member. It must not be
+	// empty and must be at most 63 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
 	DataPlane string `json:"dataPlane,omitempty"`
 
-	// advertisedAddress is the member's node IP.
+	// advertisedAddress is the member's node IP. It must not be empty and
+	// must be at most 45 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
 	AdvertisedAddress string `json:"advertisedAddress,omitempty"`
 
-	// peerEndpoint is the member's advertised peer URL.
+	// peerEndpoint is the member's advertised peer URL. It must not be
+	// empty and must be at most 1024 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	PeerEndpoint string `json:"peerEndpoint,omitempty"`
 
-	// clientEndpoint is the member's advertised client URL.
+	// clientEndpoint is the member's advertised client URL. It must not
+	// be empty and must be at most 1024 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	ClientEndpoint string `json:"clientEndpoint,omitempty"`
 
-	// podPhase mirrors the data-plane QuorumMember's pod phase.
+	// podStatus is the phase of the member pod on its data plane, as
+	// observed by the data-plane operator. It must not be empty and must
+	// be at most 32 characters.
+	//
 	// +optional
-	PodPhase string `json:"podPhase,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	PodStatus string `json:"podStatus,omitempty"`
 
-	// serverVersion is the etcd version the member reports (health probe).
+	// serverVersion is the etcd version the member reports through the
+	// health probe. It must not be empty and must be at most 32
+	// characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
 	ServerVersion string `json:"serverVersion,omitempty"`
 
-	// health is the member's etcd health as probed with the client cert.
+	// health is the member's etcd health as probed with the client
+	// certificate: Healthy, Unhealthy, or Unknown. It must not be empty
+	// and must be at most 32 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
 	Health string `json:"health,omitempty"`
+}
+
+// KnownMember maps a member identity to its placement.
+type KnownMember struct {
+	// memberName is the etcd member name (quorumName-dataPlane). It must
+	// not be empty and must be at most 63 characters. It is always set by
+	// the controller.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	MemberName string `json:"memberName,omitempty"`
+
+	// dataPlane is the data plane hosting the member. It must not be
+	// empty and must be at most 63 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	DataPlane string `json:"dataPlane,omitempty"`
+
+	// peerURL is the member's advertised peer URL — the only identity an
+	// unstarted learner has. It must not be empty and must be at most
+	// 1024 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	PeerURL string `json:"peerURL,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced
-// +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.pkiReady`
-// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`
-// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`
-// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.conditions[?(@.type=='PKIReady')].status`,description="Whether all member and client certificates are issued"
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`,description="Whether the etcd quorum is healthy with a leader"
+// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`,description="Image every member currently runs"
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the quorum was created"
 
 // EtcdQuorum is the Schema for the etcdquorums API: the service instance
 // reconciled on the management cluster.
@@ -187,14 +316,17 @@ type EtcdQuorum struct {
 	metav1.TypeMeta `json:",inline"`
 
 	// metadata is a standard object metadata
+	//
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
 	// spec defines the desired state of EtcdQuorum
+	//
 	// +required
-	Spec EtcdQuorumSpec `json:"spec"`
+	Spec EtcdQuorumSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of EtcdQuorum
+	//
 	// +optional
 	Status EtcdQuorumStatus `json:"status,omitzero"`
 }

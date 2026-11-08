@@ -34,7 +34,7 @@ func quorumWithImage(name, image string) *quorumv1alpha1.EtcdQuorum {
 
 // quorumWithShape builds a quorum with members count and the given data
 // planes (dpN gets kubeconfig secret dpN-kubeconfig).
-func quorumWithShape(name string, members int, dps ...string) *quorumv1alpha1.EtcdQuorum {
+func quorumWithShape(name string, members int32, dps ...string) *quorumv1alpha1.EtcdQuorum {
 	refs := make([]quorumv1alpha1.DataPlaneRef, 0, len(dps))
 	for _, dp := range dps {
 		refs = append(refs, quorumv1alpha1.DataPlaneRef{
@@ -118,7 +118,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 	Context("validating scale shape and transitions (ADR-0019)", func() {
 		DescribeTable("ValidateCreate shape",
-			func(members int, dps []string, admitted bool) {
+			func(members int32, dps []string, admitted bool) {
 				obj := quorumWithShape("quorum-shape", members, dps...)
 				_, err := validator.ValidateCreate(ctx, obj)
 				if admitted {
@@ -136,7 +136,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 		)
 
 		DescribeTable("ValidateUpdate transitions",
-			func(oldMembers int, oldDps []string, newMembers int, newDps []string, admitted bool) {
+			func(oldMembers int32, oldDps []string, newMembers int32, newDps []string, admitted bool) {
 				oldObj = quorumWithShape("quorum-scale", oldMembers, oldDps...)
 				obj = quorumWithShape("quorum-scale", newMembers, newDps...)
 				_, err := validator.ValidateUpdate(ctx, oldObj, obj)

@@ -90,7 +90,7 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 			schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
 			newObj.Name, field.ErrorList{
 				field.Invalid(field.NewPath("spec", "image"), newObj.Spec.Image,
-					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only (ADR-0018)", oldV, newV)),
+					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
 			})
 	}
 	return nil, nil
@@ -122,20 +122,20 @@ func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
 	var errs field.ErrorList
 	if obj.Spec.Members != 1 && obj.Spec.Members != 3 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "members"), obj.Spec.Members,
-			"quorum size must be 1 or 3 (ADR-0019)"))
+			"quorum size must be 1 or 3"))
 	}
-	if len(obj.Spec.DataPlanes) != obj.Spec.Members {
+	if len(obj.Spec.DataPlanes) != int(obj.Spec.Members) {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "dataPlanes"), len(obj.Spec.DataPlanes),
 			fmt.Sprintf("must list exactly %d data plane(s) to match spec.members", obj.Spec.Members)))
 	}
 	seen := map[string]bool{}
-	for _, dp := range obj.Spec.DataPlanes {
+	for i, dp := range obj.Spec.DataPlanes {
 		if dp.Name == "" {
-			errs = append(errs, field.Required(field.NewPath("spec", "dataPlanes"), "dataPlane name is required"))
+			errs = append(errs, field.Required(field.NewPath("spec", "dataPlanes").Index(i), "dataPlane name is required"))
 			continue
 		}
 		if seen[dp.Name] {
-			errs = append(errs, field.Duplicate(field.NewPath("spec", "dataPlanes"), dp.Name))
+			errs = append(errs, field.Duplicate(field.NewPath("spec", "dataPlanes").Index(i), dp.Name))
 		}
 		seen[dp.Name] = true
 	}
@@ -157,15 +157,15 @@ func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) erro
 	switch {
 	case len(newSet) == len(oldSet):
 		if !equalSets(oldSet, newSet) {
-			msg = "member replacement is not supported: at the same size the data plane set must be unchanged (ADR-0019)"
+			msg = "member replacement is not supported: at the same size the data plane set must be unchanged"
 		}
 	case len(newSet) > len(oldSet):
 		if !isSuperset(newSet, oldSet) {
-			msg = "growing must keep every existing member: the new data plane set must be a superset of the old (ADR-0019)"
+			msg = "growing must keep every existing member: the new data plane set must be a superset of the old"
 		}
 	default:
 		if !isSuperset(oldSet, newSet) {
-			msg = "shrinking must keep only current members: the new data plane set must be a subset of the old (ADR-0019)"
+			msg = "shrinking must keep only current members: the new data plane set must be a subset of the old"
 		}
 	}
 	if msg == "" {

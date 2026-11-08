@@ -23,144 +23,229 @@ import (
 
 // QuorumMemberSpec defines the desired state of QuorumMember: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
-// by the control operator (ADR-0014). Everything the member pod needs is
-// resolved by control and stated here — the data-plane operator adds nothing.
+// by the control operator. Everything the member pod needs is resolved by
+// control and stated here; the data-plane operator adds nothing.
 type QuorumMemberSpec struct {
-	// quorumName is the name of the owning quorum; used for labeling.
-	// +kubebuilder:validation:Required
+	// quorumName is the name of the owning quorum, used for labeling. It
+	// must not be empty and must be at most 63 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	QuorumName string `json:"quorumName"`
+	// +kubebuilder:validation:MaxLength=63
+	QuorumName string `json:"quorumName,omitempty"`
 
-	// memberName is the etcd member name (--name); also the pod name.
-	// +kubebuilder:validation:Required
+	// memberName is the etcd member name (--name) and the member pod's
+	// name. It must not be empty and must be at most 63 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	MemberName string `json:"memberName"`
+	// +kubebuilder:validation:MaxLength=63
+	MemberName string `json:"memberName,omitempty"`
 
-	// image is the operand image reference (registry-local in the harness).
-	// +kubebuilder:validation:Required
+	// image is the operand image reference for the etcd member. It must
+	// not be empty and must be at most 512 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	Image string `json:"image"`
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
 
-	// nodeName is the node the member pod is pinned to (its IP is the
-	// advertised address; ADR-0016 hostNetwork placement).
-	// +kubebuilder:validation:Required
+	// nodeName is the node the member pod is pinned to; its IP is the
+	// advertised address. It must not be empty and must be at most 253
+	// characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	NodeName string `json:"nodeName"`
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
 
-	// advertisedAddress is the node IP the member serves on.
-	// +kubebuilder:validation:Required
+	// advertisedAddress is the node IP the member serves on, in IPv4 or
+	// IPv6 textual form. It must not be empty and must be at most 45
+	// characters (the longest possible IP address representation).
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	AdvertisedAddress string `json:"advertisedAddress"`
+	// +kubebuilder:validation:MaxLength=45
+	AdvertisedAddress string `json:"advertisedAddress,omitempty"`
 
-	// clientPort is the etcd client port on the node (default 12379;
-	// kind control-plane nodes already bind 2379 for their own etcd —
-	// ADR-0013).
+	// clientPort is the etcd client port on the node. When omitted, the
+	// default is 12379, which is part of the API contract. The value must
+	// be between 1024 and 65535, inclusive.
+	//
+	// + ---
+	//
+	// The non-standard value avoids kind control-plane nodes' own etcd,
+	// which binds 2379 and 2380.
+	//
+	// +optional
 	// +kubebuilder:validation:Minimum=1024
 	// +kubebuilder:validation:Maximum=65535
-	// +optional
-	ClientPort int `json:"clientPort,omitempty"`
+	// +default=12379
+	ClientPort int32 `json:"clientPort,omitempty"`
 
-	// peerPort is the etcd peer port on the node (default 12380).
+	// peerPort is the etcd peer port on the node. When omitted, the
+	// default is 12380, which is part of the API contract. The value must
+	// be between 1024 and 65535, inclusive.
+	//
+	// + ---
+	//
+	// The non-standard value avoids kind control-plane nodes' own etcd,
+	// which binds 2379 and 2380.
+	//
+	// +optional
 	// +kubebuilder:validation:Minimum=1024
 	// +kubebuilder:validation:Maximum=65535
-	// +optional
-	PeerPort int `json:"peerPort,omitempty"`
+	// +default=12380
+	PeerPort int32 `json:"peerPort,omitempty"`
 
-	// initialClusterToken is the etcd bootstrap token (the quorum name).
-	// +kubebuilder:validation:Required
+	// initialClusterToken is the etcd bootstrap token, by convention the
+	// quorum name. It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	InitialClusterToken string `json:"initialClusterToken"`
+	// +kubebuilder:validation:MaxLength=63
+	InitialClusterToken string `json:"initialClusterToken,omitempty"`
 
-	// initialClusterState is "new" for founding members and "existing"
-	// for members joining a running cluster (learner flow, ADR-0019).
-	// Immutable in effect: etcd ignores the --initial-* flags whenever a
-	// data dir exists. Empty means "new" (pre-existing CRs).
+	// initialClusterState selects how the etcd member treats the
+	// bootstrap configuration. When set to new, the member bootstraps a
+	// fresh cluster from initialCluster. When set to existing, the member
+	// joins a cluster that is already running and must have been
+	// registered with it (for example as a learner) before it starts.
+	// When omitted, the default is new, which is part of the API
+	// contract.
+	//
+	// +optional
 	// +kubebuilder:validation:Enum=new;existing
-	// +kubebuilder:default=new
-	// +optional
+	// +default="new"
 	InitialClusterState string `json:"initialClusterState,omitempty"`
 
 	// initialCluster is the member list the member boots with: for
-	// founding members the full static list (ADR-0017); for joining
-	// members the current voters plus themselves with state "existing".
-	// etcd ignores the --initial-* flags when a data dir exists, so
-	// restarts are safe.
-	// +kubebuilder:validation:Required
+	// founding members the full static list, for joining members the
+	// current voters plus themselves. It must contain at least one and at
+	// most three entries.
+	//
+	// + ---
+	//
+	// etcd ignores the --initial-* flags whenever a data dir exists, so
+	// restarts are safe and this field is immutable in effect. See
+	// ADR-0017 and ADR-0019 in the design repository.
+	//
+	// +required
 	// +kubebuilder:validation:MinItems=1
-	InitialCluster []MemberPeer `json:"initialCluster"`
+	// +kubebuilder:validation:MaxItems=3
+	// +listType=atomic
+	InitialCluster []MemberPeer `json:"initialCluster,omitempty"`
 
-	// dataDir is the host path backing the member's data (hostPath volume;
-	// dev-harness scope only, ADR-0016).
+	// dataDir is the host path backing the member's data. When omitted,
+	// this means the user has no opinion and the value is left to the
+	// platform to choose a good default, which is subject to change over
+	// time. The current default is
+	// /var/lib/etcd-quorum/<quorumName>/<memberName>. It must not be
+	// empty and must be at most 1024 characters.
+	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
 	DataDir string `json:"dataDir,omitempty"`
 
-	// tls references the Secrets holding the member's PKI material
-	// (ADR-0015): ca.crt in caSecretName, tls.crt/tls.key in
-	// certSecretName — the same certificate serves client and peer
-	// listeners and the peer client-auth role.
-	// +kubebuilder:validation:Required
-	TLS QuorumMemberTLS `json:"tls"`
+	// tls references the Secrets holding the member's PKI material: the
+	// quorum CA (ca.crt) and the member serving certificate
+	// (tls.crt/tls.key), the same certificate serving the client and peer
+	// listeners and the peer client-auth role. It is required.
+	//
+	// +required
+	TLS QuorumMemberTLS `json:"tls,omitzero"`
 }
 
 // MemberPeer is one entry of the static etcd initial cluster.
 type MemberPeer struct {
-	// name is the etcd member name.
-	// +kubebuilder:validation:Required
+	// name is the etcd member name. It must not be empty and must be at
+	// most 63 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name,omitempty"`
 
-	// peerURL is the member's advertised peer URL
-	// (https://<nodeIP>:<peerPort>, ADR-0013).
-	// +kubebuilder:validation:Required
+	// peerURL is the member's advertised peer URL. It must not be empty
+	// and must be at most 1024 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	PeerURL string `json:"peerURL"`
+	// +kubebuilder:validation:MaxLength=1024
+	PeerURL string `json:"peerURL,omitempty"`
 }
 
 // QuorumMemberTLS references the member's certificate material.
 type QuorumMemberTLS struct {
-	// caSecretName holds ca.crt (the quorum CA).
-	// +kubebuilder:validation:Required
+	// caSecretName is the name of the Secret holding the quorum CA
+	// (ca.crt) in this namespace. It must not be empty and must be at
+	// most 253 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	CASecretName string `json:"caSecretName"`
+	// +kubebuilder:validation:MaxLength=253
+	CASecretName string `json:"caSecretName,omitempty"`
 
-	// certSecretName holds tls.crt/tls.key (the member serving cert).
-	// +kubebuilder:validation:Required
+	// certSecretName is the name of the Secret holding the member serving
+	// certificate (tls.crt and tls.key) in this namespace. It must not be
+	// empty and must be at most 253 characters.
+	//
+	// +required
 	// +kubebuilder:validation:MinLength=1
-	CertSecretName string `json:"certSecretName"`
+	// +kubebuilder:validation:MaxLength=253
+	CertSecretName string `json:"certSecretName,omitempty"`
 }
 
 // QuorumMemberStatus defines the observed state of QuorumMember.
+//
+// +kubebuilder:validation:MinProperties=1
 type QuorumMemberStatus struct {
-	// podName is the member pod's name.
+	// conditions represent the state of the member's pod as observed by
+	// the data-plane operator. The PodRunning condition is true when the
+	// member pod is running and ready; its reason distinguishes pending,
+	// failed, and not-ready states. The list must contain at least one
+	// and at most 32 entries.
+	//
 	// +optional
-	PodName string `json:"podName,omitempty"`
-
-	// podPhase is the member pod's phase.
-	// +optional
-	PodPhase string `json:"podPhase,omitempty"`
-
-	// ready is true when the member pod reports ready.
-	// +optional
-	Ready bool `json:"ready,omitempty"`
-
-	// image is the image the member pod currently runs.
-	// +optional
-	Image string `json:"image,omitempty"`
-
-	// conditions represent the current state of the QuorumMember resource.
 	// +listType=map
 	// +listMapKey=type
-	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// observedGeneration is the generation most recently reconciled. It
+	// must be at least 1; the apiserver assigns generation 1 at creation,
+	// so 0 is never a valid observation.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// podName is the member pod's name. It must not be empty and must be
+	// at most 253 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	PodName string `json:"podName,omitempty"`
+
+	// image is the image the member pod currently runs. It must not be
+	// empty and must be at most 512 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=qm
-// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.ready`
-// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.podPhase`
-// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.image`
-// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='PodRunning')].status`,description="Whether the member pod is running and ready"
+// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.image`,description="Image the member pod currently runs"
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the member was created"
 
 // QuorumMember is the Schema for the quorummembers API: one etcd member of
 // a cross-cluster quorum, reconciled on the member cluster it lands on.
@@ -168,14 +253,17 @@ type QuorumMember struct {
 	metav1.TypeMeta `json:",inline"`
 
 	// metadata is a standard object metadata
+	//
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
 	// spec defines the desired state of QuorumMember
+	//
 	// +required
-	Spec QuorumMemberSpec `json:"spec"`
+	Spec QuorumMemberSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of QuorumMember
+	//
 	// +optional
 	Status QuorumMemberStatus `json:"status,omitzero"`
 }

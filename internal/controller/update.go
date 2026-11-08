@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+
 	"fmt"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sort"
 	"time"
 
@@ -116,13 +118,13 @@ func (r *EtcdQuorumReconciler) gateMember(ctx context.Context, q *quorumv1alpha1
 		// QuorumMember status on the data plane.
 		var qm memberv1alpha1.QuorumMember
 		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil ||
-			!qm.Status.Ready || qm.Status.Image != q.Spec.Image {
+			memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != q.Spec.Image {
 			time.Sleep(updateGateInterval)
 			continue
 		}
 
 		// Quorum health, membership invariance, and target version.
-		snap, err := r.probeHealth(ctx, q, q.Spec.Members, q.Status.Endpoints)
+		snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), q.Status.Endpoints)
 		ids, idErr := memberIDs(ctx, cli)
 		if err == nil && snap.Healthy && idErr == nil && idsEqual(ids, baseline) &&
 			(targetVersion == "" || snap.versionFor(ep) == targetVersion) {

@@ -1,0 +1,66 @@
+# kube-api-linter configuration — the OpenShift API conventions rule set
+# (ADR-0020), mirroring openshift/api's .golangci.yaml selection. Run via
+# `make api-lint`; the linter only ever targets ./api/... packages.
+version: "2"
+linters:
+  default: none
+  enable:
+    - kubeapilinter
+  settings:
+    custom:
+      kubeapilinter:
+        type: module
+        description: Kube API Linter lints Kube like APIs based on API conventions and best practices.
+        settings:
+          linters:
+            enable:
+              - forbiddenmarkers
+              - maxlength
+              - minlength
+              - namingconventions
+              - nobools
+              - nomaps
+              - preferredmarkers
+              - statussubresource
+            disable:
+              - statusoptional # Legacy; not recommended by openshift/api.
+              - nonpointerstructs # Intended for native types, not CRD types.
+          lintersConfig:
+            conditions:
+              isFirstField: Warn
+              usePatchStrategy: Ignore
+              useProtobuf: Ignore
+            forbiddenmarkers:
+              markers:
+              - identifier: "kubebuilder:validation:UniqueItems"
+            optionalfields:
+              pointers:
+                preference: WhenRequired
+                policy: SuggestFix
+              omitEmpty:
+                policy: SuggestFix
+              omitzero:
+                policy: SuggestFix
+            preferredmarkers:
+              markers:
+              - preferredIdentifier: "kubebuilder:validation:XValidation"
+                equivalentIdentifiers:
+                - identifier: "kubebuilder:validation:Pattern" # Use CEL expressions instead to allow more expressive error messages.
+            requiredfields:
+              pointers:
+                policy: SuggestFix
+              omitempty:
+                policy: SuggestFix
+              omitzero:
+                policy: SuggestFix
+            namingconventions:
+              conventions:
+              - name: nokind
+                violationMatcher: "^Kind$"
+                operation: Replacement
+                replacement: "Resource"
+                message: "API Kinds can be ambiguous and should be replaced with Resource"
+            noreferences:
+              policy: NoReferences
+run:
+  allow-parallel-runners: true

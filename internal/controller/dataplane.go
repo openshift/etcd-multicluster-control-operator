@@ -22,6 +22,8 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -159,6 +161,16 @@ func allDataPlaneRefs(q *quorumv1alpha1.EtcdQuorum) []quorumv1alpha1.DataPlaneRe
 }
 
 func memberName(quorum, dataPlane string) string { return quorum + "-" + dataPlane }
+
+// memberReady reads the PodRunning condition (booleans are forbidden in
+// the API; the condition carries the ready state — ADR-0020). An absent
+// condition counts as unknown.
+func memberReady(qm *memberv1alpha1.QuorumMember) metav1.ConditionStatus {
+	if c := meta.FindStatusCondition(qm.Status.Conditions, "PodRunning"); c != nil {
+		return c.Status
+	}
+	return metav1.ConditionUnknown
+}
 
 // memberPeerURL is the member's advertised peer URL (ADR-0013).
 func memberPeerURL(p memberPlacement) string {

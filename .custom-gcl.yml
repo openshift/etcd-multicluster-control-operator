@@ -1,11 +1,9 @@
-# This file configures golangci-lint with module plugins.
-# When you run 'make lint', it will automatically build a custom golangci-lint binary
-# with all the plugins listed below.
-#
-# See: https://golangci-lint.run/plugins/module-plugins/
-version: v2.13.1
+# Builds a custom golangci-lint with kube-api-linter compiled in as a
+# module (see `golangci-lint custom`). The version must match
+# GOLANGCI_LINT_VERSION in the Makefile.
+version: v2.15.0
+name: golangci-lint-kube-api-linter
+destination: ./bin
 plugins:
-  # logcheck validates structured logging calls and parameters (e.g., balanced key-value pairs)
-  - module: "sigs.k8s.io/logtools"
-    import: "sigs.k8s.io/logtools/logcheck/gclplugin"
-    version: latest
+- module: 'sigs.k8s.io/kube-api-linter'
+  version: 'v0.0.0-20261030144752-d90122c89087'
