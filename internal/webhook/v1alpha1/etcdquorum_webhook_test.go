@@ -22,6 +22,7 @@ import (
 
 	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const validImage = "kind-registry:5000/etcd-member:v3.5.35"
@@ -33,7 +34,8 @@ func quorumWithImage(name, image string) *quorumv1alpha1.EtcdQuorum {
 }
 
 // quorumWithShape builds a quorum with members count and the given data
-// planes (dpN gets kubeconfig secret dpN-kubeconfig).
+// planes (dpN gets kubeconfig secret dpN-kubeconfig), fronted by the
+// standard test VIP.
 func quorumWithShape(name string, members int32, dps ...string) *quorumv1alpha1.EtcdQuorum {
 	refs := make([]quorumv1alpha1.DataPlaneRef, 0, len(dps))
 	for _, dp := range dps {
@@ -43,8 +45,38 @@ func quorumWithShape(name string, members int32, dps ...string) *quorumv1alpha1.
 	}
 	return &quorumv1alpha1.EtcdQuorum{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec:       quorumv1alpha1.EtcdQuorumSpec{Members: members, Image: validImage, DataPlanes: refs},
+		Spec: quorumv1alpha1.EtcdQuorumSpec{
+			Members:    members,
+			Image:      validImage,
+			DataPlanes: refs,
+			Endpoint:   quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local", Port: 22379},
+		},
 	}
+}
+
+// rawQuorumWithEndpoint builds an unstructured quorum carrying the
+// endpoint verbatim: values the typed API cannot express (an explicit
+// port 0 is dropped by omitempty before the schema ever sees it) must
+// reach the CRD schema as written.
+func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstructured.Unstructured {
+	dps := make([]interface{}, 0, 3)
+	for _, dp := range []string{"dp1", "dp2", "dp3"} {
+		dps = append(dps, map[string]interface{}{
+			"name":             dp,
+			"kubeconfigSecret": map[string]interface{}{"name": dp + "-kubeconfig"},
+		})
+	}
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "quorum.io/v1alpha1",
+		"kind":       "EtcdQuorum",
+		"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
+		"spec": map[string]interface{}{
+			"members":    int64(3),
+			"image":      validImage,
+			"dataPlanes": dps,
+			"endpoint":   endpoint,
+		},
+	}}
 }
 
 var _ = Describe("EtcdQuorum Webhook", func() {
@@ -236,6 +268,50 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("superset"))
+		})
+	})
+
+	Context("endpoint validation (CRD schema)", func() {
+		It("rejects a create with an empty endpoint host", func() {
+			q := quorumWithImage("quorum-host-empty", validImage)
+			q.Spec.Endpoint.Host = ""
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.endpoint.host"))
+		})
+
+		It("rejects a create with endpoint port 0", func() {
+			q := rawQuorumWithEndpoint("quorum-port-zero",
+				map[string]interface{}{"host": "quorum1-vip.quorum.local", "port": int64(0)})
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
+		})
+
+		It("rejects a create with endpoint port 65536", func() {
+			q := rawQuorumWithEndpoint("quorum-port-high",
+				map[string]interface{}{"host": "quorum1-vip.quorum.local", "port": int64(65536)})
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
+		})
+
+		It("rejects a create with an unknown endpoint provider", func() {
+			q := quorumWithImage("quorum-provider-unknown", validImage)
+			q.Spec.Endpoint.Provider = "gcp-lb"
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.endpoint.provider"))
+		})
+
+		It("admits changing the endpoint on an existing quorum", func() {
+			q := quorumWithImage("quorum-endpoint-change", validImage)
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.Endpoint.Host = "quorum1-vip.example.com"
+			q.Spec.Endpoint.Port = 2379
+			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 	})
 })

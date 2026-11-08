@@ -8,6 +8,9 @@ metadata:
 spec:
   members: 3
   image: kind-registry:5000/etcd-member:v3.5.35
+  endpoint:
+    host: quorum1-vip.quorum.local
+    port: 22379
   dataPlanes:
     - name: dp1
       kubeconfigSecret:
