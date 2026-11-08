@@ -45,15 +45,17 @@ func SetupEtcdQuorumWebhookWithManager(mgr ctrl.Manager) error {
 
 // +kubebuilder:webhook:path=/validate-quorum-io-v1alpha1-etcdquorum,mutating=false,failurePolicy=fail,sideEffects=None,groups=quorum.io,resources=etcdquorums,verbs=create;update,versions=v1alpha1,name=vetcdquorum-v1alpha1.kb.io,admissionReviewVersions=v1
 
-// EtcdQuorumValidator validates EtcdQuorum resources: operand images must
-// carry a comparable vX.Y.Z core, and the desired etcd version may never
-// move backwards (ADR-0018).
+// EtcdQuorumValidator validates EtcdQuorum resources: spec.etcdVersion
+// must be a comparable X.Y.Z core, and the desired etcd version may never
+// move backwards (ADR-0018, amended by ADR-0025: the comparison uses the
+// explicit version field because digest-pinned images carry no parseable
+// tag).
 type EtcdQuorumValidator struct{}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
 func (v *EtcdQuorumValidator) ValidateCreate(_ context.Context, obj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
 	etcdquorumlog.Info("Validation for EtcdQuorum upon creation", "name", obj.GetName())
-	if err := validateImageTag(obj); err != nil {
+	if err := validateEtcdVersion(obj); err != nil {
 		return nil, err
 	}
 	return nil, validateShape(obj)
@@ -63,7 +65,7 @@ func (v *EtcdQuorumValidator) ValidateCreate(_ context.Context, obj *quorumv1alp
 func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
 	etcdquorumlog.Info("Validation for EtcdQuorum upon update", "name", newObj.GetName())
 
-	if err := validateImageTag(newObj); err != nil {
+	if err := validateEtcdVersion(newObj); err != nil {
 		return nil, err
 	}
 	if err := validateShape(newObj); err != nil {
@@ -72,24 +74,23 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 	if err := validateDataPlaneTransition(oldObj, newObj); err != nil {
 		return nil, err
 	}
-	if oldObj.Spec.Image == newObj.Spec.Image {
+	if oldObj.Spec.EtcdVersion == newObj.Spec.EtcdVersion {
 		return nil, nil
 	}
 
-	// Downgrade guard (ADR-0018): compare core versions — suffixes are
-	// truncated, so hotfix image swaps with an equal core pass. An old
-	// image without a parseable core (pre-webhook object) cannot be
-	// compared; the new tag itself was already checked above.
-	oldV, ok := version.Parse(oldObj.Spec.Image)
+	// Downgrade guard (ADR-0018/0025): compare the explicit version
+	// fields. An old object without an etcdVersion (pre-ADR-0025) cannot
+	// be compared; the new field itself was already checked above.
+	oldV, ok := version.Parse(oldObj.Spec.EtcdVersion)
 	if !ok {
 		return nil, nil
 	}
-	newV, _ := version.Parse(newObj.Spec.Image)
+	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
 	if newV.Before(oldV) {
 		return nil, apierrors.NewInvalid(
 			schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
 			newObj.Name, field.ErrorList{
-				field.Invalid(field.NewPath("spec", "image"), newObj.Spec.Image,
+				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
 					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
 			})
 	}
@@ -102,17 +103,18 @@ func (v *EtcdQuorumValidator) ValidateDelete(_ context.Context, obj *quorumv1alp
 	return nil, nil
 }
 
-// validateImageTag requires a parseable vX.Y.Z core so every admitted
-// image participates in downgrade ordering (ADR-0018).
-func validateImageTag(obj *quorumv1alpha1.EtcdQuorum) error {
-	if _, ok := version.Parse(obj.Spec.Image); ok {
+// validateEtcdVersion requires a parseable X.Y.Z core so every admitted
+// quorum participates in downgrade ordering (ADR-0018/0025). The image
+// reference itself is not parsed: digest pins carry no version.
+func validateEtcdVersion(obj *quorumv1alpha1.EtcdQuorum) error {
+	if _, ok := version.Parse(obj.Spec.EtcdVersion); ok {
 		return nil
 	}
 	return apierrors.NewInvalid(
 		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
 		obj.Name, field.ErrorList{
-			field.Invalid(field.NewPath("spec", "image"), obj.Spec.Image,
-				"operand image tag must carry a vX.Y.Z version core (build suffixes such as -hotfix1 or -dev are allowed)"),
+			field.Invalid(field.NewPath("spec", "etcdVersion"), obj.Spec.EtcdVersion,
+				"etcdVersion must be an X.Y.Z version core (for example 3.6.16)"),
 		})
 }
 

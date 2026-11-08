@@ -25,11 +25,17 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-const validImage = "kind-registry:5000/etcd-member:v3.5.35"
+const validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
 
 func quorumWithImage(name, image string) *quorumv1alpha1.EtcdQuorum {
 	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
 	q.Spec.Image = image
+	return q
+}
+
+func quorumWithVersion(name, etcdVersion string) *quorumv1alpha1.EtcdQuorum {
+	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
+	q.Spec.EtcdVersion = etcdVersion
 	return q
 }
 
@@ -46,10 +52,11 @@ func quorumWithShape(name string, members int32, dps ...string) *quorumv1alpha1.
 	return &quorumv1alpha1.EtcdQuorum{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: quorumv1alpha1.EtcdQuorumSpec{
-			Members:    members,
-			Image:      validImage,
-			DataPlanes: refs,
-			Endpoint:   quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local", Port: 22379},
+			Members:     members,
+			Image:       validImage,
+			EtcdVersion: "3.6.16",
+			DataPlanes:  refs,
+			Endpoint:    quorumv1alpha1.EndpointSpec{Host: "quorum1-vip.quorum.local", Port: 22379},
 		},
 	}
 }
@@ -71,10 +78,11 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstru
 		"kind":       "EtcdQuorum",
 		"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
 		"spec": map[string]interface{}{
-			"members":    int64(3),
-			"image":      validImage,
-			"dataPlanes": dps,
-			"endpoint":   endpoint,
+			"members":     int64(3),
+			"image":       validImage,
+			"etcdVersion": "3.6.16",
+			"dataPlanes":  dps,
+			"endpoint":    endpoint,
 		},
 	}}
 }
@@ -94,8 +102,8 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 
 	Context("validating individual functions", func() {
 		DescribeTable("ValidateCreate",
-			func(image string, admitted bool) {
-				obj.Spec.Image = image
+			func(etcdVersion string, admitted bool) {
+				obj.Spec.EtcdVersion = etcdVersion
 				_, err := validator.ValidateCreate(ctx, obj)
 				if admitted {
 					Expect(err).NotTo(HaveOccurred())
@@ -103,16 +111,17 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("admits a versioned image", validImage, true),
-			Entry("admits a suffixed image", "etcd-member:v3.6.16-hotfix1", true),
-			Entry("rejects :latest", "etcd-member:latest", false),
-			Entry("rejects an empty image", "", false),
+			Entry("admits a core version", "3.6.16", true),
+			Entry("admits a v-prefixed core", "v3.6.16", true),
+			Entry("rejects an OCP-style tag", "5.1", false),
+			Entry("rejects :latest-style text", "latest", false),
+			Entry("rejects an empty version", "", false),
 		)
 
 		DescribeTable("ValidateUpdate",
-			func(oldImage, newImage string, admitted bool) {
-				oldObj.Spec.Image = oldImage
-				obj.Spec.Image = newImage
+			func(oldVersion, newVersion string, admitted bool) {
+				oldObj.Spec.EtcdVersion = oldVersion
+				obj.Spec.EtcdVersion = newVersion
 				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 				if admitted {
 					Expect(err).NotTo(HaveOccurred())
@@ -120,31 +129,42 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("admits an upgrade", "etcd-member:v3.5.35", "etcd-member:v3.6.16", true),
-			Entry("admits the same image", "etcd-member:v3.5.35", "etcd-member:v3.5.35", true),
-			Entry("admits an equal-core suffix swap", "etcd-member:v3.6.16", "etcd-member:v3.6.16-hotfix1", true),
-			Entry("admits when the old image has no core", "etcd-member:latest", "etcd-member:v3.5.35", true),
-			Entry("rejects a patch downgrade", "etcd-member:v3.5.35", "etcd-member:v3.5.34", false),
-			Entry("rejects a minor downgrade with the same major", "etcd-member:v3.6.16", "etcd-member:v3.5.35", false),
-			Entry("rejects a major downgrade", "etcd-member:v4.1.2", "etcd-member:v3.9.9", false),
-			Entry("rejects a core downgrade under a suffix", "etcd-member:v3.6.16-hotfix1", "etcd-member:v3.6.15-hotfix2", false),
-			Entry("rejects an unparseable new image", "etcd-member:v3.5.35", "etcd-member:latest", false),
+			Entry("admits an upgrade", "3.5.35", "3.6.16", true),
+			Entry("admits the same version", "3.6.16", "3.6.16", true),
+			Entry("admits a patch bump", "3.6.16", "3.6.17", true),
+			Entry("admits when the old object predates the field", "", "3.6.16", true),
+			Entry("rejects a patch downgrade", "3.5.35", "3.5.34", false),
+			Entry("rejects a minor downgrade with the same major", "3.6.16", "3.5.35", false),
+			Entry("rejects a major downgrade", "4.1.2", "3.9.9", false),
+			Entry("rejects an unparseable new version", "3.5.35", "latest", false),
 		)
 
+		It("admits a digest re-pin at the same version", func() {
+			// Same etcdVersion, different image: the hotfix-swap shape
+			// ADR-0018 preserved through suffix truncation now arrives
+			// as an image-only change (ADR-0025).
+			oldObj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
+			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6"
+			oldObj.Spec.EtcdVersion = "3.6.16"
+			obj.Spec.EtcdVersion = "3.6.16"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("names both versions in the downgrade message", func() {
-			oldObj.Spec.Image = "etcd-member:v3.6.16"
-			obj.Spec.Image = "etcd-member:v3.5.35"
+			oldObj.Spec.EtcdVersion = "3.6.16"
+			obj.Spec.EtcdVersion = "3.5.35"
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("downgrade from 3.6.16 to 3.5.35"))
 			Expect(err.Error()).To(ContainSubstring("upgrades only"))
 		})
 
-		It("explains the tag requirement on an unparseable image", func() {
-			obj.Spec.Image = "etcd-member:latest"
+		It("explains the version requirement on an unparseable field", func() {
+			obj.Spec.EtcdVersion = "5.1"
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("vX.Y.Z"))
+			Expect(err.Error()).To(ContainSubstring("X.Y.Z"))
 		})
 	})
 
@@ -199,7 +219,7 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 	})
 
 	Context("admission through the API server", func() {
-		It("admits a create with a versioned image", func() {
+		It("admits a create with a versioned field", func() {
 			By("creating an EtcdQuorum via the API server")
 			q := quorumWithImage("quorum-admit-create", validImage)
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
@@ -207,30 +227,30 @@ var _ = Describe("EtcdQuorum Webhook", func() {
 		})
 
 		It("rejects a create without a version core", func() {
-			q := quorumWithImage("quorum-reject-create", "etcd-member:latest")
+			q := quorumWithVersion("quorum-reject-create", "5.1")
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("vX.Y.Z"))
+			Expect(err.Error()).To(ContainSubstring("etcdVersion"))
 		})
 
 		It("rejects a downgrade update", func() {
 			By("creating on 3.6.16, then attempting to update to 3.5.35")
-			q := quorumWithImage("quorum-reject-update", "etcd-member:v3.6.16")
+			q := quorumWithVersion("quorum-reject-update", "3.6.16")
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
-			q.Spec.Image = "etcd-member:v3.5.35"
+			q.Spec.EtcdVersion = "3.5.35"
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("downgrade from 3.6.16 to 3.5.35"))
 		})
 
 		It("admits an upgrade update", func() {
-			q := quorumWithImage("quorum-admit-update", "etcd-member:v3.5.35")
+			q := quorumWithVersion("quorum-admit-update", "3.5.35")
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
-			q.Spec.Image = "etcd-member:v3.6.16"
+			q.Spec.EtcdVersion = "3.6.16"
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 

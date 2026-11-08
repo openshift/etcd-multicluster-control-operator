@@ -38,8 +38,9 @@ var _ = Describe("Member serving certificates", func() {
 		return &quorumv1alpha1.EtcdQuorum{
 			ObjectMeta: metav1.ObjectMeta{Name: "quorum1", Namespace: "default"},
 			Spec: quorumv1alpha1.EtcdQuorumSpec{
-				Members: 1,
-				Image:   "kind-registry:5000/etcd-member:v3.5.35",
+				Members:     1,
+				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
+				EtcdVersion: "3.6.16",
 				Endpoint: quorumv1alpha1.EndpointSpec{
 					Host: host,
 					Port: 22379,

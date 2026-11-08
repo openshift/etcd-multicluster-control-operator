@@ -45,16 +45,37 @@ type EtcdQuorumSpec struct {
 	// +kubebuilder:validation:Maximum=3
 	Members int32 `json:"members,omitempty"`
 
-	// image is the operand image reference for every member. The tag must
-	// carry a vX.Y.Z version core; build suffixes such as -hotfix1 are
-	// allowed, but the version may never move backwards (etcd supports
-	// rolling upgrades only). It must not be empty and must be at most 512
-	// characters.
+	// image is the operand image reference for every member, pinned by
+	// digest in production (the OKD origin-etcd image in development; the
+	// productized ose-etcd-rhel9 by digest for real environments). The
+	// image reference itself carries no ordering information — downgrade
+	// protection compares etcdVersion, not the image. It must not be
+	// empty and must be at most 512 characters.
+	//
+	// + ---
+	//
+	// The image is switched together with etcdVersion; a same-version
+	// image re-pin is always allowed. See ADR-0025 in the design
+	// repository.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
+
+	// etcdVersion is the etcd version the image delivers, in X.Y.Z form.
+	// OpenShift etcd images are tagged by OCP version and pinned by
+	// digest, so the version cannot be parsed from the image reference;
+	// it is stated here and compared by the downgrade guard (etcd
+	// supports rolling upgrades only, so it may never move backwards).
+	// It must not be empty, must be at most 32 characters, and must
+	// match X.Y.Z with three numeric components.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=5
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
+	EtcdVersion string `json:"etcdVersion,omitempty"`
 
 	// dataPlanes lists the member clusters and how to reach their
 	// Kubernetes APIs, through kubeconfig Secrets on this cluster. Exactly

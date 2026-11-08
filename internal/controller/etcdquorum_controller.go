@@ -306,6 +306,9 @@ func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
 	if q.Spec.Image == "" {
 		return fmt.Errorf("spec.image is required")
 	}
+	if q.Spec.EtcdVersion == "" {
+		return fmt.Errorf("spec.etcdVersion is required")
+	}
 	seen := map[string]bool{}
 	for _, dp := range q.Spec.DataPlanes {
 		if seen[dp.Name] {
