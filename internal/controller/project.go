@@ -41,18 +41,19 @@ const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash
 // copies of the issued PKI Secrets, and the projected Member CR
 // (ADR-0014). Idempotent: spec drift updates the CR, which the member
 // operator resolves by restart-in-place.
+//
+// The founding member list needs every member's advertised peer NodePort,
+// which only exists once that member's Service has been created. On the
+// first pass the Members are projected with no initialCluster at all (the
+// member operator creates the Services and publishes the ports but starts
+// no pods); the caller requeues, reads the ports back, and the next pass
+// projects the complete list. ready is false until that is possible.
 func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error {
+	placements []memberPlacement) (ready bool, err error) {
 
 	// The founding member list, identical on every member (ADR-0017):
 	// a fresh quorum bootstraps statically, whatever its size.
-	initialCluster := make([]memberv1alpha1.MemberPeer, 0, len(placements))
-	for _, p := range placements {
-		initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
-			Name:    memberName(q.Name, p.DataPlane),
-			PeerURL: fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
-		})
-	}
+	initialCluster, ready := bootstrapPeerList(q, placements)
 
 	for _, dp := range q.Spec.Dataplanes {
 		var placement memberPlacement
@@ -63,10 +64,10 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 			}
 		}
 		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false); err != nil {
-			return err
+			return ready, err
 		}
 	}
-	return nil
+	return ready, nil
 }
 
 // projectMember ensures one data plane's namespace, copied PKI Secrets,
@@ -120,8 +121,6 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 			Image:               q.Spec.Image,
 			NodeName:            placement.NodeName,
 			AdvertisedAddress:   placement.NodeIP,
-			ClientPort:          memberClientPort,
-			PeerPort:            memberPeerPort,
 			DataDir:             memberv1alpha1.DefaultDataDir(q.Name, member),
 			InitialClusterToken: q.Name,
 			InitialClusterState: clusterState,

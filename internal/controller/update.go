@@ -175,8 +175,10 @@ func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []strin
 	return "", nil
 }
 
+// memberEndpoint is the member's advertised client URL: the node IP and
+// the client NodePort its Service was assigned (ADR-0030).
 func memberEndpoint(p memberPlacement) string {
-	return fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort)
+	return fmt.Sprintf("https://%s:%d", p.NodeIP, p.ClientNodePort)
 }
 
 func idsEqual(a, b []uint64) bool {
