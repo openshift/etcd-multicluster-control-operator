@@ -54,7 +54,7 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 		})
 	}
 
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range q.Spec.Dataplanes {
 		var placement memberPlacement
 		for _, p := range placements {
 			if p.DataPlane == dp.Name {
@@ -82,10 +82,10 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 // quorum. Image changes are rolled one member at a time by rollUpdate
 // (ADR-0017).
 func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	dp etcdclusterv1alpha1.DataPlaneRef, placement memberPlacement,
+	dp etcdclusterv1alpha1.DataplaneReference, placement memberPlacement,
 	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool) error {
 
-	remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+	remote, err := r.dataplaneClient(ctx, dp.Name)
 	if err != nil {
 		return err
 	}
@@ -238,10 +238,11 @@ func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane 
 // projected Members, pods, and copied Secrets) from every data
 // plane the quorum has ever used. Used by the finalizer path.
 func (r *EtcdClusterReconciler) cleanupDataplanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
-	for _, dp := range allDataPlaneRefs(q) {
-		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+	for _, dp := range allDataplaneRefs(q) {
+		remote, err := r.dataplaneClient(ctx, dp.Name)
 		if err != nil {
-			// kubeconfig Secret may already be gone; nothing more to do.
+			// The Dataplane or its kubeconfig Secret may already be gone;
+			// nothing more to do.
 			continue
 		}
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
@@ -265,17 +266,17 @@ func (r *EtcdClusterReconciler) cleanupRetiredPlanes(ctx context.Context, q *etc
 		return
 	}
 	specPlanes := map[string]bool{}
-	for _, dp := range live.Spec.DataPlanes {
+	for _, dp := range live.Spec.Dataplanes {
 		specPlanes[dp.Name] = true
 	}
-	for _, dp := range q.Status.KnownDataPlanes {
+	for _, dp := range q.Status.KnownDataplanes {
 		if specPlanes[dp.Name] {
 			continue
 		}
-		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+		remote, err := r.dataplaneClient(ctx, dp.Name)
 		if err != nil {
 			// Unreachable (the revived-plane case retries next reconcile)
-			// or the kubeconfig Secret is gone; nothing to do.
+			// or the Dataplane / kubeconfig Secret is gone; nothing to do.
 			continue
 		}
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}

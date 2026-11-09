@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/etcd-multicluster.managed.openshift.io_etcdclusters.yaml
+- bases/etcd-multicluster.managed.openshift.io_dataplanes.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

@@ -191,6 +191,13 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
+	if err := (&controller.DataplaneReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
+		os.Exit(1)
+	}
 	// nolint:goconst
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
 		if err := webhookv1alpha1.SetupEtcdClusterWebhookWithManager(mgr); err != nil {

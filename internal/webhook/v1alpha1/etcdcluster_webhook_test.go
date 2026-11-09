@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -39,15 +41,13 @@ func quorumWithVersion(name, etcdVersion string) *etcdclusterv1alpha1.EtcdCluste
 	return q
 }
 
-// quorumWithShape builds a quorum with members count and the given data
-// planes (dpN gets kubeconfig secret dpN-kubeconfig), fronted by the
-// standard test VIP.
+// quorumWithShape builds a quorum with members count and the given
+// Dataplane references, fronted by the standard test VIP. The suite
+// registers Dataplanes dp1..dp9 (see BeforeSuite).
 func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1alpha1.EtcdCluster {
-	refs := make([]etcdclusterv1alpha1.DataPlaneRef, 0, len(dps))
+	refs := make([]etcdclusterv1alpha1.DataplaneReference, 0, len(dps))
 	for _, dp := range dps {
-		refs = append(refs, etcdclusterv1alpha1.DataPlaneRef{
-			Name: dp, KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: dp + "-kubeconfig"},
-		})
+		refs = append(refs, etcdclusterv1alpha1.DataplaneReference{Name: dp})
 	}
 	return &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
@@ -55,7 +55,7 @@ func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1al
 			Members:     members,
 			Image:       validImage,
 			EtcdVersion: "3.6.16",
-			DataPlanes:  refs,
+			Dataplanes:  refs,
 			Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: "cluster1-vip.quorum.local", Port: 22379},
 		},
 	}
@@ -68,10 +68,7 @@ func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1al
 func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstructured.Unstructured {
 	dps := make([]interface{}, 0, 3)
 	for _, dp := range []string{"dp1", "dp2", "dp3"} {
-		dps = append(dps, map[string]interface{}{
-			"name":             dp,
-			"kubeconfigSecret": map[string]interface{}{"name": dp + "-kubeconfig"},
-		})
+		dps = append(dps, map[string]interface{}{"name": dp})
 	}
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",
@@ -81,7 +78,7 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstru
 			"members":     int64(3),
 			"image":       validImage,
 			"etcdVersion": "3.6.16",
-			"dataPlanes":  dps,
+			"dataplanes":  dps,
 			"endpoint":    endpoint,
 		},
 	}}
@@ -97,7 +94,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 	BeforeEach(func() {
 		obj = quorumWithImage("quorum-unit", validImage)
 		oldObj = quorumWithImage("quorum-unit", validImage)
-		validator = EtcdClusterCustomValidator{}
+		validator = EtcdClusterCustomValidator{Client: k8sClient}
 	})
 
 	Context("validating individual functions", func() {
@@ -184,7 +181,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			Entry("two members rejected", int32(2), []string{"dp1", "dp2"}, false),
 			Entry("five members rejected", int32(5), []string{"dp1", "dp2", "dp3", "dp4", "dp5"}, false),
 			Entry("count mismatch rejected", int32(3), []string{"dp1"}, false),
-			Entry("duplicate data planes rejected", int32(3), []string{"dp1", "dp1", "dp2"}, false),
+			Entry("duplicate dataplanes rejected", int32(3), []string{"dp1", "dp1", "dp2"}, false),
 		)
 
 		DescribeTable("ValidateUpdate transitions",
@@ -215,6 +212,80 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("superset"))
+		})
+	})
+
+	Context("validating Dataplane references (ADR-0027)", func() {
+		It("rejects a create naming a Dataplane that does not exist", func() {
+			q := quorumWithShape("quorum-ref-missing", 1, "dp-missing")
+			_, err := validator.ValidateCreate(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("dp-missing"))
+			Expect(err.Error()).To(ContainSubstring("spec.dataplanes[0].name"))
+		})
+
+		It("rejects a create naming a Dataplane that is being deleted", func() {
+			q := quorumWithShape("quorum-ref-deleting", 1, "dp-deleting")
+			_, err := validator.ValidateCreate(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("being deleted"))
+		})
+
+		It("rejects a replacement onto a Dataplane that is being deleted", func() {
+			oldObj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp3")
+			obj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp-deleting")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("being deleted"))
+		})
+
+		It("rejects a replacement onto a Dataplane that does not exist", func() {
+			oldObj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp3")
+			obj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp-missing")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("dp-missing"))
+		})
+
+		It("admits an update that keeps a Dataplane already in the cluster, even while it is being deleted", func() {
+			// A cluster mid-evacuation still lists the retiring Dataplane;
+			// unrelated updates (image rolls, finalizer changes) must pass.
+			oldObj = quorumWithShape("quorum-ref-keep", 3, "dp1", "dp2", "dp-deleting")
+			obj = quorumWithShape("quorum-ref-keep", 3, "dp1", "dp2", "dp-deleting")
+			obj.Spec.EtcdVersion = "3.6.17"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("admits the evacuation swap: the retiring Dataplane out, a spare in", func() {
+			oldObj = quorumWithShape("quorum-ref-evac", 3, "dp1", "dp2", "dp-deleting")
+			obj = quorumWithShape("quorum-ref-evac", 3, "dp1", "dp2", "dp4")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("skips reference checks on an object that is being deleted", func() {
+			oldObj = quorumWithShape("quorum-ref-gone", 1, "dp-missing")
+			obj = quorumWithShape("quorum-ref-gone", 1, "dp-missing")
+			now := metav1.Now()
+			obj.DeletionTimestamp = &now
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("rejects a dataplane name that makes the member name too long", func() {
+			long := "dp-" + strings.Repeat("x", 60)
+			q := quorumWithShape("quorum-long", 1, long)
+			_, err := validator.ValidateCreate(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("characters; at most 63"))
+		})
+
+		It("rejects a create through the API server when a Dataplane is missing", func() {
+			q := quorumWithShape("quorum-api-missing", 1, "dp-missing")
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("dp-missing"))
 		})
 	})
 
@@ -284,7 +355,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
 			q.Spec.Members = 3
-			q.Spec.DataPlanes = quorumWithShape("x", 3, "dp2", "dp3", "dp4").Spec.DataPlanes
+			q.Spec.Dataplanes = quorumWithShape("x", 3, "dp2", "dp3", "dp4").Spec.Dataplanes
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("superset"))

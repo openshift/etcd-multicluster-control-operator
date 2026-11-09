@@ -39,6 +39,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -95,6 +97,17 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
+	// Dataplane fixtures the EtcdCluster references resolve against
+	// (ADR-0027): dp1..dp9 are live; dp-deleting is held by a finalizer
+	// with its deletionTimestamp set.
+	for i := 1; i <= 9; i++ {
+		Expect(k8sClient.Create(ctx, testDataplane(fmt.Sprintf("dp%d", i)))).To(Succeed())
+	}
+	deleting := testDataplane("dp-deleting")
+	deleting.Finalizers = []string{"test.example.com/hold"}
+	Expect(k8sClient.Create(ctx, deleting)).To(Succeed())
+	Expect(k8sClient.Delete(ctx, deleting)).To(Succeed())
+
 	// start webhook server using Manager.
 	webhookInstallOptions := &testEnv.WebhookInstallOptions
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -132,6 +145,15 @@ var _ = BeforeSuite(func() {
 		return conn.Close()
 	}).Should(Succeed())
 })
+
+func testDataplane(name string) *etcdclusterv1alpha1.Dataplane {
+	return &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{Name: name + "-kubeconfig"},
+		},
+	}
+}
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")

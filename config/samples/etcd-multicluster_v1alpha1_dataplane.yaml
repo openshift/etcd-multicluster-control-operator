@@ -1,0 +1,12 @@
+# A member cluster where etcd members can be placed (ADR-0027). The
+# kubeconfig Secret is provisioned out of band; deleting this Dataplane
+# drains every member off it first.
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: Dataplane
+metadata:
+  name: dp1
+spec:
+  failureDomain: zone-a
+  kubeconfigSecret:
+    name: dp1-kubeconfig
+    namespace: quorum-system

@@ -62,10 +62,8 @@ var _ = Describe("EtcdCluster Controller", func() {
 							Host: "cluster1-vip.quorum.local",
 							Port: 22379,
 						},
-						DataPlanes: []etcdclusterv1alpha1.DataPlaneRef{
-							{Name: "dp1", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"}},
-							{Name: "dp2", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp2-kubeconfig"}},
-							{Name: "dp3", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp3-kubeconfig"}},
+						Dataplanes: []etcdclusterv1alpha1.DataplaneReference{
+							{Name: "dp1"}, {Name: "dp2"}, {Name: "dp3"},
 						},
 					},
 				}

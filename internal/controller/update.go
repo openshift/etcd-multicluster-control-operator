@@ -76,8 +76,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 	targetVersion := imageVersion(q.Spec.EtcdVersion)
 	for _, p := range order {
 		member := memberName(q.Name, p.DataPlane)
-		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace,
-			dataPlaneRef(q.Spec.DataPlanes, p.DataPlane))
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
 			return err
 		}

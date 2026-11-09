@@ -1,0 +1,466 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+)
+
+func dpWith(name, domain string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
+	dp := etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: domain},
+	}
+	if ready != "" {
+		dp.Status.Conditions = []metav1.Condition{{
+			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: ready,
+		}}
+	}
+	if deleting {
+		now := metav1.Now()
+		dp.DeletionTimestamp = &now
+	}
+	return dp
+}
+
+func clusterOn(names ...string) *etcdclusterv1alpha1.EtcdCluster {
+	c := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}}
+	for _, n := range names {
+		c.Spec.Dataplanes = append(c.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: n})
+	}
+	return c
+}
+
+var _ = Describe("Dataplane spare selection", func() {
+	It("skips planes that are deleting, not ready, unprobed or already in the cluster", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith("dp1", "", metav1.ConditionTrue, true),
+			dpWith("dp2", "", metav1.ConditionTrue, false),
+			dpWith("dp3", "", metav1.ConditionTrue, false),
+			dpWith("dp4", "", metav1.ConditionFalse, false),
+			dpWith("dp5", "", "", false),
+			dpWith("dp6", "", metav1.ConditionTrue, true),
+			dpWith("dp7", "", metav1.ConditionTrue, false),
+		}
+		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp7"))
+	})
+
+	It("returns nothing when no plane qualifies", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith("dp1", "", metav1.ConditionTrue, true),
+			dpWith("dp2", "", metav1.ConditionTrue, false),
+			dpWith("dp3", "", metav1.ConditionTrue, false),
+			dpWith("dp4", "", metav1.ConditionFalse, false),
+		}
+		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(BeEmpty())
+	})
+
+	It("breaks ties on name", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith("dp1", "", metav1.ConditionTrue, true),
+			dpWith("dp9", "", metav1.ConditionTrue, false),
+			dpWith("dp4", "", metav1.ConditionTrue, false),
+		}
+		Expect(pickSpare(dps, clusterOn("dp1"), "dp1")).To(Equal("dp4"))
+	})
+
+	It("prefers a spare outside the failure domains the cluster keeps", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
+			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
+			dpWith("dp3", "zone-c", metav1.ConditionTrue, false),
+			dpWith("dp4", "zone-b", metav1.ConditionTrue, false), // shares dp2's domain
+			dpWith("dp5", "zone-a", metav1.ConditionTrue, false), // the retiree's own domain is free again
+		}
+		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp5"))
+	})
+
+	It("falls back to a conflicting failure domain rather than blocking", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
+			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
+			dpWith("dp4", "zone-b", metav1.ConditionTrue, false),
+		}
+		Expect(pickSpare(dps, clusterOn("dp1", "dp2"), "dp1")).To(Equal("dp4"))
+	})
+})
+
+var _ = Describe("Evacuation gate", func() {
+	healthy := func(gen int64, observed int64) *etcdclusterv1alpha1.EtcdCluster {
+		c := clusterOn("dp1")
+		c.Generation = gen
+		c.Status.Conditions = []metav1.Condition{{
+			Type: conditionQuorumHealthy, Status: metav1.ConditionTrue, ObservedGeneration: observed,
+		}}
+		return c
+	}
+
+	It("lets a settled healthy cluster take a swap", func() {
+		Expect(notEvacuable(healthy(3, 3))).To(BeEmpty())
+	})
+
+	It("holds a cluster with no health report", func() {
+		Expect(notEvacuable(clusterOn("dp1"))).To(ContainSubstring("not healthy"))
+	})
+
+	It("holds a cluster whose health predates its current spec", func() {
+		Expect(notEvacuable(healthy(4, 3))).To(ContainSubstring("not yet reconciled"))
+	})
+
+	It("holds an unhealthy cluster", func() {
+		c := healthy(1, 1)
+		c.Status.Conditions[0].Status = metav1.ConditionFalse
+		Expect(notEvacuable(c)).To(ContainSubstring("not healthy"))
+	})
+
+	It("holds a cluster mid-replacement or mid-update", func() {
+		for _, t := range []string{conditionScaling, conditionUpdating} {
+			c := healthy(1, 1)
+			c.Status.Conditions = append(c.Status.Conditions, metav1.Condition{Type: t, Status: metav1.ConditionTrue})
+			Expect(notEvacuable(c)).To(ContainSubstring("in progress"))
+		}
+	})
+})
+
+var _ = Describe("Dataplane controller", func() {
+	var r *DataplaneReconciler
+
+	BeforeEach(func() {
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache()}
+	})
+
+	AfterEach(func() {
+		var clusters etcdclusterv1alpha1.EtcdClusterList
+		Expect(k8sClient.List(ctx, &clusters, client.InNamespace("default"))).To(Succeed())
+		for i := range clusters.Items {
+			if clusters.Items[i].Name == "test-resource" {
+				continue
+			}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &clusters.Items[i]))).To(Succeed())
+		}
+		var dps etcdclusterv1alpha1.DataplaneList
+		Expect(k8sClient.List(ctx, &dps)).To(Succeed())
+		for i := range dps.Items {
+			dp := &dps.Items[i]
+			if len(dp.Finalizers) > 0 {
+				dp.Finalizers = nil
+				Expect(client.IgnoreNotFound(k8sClient.Update(ctx, dp))).To(Succeed())
+			}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, dp))).To(Succeed())
+		}
+	})
+
+	newDP := func(name string) *etcdclusterv1alpha1.Dataplane {
+		dp := &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{Name: name + "-kubeconfig"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		return dp
+	}
+
+	markReady := func(name string) {
+		var dp etcdclusterv1alpha1.Dataplane
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &dp)).To(Succeed())
+		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
+			Reason: "Reachable", Message: "test",
+		})
+		Expect(k8sClient.Status().Update(ctx, &dp)).To(Succeed())
+	}
+
+	// newCluster creates an EtcdCluster on the named planes and reports it
+	// settled and healthy for its current generation.
+	newCluster := func(name string, healthy bool, dps ...string) *etcdclusterv1alpha1.EtcdCluster {
+		c := clusterOn(dps...)
+		c.Name = name
+		c.Spec.Members = int32(len(dps))
+		c.Spec.Image = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+		c.Spec.EtcdVersion = "3.6.16"
+		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com", Port: 22379}
+		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+		status := metav1.ConditionTrue
+		if !healthy {
+			status = metav1.ConditionFalse
+		}
+		c.Status.Conditions = []metav1.Condition{{
+			Type: conditionQuorumHealthy, Status: status, Reason: "Test", Message: "test",
+			ObservedGeneration: c.Generation, LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+		return c
+	}
+
+	reconcileDP := func(name string) (reconcile.Result, error) {
+		return r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+	}
+
+	getDP := func(name string) (*etcdclusterv1alpha1.Dataplane, error) {
+		var dp etcdclusterv1alpha1.Dataplane
+		err := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &dp)
+		return &dp, err
+	}
+
+	clusterPlanes := func(name string) []string {
+		var c etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, &c)).To(Succeed())
+		var names []string
+		for _, d := range c.Spec.Dataplanes {
+			names = append(names, d.Name)
+		}
+		return names
+	}
+
+	It("registers the evacuation finalizer and reports the clusters placed on a live Dataplane", func() {
+		newDP("evac-dp1")
+		newCluster("evac-c1", true, "evac-dp1")
+
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		dp, err := getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		Expect(dp.Status.ActiveClusters).To(ConsistOf("default/evac-c1"))
+		ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
+		Expect(ready).NotTo(BeNil())
+		// No kubeconfig Secret exists in envtest: unreachable, and said so.
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal("Unreachable"))
+	})
+
+	It("releases the finalizer at once when nothing is placed on the deleted Dataplane", func() {
+		newDP("evac-dp1")
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		dp, err := getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+
+		_, err = reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = getDP("evac-dp1")
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the object is gone once the finalizer is released")
+	})
+
+	It("swaps a spare in for the deleted Dataplane, in place, and keeps the finalizer", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp2", "evac-dp3", "evac-dp4"} {
+			newDP(n)
+			_, err := reconcileDP(n) // finalizers
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady("evac-dp4")
+		newCluster("evac-c1", true, "evac-dp1", "evac-dp2", "evac-dp3")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		res, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueEvacuating))
+
+		By("replacing evac-dp1 with evac-dp4 at the same position")
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp4", "evac-dp2", "evac-dp3"}))
+
+		By("holding the finalizer — the replacement has only just been requested")
+		dp, err = getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating).NotTo(BeNil())
+		Expect(evacuating.Status).To(Equal(metav1.ConditionTrue))
+		blocked := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.Status).To(Equal(metav1.ConditionFalse))
+
+		By("never making the cluster an owned dependent of the Dataplane")
+		var c etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "evac-c1"}, &c)).To(Succeed())
+		Expect(c.OwnerReferences).To(BeEmpty())
+
+		By("not swapping again on the next pass, while the new spec is unreconciled")
+		_, err = reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp4", "evac-dp2", "evac-dp3"}))
+	})
+
+	It("releases the finalizer once the cluster has left the Dataplane and no projection remains", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp4"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady("evac-dp4")
+		newCluster("evac-c1", true, "evac-dp1")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp4"}))
+
+		By("the cluster controller settling on the new placement without a history entry for evac-dp1")
+		_, err = reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = getDP("evac-dp1")
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("keeps the finalizer and reports NoSpareDataplane when no spare exists", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp2", "evac-dp3"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		newCluster("evac-c1", true, "evac-dp1", "evac-dp2", "evac-dp3")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp1", "evac-dp2", "evac-dp3"}))
+		dp, err = getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		blocked := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.Status).To(Equal(metav1.ConditionTrue))
+		Expect(blocked.Reason).To(Equal("NoSpareDataplane"))
+		Expect(blocked.Message).To(ContainSubstring("default/evac-c1"))
+	})
+
+	It("does not evacuate a spare that is not ready", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp4"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		newCluster("evac-c1", true, "evac-dp1")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp1"}))
+	})
+
+	It("waits for an unhealthy cluster instead of risking quorum with a second change", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp2", "evac-dp3", "evac-dp4"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady("evac-dp4")
+		newCluster("evac-c1", false, "evac-dp1", "evac-dp2", "evac-dp3")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp1", "evac-dp2", "evac-dp3"}))
+		dp, err = getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating.Message).To(ContainSubstring("quorum not healthy"))
+		blocked := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
+		Expect(blocked.Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("evacuates each affected cluster independently", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp2", "evac-dp4", "evac-dp5"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady("evac-dp4")
+		markReady("evac-dp5")
+		newCluster("evac-c1", true, "evac-dp1")
+		newCluster("evac-c2", true, "evac-dp1")
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp4"}))
+		Expect(clusterPlanes("evac-c2")).To(Equal([]string{"evac-dp4"}))
+	})
+
+	It("holds the finalizer while a retired plane still carries the cluster's projection", func() {
+		// A plane whose API cannot be verified is not guessed clean: the
+		// kubeconfig Secret is missing in envtest, so the check errors and
+		// the finalizer stays.
+		newDP("evac-dp1")
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		c := newCluster("evac-c1", true, "evac-dp2")
+		c.Status.KnownDataplanes = []etcdclusterv1alpha1.DataplaneReference{{Name: "evac-dp1"}, {Name: "evac-dp2"}}
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		res, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueEvacuating))
+
+		dp, err = getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating.Reason).To(Equal("CleaningUp"))
+		Expect(evacuating.Message).To(ContainSubstring("cannot yet verify"))
+	})
+
+	It("lets a cluster that is itself being deleted tear down its own projection", func() {
+		for _, n := range []string{"evac-dp1", "evac-dp4"} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady("evac-dp4")
+		c := newCluster("evac-c1", true, "evac-dp1")
+		c.Finalizers = []string{"test.example.com/hold"}
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, c)).To(Succeed())
+
+		dp, _ := getDP("evac-dp1")
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		_, err := reconcileDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(clusterPlanes("evac-c1")).To(Equal([]string{"evac-dp1"}), "a deleting cluster is not re-placed")
+		dp, err = getDP("evac-dp1")
+		Expect(err).NotTo(HaveOccurred())
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating.Message).To(ContainSubstring("being deleted"))
+	})
+})
