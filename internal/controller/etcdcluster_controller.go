@@ -65,6 +65,7 @@ type EtcdClusterReconciler struct {
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/finalizers,verbs=update
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=dataplanes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -99,7 +100,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.rememberDataPlanes(ctx, &quorum); err != nil {
+	if err := r.rememberDataplanes(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -147,7 +148,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, err
 		}
 		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "Completed",
-			"membership matches spec.dataPlanes")
+			"membership matches spec.dataplanes")
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
@@ -173,8 +174,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			PeerEndpoint:      fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
 			ClientEndpoint:    fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort),
 		}
-		if remote, err := r.dataplane.dpClient(ctx, r.Client, quorum.Namespace,
-			dataPlaneRef(quorum.Spec.DataPlanes, p.DataPlane)); err == nil {
+		if remote, err := r.dataplaneClient(ctx, p.DataPlane); err == nil {
 			var qm memberv1alpha1.Member
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
 				m.PodStatus = memberPodStatus(&qm)
@@ -284,21 +284,12 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
 }
 
-func dataPlaneRef(refs []etcdclusterv1alpha1.DataPlaneRef, name string) etcdclusterv1alpha1.DataPlaneRef {
-	for _, r := range refs {
-		if r.Name == name {
-			return r
-		}
-	}
-	return etcdclusterv1alpha1.DataPlaneRef{Name: name}
-}
-
 // validate enforces the size grammar (ADR-0019): 1 or 3 members, one
-// per distinct data plane.
+// per distinct Dataplane.
 func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) error {
-	if int(q.Spec.Members) != len(q.Spec.DataPlanes) {
-		return fmt.Errorf("spec.members (%d) must equal the number of dataPlanes (%d)",
-			q.Spec.Members, len(q.Spec.DataPlanes))
+	if int(q.Spec.Members) != len(q.Spec.Dataplanes) {
+		return fmt.Errorf("spec.members (%d) must equal the number of dataplanes (%d)",
+			q.Spec.Members, len(q.Spec.Dataplanes))
 	}
 	if q.Spec.Members != 1 && q.Spec.Members != 3 {
 		return fmt.Errorf("spec.members must be 1 or 3 (got %d)", q.Spec.Members)
@@ -310,14 +301,11 @@ func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) err
 		return fmt.Errorf("spec.etcdVersion is required")
 	}
 	seen := map[string]bool{}
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range q.Spec.Dataplanes {
 		if seen[dp.Name] {
-			return fmt.Errorf("duplicate dataPlane name %q", dp.Name)
+			return fmt.Errorf("duplicate dataplane name %q", dp.Name)
 		}
 		seen[dp.Name] = true
-		if dp.KubeconfigSecret.Name == "" {
-			return fmt.Errorf("dataPlane %q: kubeconfigSecret.name is required", dp.Name)
-		}
 	}
 	return nil
 }

@@ -36,6 +36,32 @@ rules:
 - apiGroups:
   - etcd-multicluster.managed.openshift.io
   resources:
+  - dataplanes
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - etcd-multicluster.managed.openshift.io
+  resources:
+  - dataplanes/finalizers
+  - etcdclusters/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - etcd-multicluster.managed.openshift.io
+  resources:
+  - dataplanes/status
+  - etcdclusters/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - etcd-multicluster.managed.openshift.io
+  resources:
   - etcdclusters
   verbs:
   - create
@@ -45,17 +71,3 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - etcd-multicluster.managed.openshift.io
-  resources:
-  - etcdclusters/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - etcd-multicluster.managed.openshift.io
-  resources:
-  - etcdclusters/status
-  verbs:
-  - get
-  - patch
-  - update

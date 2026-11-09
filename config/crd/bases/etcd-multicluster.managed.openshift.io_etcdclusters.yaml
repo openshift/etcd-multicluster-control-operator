@@ -60,61 +60,41 @@ spec:
           spec:
             description: spec defines the desired state of EtcdCluster
             properties:
-              dataPlanes:
+              dataplanes:
                 description: |-
-                  dataPlanes lists the member clusters and how to reach their
-                  Kubernetes APIs, through kubeconfig Secrets on this cluster. Exactly
-                  one etcd member is placed on each; the count must equal members.
-                  Growth must keep every existing data plane (superset), shrink must
-                  keep only current ones (subset), and at the same size the set must
-                  be unchanged. The list must contain at least one and at most three
-                  entries.
+                  dataplanes lists the Dataplane resources where etcd members are
+                  placed, by name. Exactly one etcd member is placed on each; the
+                  count must equal members. Growth must keep every existing dataplane
+                  (superset), shrink must keep only current ones (subset), and at the
+                  same size the set must be unchanged unless performing a member
+                  replacement of one dataplane. The list must contain at least one and
+                  at most three entries.
 
                   Transition rules are enforced by the validating webhook; see
-                  ADR-0019 in the design repository.
+                  ADR-0019 and ADR-0021 in the design repository. A Dataplane is
+                  referenced, never owned: no ownerReference points at it, because
+                  garbage collection would then delete this cluster with the
+                  Dataplane (ADR-0027).
                 items:
-                  description: DataPlaneRef references one member cluster.
+                  description: DataplaneReference identifies a Dataplane resource.
                   properties:
-                    kubeconfigSecret:
-                      description: |-
-                        kubeconfigSecret locates the data-plane kubeconfig on this cluster.
-                        It is required.
-                      properties:
-                        key:
-                          default: kubeconfig
-                          description: |-
-                            key is the key of the Secret holding the kubeconfig. When omitted,
-                            the default is kubeconfig, which is part of the API contract. It
-                            must not be empty and must be at most 253 characters.
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                        name:
-                          description: |-
-                            name is the name of the Secret in this namespace. It must not be
-                            empty and must be at most 253 characters.
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                      required:
-                      - name
-                      type: object
                     name:
                       description: |-
-                        name is a short data-plane identifier, used to derive member names
-                        (quorumName-name). It must not be empty and must be at most 63
-                        characters.
-                      maxLength: 63
+                        name is the name of the Dataplane resource. It also derives the
+                        member name (clusterName-name). It must not be empty and must be at
+                        most 253 characters.
+                      maxLength: 253
                       minLength: 1
                       type: string
                   required:
-                  - kubeconfigSecret
                   - name
                   type: object
                 maxItems: 3
                 minItems: 1
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               endpoint:
                 description: |-
                   endpoint declares the single stable VIP that fronts the members.
@@ -189,7 +169,7 @@ spec:
                   each data plane. When set to 1, the quorum runs a single member,
                   which can later grow to 3. When set to 3, the quorum runs three
                   members with quorum-of-two semantics. The value must be 1 or 3,
-                  and must equal the number of dataPlanes. The value must be between
+                  and must equal the number of dataplanes. The value must be between
                   1 and 3, inclusive.
                 enum:
                 - 1
@@ -199,15 +179,15 @@ spec:
                 minimum: 1
                 type: integer
             required:
-            - dataPlanes
+            - dataplanes
             - endpoint
             - etcdVersion
             - image
             - members
             type: object
             x-kubernetes-validations:
-            - message: members must equal the number of dataPlanes
-              rule: self.members == self.dataPlanes.size()
+            - message: members must equal the number of dataplanes
+              rule: self.members == self.dataplanes.size()
           status:
             description: status defines the observed state of EtcdCluster
             minProperties: 1
@@ -320,57 +300,35 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
-              knownDataPlanes:
+              knownDataplanes:
                 description: |-
-                  knownDataPlanes records every data plane this quorum has used.
+                  knownDataplanes records every Dataplane this quorum has used.
                   Shrunk-away and replaced planes leave the spec but still need their
                   projections cleaned up during member removal, retirement, and
-                  finalization; their kubeconfig references are resolved from here.
-                  The list grows with the quorum's history, not its size: it must
-                  contain at least one and at most 32 entries.
+                  finalization; the Dataplane finalizer holds until that cleanup is
+                  done (ADR-0027), so each name here still resolves to a Dataplane
+                  while it has residue. The list grows with the quorum's history, not
+                  its size: it must contain at least one and at most 32 entries.
                 items:
-                  description: DataPlaneRef references one member cluster.
+                  description: DataplaneReference identifies a Dataplane resource.
                   properties:
-                    kubeconfigSecret:
-                      description: |-
-                        kubeconfigSecret locates the data-plane kubeconfig on this cluster.
-                        It is required.
-                      properties:
-                        key:
-                          default: kubeconfig
-                          description: |-
-                            key is the key of the Secret holding the kubeconfig. When omitted,
-                            the default is kubeconfig, which is part of the API contract. It
-                            must not be empty and must be at most 253 characters.
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                        name:
-                          description: |-
-                            name is the name of the Secret in this namespace. It must not be
-                            empty and must be at most 253 characters.
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                      required:
-                      - name
-                      type: object
                     name:
                       description: |-
-                        name is a short data-plane identifier, used to derive member names
-                        (quorumName-name). It must not be empty and must be at most 63
-                        characters.
-                      maxLength: 63
+                        name is the name of the Dataplane resource. It also derives the
+                        member name (clusterName-name). It must not be empty and must be at
+                        most 253 characters.
+                      maxLength: 253
                       minLength: 1
                       type: string
                   required:
-                  - kubeconfigSecret
                   - name
                   type: object
                 maxItems: 32
                 minItems: 1
                 type: array
-                x-kubernetes-list-type: atomic
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               knownMembers:
                 description: |-
                   knownMembers records where each member has been placed (name, data

@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,13 +48,15 @@ const (
 	memberPeerPort   = 12380
 )
 
-// rememberDataPlanes persists every data plane the quorum has used:
+// rememberDataplanes persists every data plane the quorum has used:
 // shrunk-away planes leave spec, but their cleanup (member removal,
-// finalizer) still needs their kubeconfig refs (ADR-0019).
-func (r *EtcdClusterReconciler) rememberDataPlanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
-	known := append([]etcdclusterv1alpha1.DataPlaneRef{}, q.Status.KnownDataPlanes...)
+// finalizer) still needs to resolve them (ADR-0019). Their Dataplane
+// objects stay resolvable until that cleanup is done: the Dataplane
+// finalizer holds on the residue (ADR-0027).
+func (r *EtcdClusterReconciler) rememberDataplanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
+	known := append([]etcdclusterv1alpha1.DataplaneReference{}, q.Status.KnownDataplanes...)
 	changed := false
-	for _, dp := range q.Spec.DataPlanes {
+	for _, dp := range q.Spec.Dataplanes {
 		found := false
 		for _, k := range known {
 			if k.Name == dp.Name {
@@ -68,7 +72,7 @@ func (r *EtcdClusterReconciler) rememberDataPlanes(ctx context.Context, q *etcdc
 	if !changed {
 		return nil
 	}
-	q.Status.KnownDataPlanes = known
+	q.Status.KnownDataplanes = known
 	return r.Status().Update(ctx, q)
 }
 
@@ -129,28 +133,13 @@ func memberDataDir(quorum, member string) string {
 	return fmt.Sprintf("/var/lib/etcd-quorum/%s/%s", quorum, member)
 }
 
-// name — current spec first, then the quorum's known history.
-func resolveDataPlaneRef(q *etcdclusterv1alpha1.EtcdCluster, name string) (etcdclusterv1alpha1.DataPlaneRef, bool) {
-	for _, dp := range q.Spec.DataPlanes {
-		if dp.Name == name {
-			return dp, true
-		}
-	}
-	for _, dp := range q.Status.KnownDataPlanes {
-		if dp.Name == name {
-			return dp, true
-		}
-	}
-	return etcdclusterv1alpha1.DataPlaneRef{}, false
-}
-
-// allDataPlaneRefs returns every data plane the quorum has used — current
+// allDataplaneRefs returns every data plane the quorum has used — current
 // spec plus known history (ADR-0019): teardown paths must clean up
 // shrunk-away planes too.
-func allDataPlaneRefs(q *etcdclusterv1alpha1.EtcdCluster) []etcdclusterv1alpha1.DataPlaneRef {
+func allDataplaneRefs(q *etcdclusterv1alpha1.EtcdCluster) []etcdclusterv1alpha1.DataplaneReference {
 	seen := map[string]bool{}
-	var refs []etcdclusterv1alpha1.DataPlaneRef
-	for _, dp := range append(append([]etcdclusterv1alpha1.DataPlaneRef{}, q.Spec.DataPlanes...), q.Status.KnownDataPlanes...) {
+	var refs []etcdclusterv1alpha1.DataplaneReference
+	for _, dp := range append(append([]etcdclusterv1alpha1.DataplaneReference{}, q.Spec.Dataplanes...), q.Status.KnownDataplanes...) {
 		if seen[dp.Name] {
 			continue
 		}
@@ -218,27 +207,50 @@ func remoteScheme() *runtime.Scheme {
 	return s
 }
 
+// operatorNamespace is where a Dataplane's kubeconfig Secret lives when
+// its reference names no namespace: the namespace the control operator
+// runs in (POD_NAMESPACE, else the service account's), "default" outside
+// a cluster.
+func operatorNamespace() string {
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
+		return ns
+	}
+	if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		if ns := strings.TrimSpace(string(raw)); ns != "" {
+			return ns
+		}
+	}
+	return "default"
+}
+
 // dpClient returns a cached client for the data plane, rebuilding it when
-// the kubeconfig Secret changed.
+// the kubeconfig Secret changed (or the Dataplane now points elsewhere).
 func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
-	namespace string, dp etcdclusterv1alpha1.DataPlaneRef) (client.Client, error) {
-	key := dp.KubeconfigSecret.Key
+	dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
+	ref := dp.Spec.KubeconfigSecret
+	key := ref.Key
 	if key == "" {
 		key = "kubeconfig"
 	}
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = operatorNamespace()
+	}
 
 	var secret corev1.Secret
-	if err := local.Get(ctx, client.ObjectKey{Namespace: namespace, Name: dp.KubeconfigSecret.Name}, &secret); err != nil {
-		return nil, fmt.Errorf("reading kubeconfig secret %s/%s: %w", namespace, dp.KubeconfigSecret.Name, err)
+	if err := local.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, &secret); err != nil {
+		return nil, fmt.Errorf("reading kubeconfig secret %s/%s for Dataplane %s: %w", namespace, ref.Name, dp.Name, err)
 	}
 	raw, ok := secret.Data[key]
 	if !ok || len(raw) == 0 {
-		return nil, fmt.Errorf("kubeconfig secret %s/%s has no key %q", namespace, dp.KubeconfigSecret.Name, key)
+		return nil, fmt.Errorf("kubeconfig secret %s/%s has no key %q", namespace, ref.Name, key)
 	}
 
+	// The Secret's UID and resourceVersion identify this exact content.
+	version := string(secret.UID) + "/" + secret.ResourceVersion
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cached, ok := c.clients[dp.Name]; ok && cached.rv == secret.ResourceVersion {
+	if cached, ok := c.clients[dp.Name]; ok && cached.rv == version {
 		return cached.client, nil
 	}
 
@@ -250,17 +262,28 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
 	if err != nil {
 		return nil, fmt.Errorf("building client for %s: %w", dp.Name, err)
 	}
-	c.clients[dp.Name] = cachedClient{rv: secret.ResourceVersion, client: remote}
+	c.clients[dp.Name] = cachedClient{rv: version, client: remote}
 	return remote, nil
+}
+
+// dataplaneClient resolves a Dataplane by name and returns its client.
+// A Dataplane being deleted still resolves: its finalizer holds until
+// every member and projection has left it (ADR-0027).
+func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string) (client.Client, error) {
+	var dp etcdclusterv1alpha1.Dataplane
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
+		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
+	}
+	return r.dataplane.dpClient(ctx, r.Client, &dp)
 }
 
 // resolvePlacements builds the client for every data plane and resolves
 // its control-plane node (name + internal IPv4) — the node the member pod
 // pins to and whose IP is the advertised address (ADR-0016).
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
-	placements := make([]memberPlacement, 0, len(q.Spec.DataPlanes))
-	for _, dp := range q.Spec.DataPlanes {
-		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
+	placements := make([]memberPlacement, 0, len(q.Spec.Dataplanes))
+	for _, dp := range q.Spec.Dataplanes {
+		remote, err := r.dataplaneClient(ctx, dp.Name)
 		if err != nil {
 			return nil, err
 		}

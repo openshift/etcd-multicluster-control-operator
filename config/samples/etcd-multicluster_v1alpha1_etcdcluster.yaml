@@ -14,13 +14,9 @@ spec:
   endpoint:
     host: cluster1-vip.quorum.local
     port: 22379
-  dataPlanes:
+  # Dataplane resources (see etcd-multicluster_v1alpha1_dataplane.yaml),
+  # referenced by name. A Dataplane is referenced, never owned.
+  dataplanes:
     - name: dp1
-      kubeconfigSecret:
-        name: dp1-kubeconfig
     - name: dp2
-      kubeconfigSecret:
-        name: dp2-kubeconfig
     - name: dp3
-      kubeconfigSecret:
-        name: dp3-kubeconfig

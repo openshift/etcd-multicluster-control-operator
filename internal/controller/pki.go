@@ -174,7 +174,7 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
 	}
-	for _, dp := range allDataPlaneRefs(q) {
+	for _, dp := range allDataplaneRefs(q) {
 		certs = append(certs, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
 		})
@@ -209,7 +209,7 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 	// secret from a shrunk-away plane makes cert-manager serve the old
 	// (dead-CA) certificate to the next generation instead of re-issuing.
 	secrets := []string{q.Name + "-ca-tls", clientSecretName(q.Name)}
-	for _, dp := range allDataPlaneRefs(q) {
+	for _, dp := range allDataplaneRefs(q) {
 		secrets = append(secrets, memberName(q.Name, dp.Name)+"-tls")
 	}
 	for _, name := range secrets {

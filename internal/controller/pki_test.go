@@ -45,9 +45,7 @@ var _ = Describe("Member serving certificates", func() {
 					Host: host,
 					Port: 22379,
 				},
-				DataPlanes: []etcdclusterv1alpha1.DataPlaneRef{{
-					Name: "dp1", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"},
-				}},
+				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
 			},
 		}
 	}

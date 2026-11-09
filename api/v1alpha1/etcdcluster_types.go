@@ -30,13 +30,13 @@ const ConditionEndpointReady = "EndpointReady"
 // EtcdClusterSpec defines the desired state of EtcdCluster: an etcd quorum
 // spanning data-plane clusters, one member per data plane.
 //
-// +kubebuilder:validation:XValidation:rule="self.members == self.dataPlanes.size()",message="members must equal the number of dataPlanes"
+// +kubebuilder:validation:XValidation:rule="self.members == self.dataplanes.size()",message="members must equal the number of dataplanes"
 type EtcdClusterSpec struct {
 	// members is the quorum size: exactly one etcd member is placed on
 	// each data plane. When set to 1, the quorum runs a single member,
 	// which can later grow to 3. When set to 3, the quorum runs three
 	// members with quorum-of-two semantics. The value must be 1 or 3,
-	// and must equal the number of dataPlanes. The value must be between
+	// and must equal the number of dataplanes. The value must be between
 	// 1 and 3, inclusive.
 	//
 	// +required
@@ -77,24 +77,28 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
 	EtcdVersion string `json:"etcdVersion,omitempty"`
 
-	// dataPlanes lists the member clusters and how to reach their
-	// Kubernetes APIs, through kubeconfig Secrets on this cluster. Exactly
-	// one etcd member is placed on each; the count must equal members.
-	// Growth must keep every existing data plane (superset), shrink must
-	// keep only current ones (subset), and at the same size the set must
-	// be unchanged. The list must contain at least one and at most three
-	// entries.
+	// dataplanes lists the Dataplane resources where etcd members are
+	// placed, by name. Exactly one etcd member is placed on each; the
+	// count must equal members. Growth must keep every existing dataplane
+	// (superset), shrink must keep only current ones (subset), and at the
+	// same size the set must be unchanged unless performing a member
+	// replacement of one dataplane. The list must contain at least one and
+	// at most three entries.
 	//
 	// + ---
 	//
 	// Transition rules are enforced by the validating webhook; see
-	// ADR-0019 in the design repository.
+	// ADR-0019 and ADR-0021 in the design repository. A Dataplane is
+	// referenced, never owned: no ownerReference points at it, because
+	// garbage collection would then delete this cluster with the
+	// Dataplane (ADR-0027).
 	//
 	// +required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
-	// +listType=atomic
-	DataPlanes []DataPlaneRef `json:"dataPlanes,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	Dataplanes []DataplaneReference `json:"dataplanes,omitempty"`
 
 	// endpoint declares the single stable VIP that fronts the members.
 	// Consumers (kube-apiservers) use it and never the per-member URLs in
@@ -138,43 +142,16 @@ type EndpointSpec struct {
 	Provider string `json:"provider,omitempty"`
 }
 
-// DataPlaneRef references one member cluster.
-type DataPlaneRef struct {
-	// name is a short data-plane identifier, used to derive member names
-	// (quorumName-name). It must not be empty and must be at most 63
-	// characters.
-	//
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	Name string `json:"name,omitempty"`
-
-	// kubeconfigSecret locates the data-plane kubeconfig on this cluster.
-	// It is required.
-	//
-	// +required
-	KubeconfigSecret KubeconfigSecretRef `json:"kubeconfigSecret,omitzero"`
-}
-
-// KubeconfigSecretRef locates a kubeconfig Secret.
-type KubeconfigSecretRef struct {
-	// name is the name of the Secret in this namespace. It must not be
-	// empty and must be at most 253 characters.
+// DataplaneReference identifies a Dataplane resource.
+type DataplaneReference struct {
+	// name is the name of the Dataplane resource. It also derives the
+	// member name (clusterName-name). It must not be empty and must be at
+	// most 253 characters.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name,omitempty"`
-
-	// key is the key of the Secret holding the kubeconfig. When omitted,
-	// the default is kubeconfig, which is part of the API contract. It
-	// must not be empty and must be at most 253 characters.
-	//
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +default="kubeconfig"
-	Key string `json:"key,omitempty"`
 }
 
 // EtcdClusterStatus defines the observed state of EtcdCluster.
@@ -255,18 +232,20 @@ type EtcdClusterStatus struct {
 	// +listType=atomic
 	MemberStatuses []MemberStatus `json:"memberStatuses,omitempty"`
 
-	// knownDataPlanes records every data plane this quorum has used.
+	// knownDataplanes records every Dataplane this quorum has used.
 	// Shrunk-away and replaced planes leave the spec but still need their
 	// projections cleaned up during member removal, retirement, and
-	// finalization; their kubeconfig references are resolved from here.
-	// The list grows with the quorum's history, not its size: it must
-	// contain at least one and at most 32 entries.
+	// finalization; the Dataplane finalizer holds until that cleanup is
+	// done (ADR-0027), so each name here still resolves to a Dataplane
+	// while it has residue. The list grows with the quorum's history, not
+	// its size: it must contain at least one and at most 32 entries.
 	//
 	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
-	// +listType=atomic
-	KnownDataPlanes []DataPlaneRef `json:"knownDataPlanes,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	KnownDataplanes []DataplaneReference `json:"knownDataplanes,omitempty"`
 
 	// knownMembers records where each member has been placed (name, data
 	// plane, peer URL) so removal — including unstarted learners, which

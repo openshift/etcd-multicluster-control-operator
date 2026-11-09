@@ -39,7 +39,7 @@ const (
 )
 
 // membershipDrift is the difference between live etcd membership and the
-// expected member set (spec.dataPlanes).
+// expected member set (spec.dataplanes).
 type membershipDrift struct {
 	toAdd        []memberPlacement      // expected members that are neither voters nor in-flight learners
 	toPromote    map[string]uint64      // memberName -> learner ID (interrupted growth to resume)
@@ -121,7 +121,7 @@ func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclus
 	return classifyMembership(ml.Members, placements), nil
 }
 
-// reconcileMembership aligns live membership with spec.dataPlanes
+// reconcileMembership aligns live membership with spec.dataplanes
 // (ADR-0019): growth adds members one at a time through the learner flow
 // (add -> join -> catch up -> promote; ADR-0005's safe ordering), shrink
 // removes members one at a time with leader safety and a health gate
@@ -140,9 +140,9 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	}
 	logf.FromContext(ctx).Info("membership phase",
 		"snapshotGeneration", q.Generation, "snapshotMembers", q.Spec.Members,
-		"snapshotDataPlanes", len(q.Spec.DataPlanes),
+		"snapshotDataPlanes", len(q.Spec.Dataplanes),
 		"liveGeneration", live.Generation, "liveMembers", live.Spec.Members,
-		"liveDataPlanes", len(live.Spec.DataPlanes), "placements", len(placements))
+		"liveDataPlanes", len(live.Spec.Dataplanes), "placements", len(placements))
 	if live.Generation != q.Generation {
 		return nil
 	}
@@ -254,7 +254,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 	initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
 		Name: member, PeerURL: memberPeerURL(p),
 	})
-	if err := r.projectMember(ctx, q, dataPlaneRef(q.Spec.DataPlanes, p.DataPlane), p,
+	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, p,
 		initialCluster, "existing", true); err != nil {
 		return err
 	}
@@ -319,8 +319,8 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	// Delete the data plane's projection. Started members identify their
 	// plane by name; unstarted learners (mid-growth flip-backs) are
 	// nameless and attribute via the remembered peer URLs (ADR-0019).
-	// The kubeconfig ref comes from the quorum's known history — the
-	// plane is already gone from spec.
+	// The plane is already gone from spec, but its Dataplane object
+	// still resolves: the finalizer holds until this cleanup is done.
 	dpName := ""
 	if m.Name != "" {
 		dpName = strings.TrimPrefix(m.Name, q.Name+"-")
@@ -328,12 +328,10 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 		dpName = km.DataPlane
 	}
 	if dpName != "" {
-		if dp, ok := resolveDataPlaneRef(q, dpName); ok {
-			if remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp); err == nil {
-				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
-				if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
-					return fmt.Errorf("deleting namespace %s on %s: %w", q.Name, dpName, err)
-				}
+		if remote, err := r.dataplaneClient(ctx, dpName); err == nil {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
+			if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("deleting namespace %s on %s: %w", q.Name, dpName, err)
 			}
 		}
 	}
