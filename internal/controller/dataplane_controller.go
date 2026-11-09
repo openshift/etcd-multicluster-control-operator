@@ -248,7 +248,7 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 	if err := remote.List(cctx, &nodes); err != nil {
 		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 	}
-	if _, err := selectNode(nodes.Items, ""); err != nil {
+	if _, err := selectNode(nodes.Items, "", dp.Name, nil, 0); err != nil {
 		return fmt.Errorf("%s on %s", err, dp.Name)
 	}
 	return nil

@@ -312,13 +312,17 @@ func nodeReady(n *corev1.Node) bool {
 // selectNode picks the node a member runs on from a data plane's nodes.
 // Placement is sticky: the node IP is the member's peer identity, so the
 // member's current node is kept for as long as it stays Ready (even if
-// cordoned — a cordon does not move a running pod). Otherwise any Ready,
-// schedulable node qualifies (the lowest name, for determinism); members
-// run on ordinary workers, not control-plane nodes.
-func selectNode(nodes []corev1.Node, current string) (*corev1.Node, error) {
+// cordoned — a cordon does not move a running pod), regardless of
+// density. Otherwise the least-occupied Ready, schedulable node wins
+// (tie-break: lowest name, for determinism); etcd is fsync-sensitive, so
+// spreading members across nodes is a correctness constraint, not just
+// etiquette (ADR-0030). maxPerNode caps members per node (0 = uncapped);
+// a node at the cap is not a candidate.
+func selectNode(nodes []corev1.Node, current, plane string, density map[string]int, maxPerNode int) (*corev1.Node, error) {
 	sorted := append([]corev1.Node{}, nodes...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	var pick *corev1.Node
+	schedulable := false
 	for i := range sorted {
 		n := &sorted[i]
 		if !nodeReady(n) {
@@ -327,11 +331,21 @@ func selectNode(nodes []corev1.Node, current string) (*corev1.Node, error) {
 		if current != "" && n.Name == current {
 			return n, nil
 		}
-		if pick == nil && !n.Spec.Unschedulable {
+		if n.Spec.Unschedulable {
+			continue
+		}
+		schedulable = true
+		if maxPerNode > 0 && density[n.Name] >= maxPerNode {
+			continue
+		}
+		if pick == nil || density[n.Name] < density[pick.Name] {
 			pick = n
 		}
 	}
 	if pick == nil {
+		if schedulable && maxPerNode > 0 {
+			return nil, fmt.Errorf("all nodes on %s at member density cap (%d)", plane, maxPerNode)
+		}
 		return nil, fmt.Errorf("no Ready schedulable node")
 	}
 	return pick, nil
@@ -368,6 +382,17 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if err := remote.List(ctx, &nodes); err != nil {
 			return nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 		}
+		// Occupancy of every node on this plane, across all quorums: the
+		// same allocator serves every hub, so density is a plane-wide
+		// fact, not a per-quorum one (ADR-0030).
+		var members memberv1alpha1.MemberList
+		if err := remote.List(ctx, &members, client.InNamespace(metav1.NamespaceAll)); err != nil {
+			return nil, fmt.Errorf("listing Members on %s: %w", dp.Name, err)
+		}
+		density := map[string]int{}
+		for i := range members.Items {
+			density[members.Items[i].Spec.NodeName]++
+		}
 		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, dp.Name))
 		if err != nil {
 			return nil, fmt.Errorf("reading Member on %s: %w", dp.Name, err)
@@ -376,7 +401,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if current != nil {
 			nodeName = current.Spec.NodeName
 		}
-		node, err := selectNode(nodes.Items, nodeName)
+		node, err := selectNode(nodes.Items, nodeName, dp.Name, density, r.MaxMembersPerNode)
 		if err != nil {
 			return nil, fmt.Errorf("placing member on %s: %w", dp.Name, err)
 		}

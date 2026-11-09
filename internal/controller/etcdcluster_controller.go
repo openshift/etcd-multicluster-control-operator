@@ -63,6 +63,12 @@ type EtcdClusterReconciler struct {
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
+
+	// MaxMembersPerNode caps how many member pods may share one node
+	// (0 = uncapped). etcd is fsync-sensitive, so density is a
+	// correctness constraint in production; the kind harness (one node
+	// per plane) runs uncapped (ADR-0030).
+	MaxMembersPerNode int
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
