@@ -9,4 +9,4 @@ spec:
   failureDomain: zone-a
   kubeconfigSecret:
     name: dp1-kubeconfig
-    namespace: quorum-system
+    namespace: etcd-multicluster
