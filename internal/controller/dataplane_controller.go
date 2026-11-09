@@ -236,7 +236,7 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 }
 
 // probe checks that the Dataplane's kubeconfig resolves and its API
-// answers with a control-plane node — what member placement needs.
+// answers with a Ready schedulable node — what member placement needs.
 func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) error {
 	remote, err := r.dataplane.dpClient(ctx, r.Client, dp)
 	if err != nil {
@@ -245,12 +245,11 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var nodes corev1.NodeList
-	if err := remote.List(cctx, &nodes, client.MatchingLabels{"node-role.kubernetes.io/control-plane": ""},
-		client.Limit(1)); err != nil {
-		return fmt.Errorf("listing control-plane nodes on %s: %w", dp.Name, err)
+	if err := remote.List(cctx, &nodes); err != nil {
+		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 	}
-	if len(nodes.Items) == 0 {
-		return fmt.Errorf("no control-plane node found on %s", dp.Name)
+	if _, err := selectNode(nodes.Items, ""); err != nil {
+		return fmt.Errorf("%s on %s", err, dp.Name)
 	}
 	return nil
 }

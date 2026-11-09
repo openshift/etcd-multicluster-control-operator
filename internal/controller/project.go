@@ -122,7 +122,7 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 			AdvertisedAddress:   placement.NodeIP,
 			ClientPort:          memberClientPort,
 			PeerPort:            memberPeerPort,
-			DataDir:             memberDataDir(q.Name, member),
+			DataDir:             memberv1alpha1.DefaultDataDir(q.Name, member),
 			InitialClusterToken: q.Name,
 			InitialClusterState: clusterState,
 			InitialCluster:      initialCluster,

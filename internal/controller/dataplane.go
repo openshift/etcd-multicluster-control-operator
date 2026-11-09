@@ -20,10 +20,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,7 +37,7 @@ import (
 )
 
 // Member placement facts resolved from a data plane (ADR-0013: node-IP
-// addressing; single control-plane node in the MVP harness).
+// addressing; the node is an ordinary Ready worker, see selectNode).
 type memberPlacement struct {
 	Quorum    string
 	DataPlane string
@@ -124,13 +126,6 @@ func knownMemberByPeerURLs(q *etcdclusterv1alpha1.EtcdCluster, peerURLs []string
 		}
 	}
 	return nil
-}
-
-// memberDataDir is the member's hostPath data location — set explicitly
-// on projected Members and shared with the stale-data cleaner
-// (ADR-0019).
-func memberDataDir(quorum, member string) string {
-	return fmt.Sprintf("/var/lib/etcd-quorum/%s/%s", quorum, member)
 }
 
 // allDataplaneRefs returns every data plane the quorum has used — current
@@ -277,9 +272,66 @@ func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string
 	return r.dataplane.dpClient(ctx, r.Client, &dp)
 }
 
+// nodeReady reports whether the node's Ready condition is True and it is
+// not being deleted.
+func nodeReady(n *corev1.Node) bool {
+	if n.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// selectNode picks the node a member runs on from a data plane's nodes.
+// Placement is sticky: the node IP is the member's peer identity, so the
+// member's current node is kept for as long as it stays Ready (even if
+// cordoned — a cordon does not move a running pod). Otherwise any Ready,
+// schedulable node qualifies (the lowest name, for determinism); members
+// run on ordinary workers, not control-plane nodes.
+func selectNode(nodes []corev1.Node, current string) (*corev1.Node, error) {
+	sorted := append([]corev1.Node{}, nodes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	var pick *corev1.Node
+	for i := range sorted {
+		n := &sorted[i]
+		if !nodeReady(n) {
+			continue
+		}
+		if current != "" && n.Name == current {
+			return n, nil
+		}
+		if pick == nil && !n.Spec.Unschedulable {
+			pick = n
+		}
+	}
+	if pick == nil {
+		return nil, fmt.Errorf("no Ready schedulable node")
+	}
+	return pick, nil
+}
+
+// currentMemberNode returns the node a data plane's Member currently
+// names, or "" when there is none yet (the Member, or its CRD, is absent).
+func currentMemberNode(ctx context.Context, remote client.Client, quorum, member string) (string, error) {
+	var m memberv1alpha1.Member
+	err := remote.Get(ctx, client.ObjectKey{Namespace: quorum, Name: member}, &m)
+	switch {
+	case err == nil:
+		return m.Spec.NodeName, nil
+	case apierrors.IsNotFound(err) || meta.IsNoMatchError(err):
+		return "", nil
+	default:
+		return "", err
+	}
+}
+
 // resolvePlacements builds the client for every data plane and resolves
-// its control-plane node (name + internal IPv4) — the node the member pod
-// pins to and whose IP is the advertised address (ADR-0016).
+// the member's node (name + internal IPv4) — the node the member pod pins
+// to and whose IP is the advertised address (ADR-0016).
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
 	placements := make([]memberPlacement, 0, len(q.Spec.Dataplanes))
 	for _, dp := range q.Spec.Dataplanes {
@@ -288,14 +340,17 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 			return nil, err
 		}
 		var nodes corev1.NodeList
-		if err := remote.List(ctx, &nodes,
-			client.MatchingLabels{"node-role.kubernetes.io/control-plane": ""}); err != nil {
-			return nil, fmt.Errorf("listing control-plane nodes on %s: %w", dp.Name, err)
+		if err := remote.List(ctx, &nodes); err != nil {
+			return nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 		}
-		if len(nodes.Items) == 0 {
-			return nil, fmt.Errorf("no control-plane node found on %s", dp.Name)
+		current, err := currentMemberNode(ctx, remote, q.Name, memberName(q.Name, dp.Name))
+		if err != nil {
+			return nil, fmt.Errorf("reading Member on %s: %w", dp.Name, err)
 		}
-		node := nodes.Items[0]
+		node, err := selectNode(nodes.Items, current)
+		if err != nil {
+			return nil, fmt.Errorf("placing member on %s: %w", dp.Name, err)
+		}
 		ip := ""
 		for _, a := range node.Status.Addresses {
 			if a.Type == corev1.NodeInternalIP && ip == "" {

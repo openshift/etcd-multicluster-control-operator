@@ -17,9 +17,27 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"path"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
+
+// DefaultDataRoot is the host directory under which member data lives
+// when spec.dataDir is omitted. It sits under /var/lib/kubelet because
+// that is where node-local fast storage is mounted on the target
+// profiles (EKS Auto Mode instance-store NVMe, ~10x lower fsync latency
+// than the EBS /var). Data there counts toward the kubelet's nodefs
+// eviction thresholds. This is the single definition of the default:
+// the control operator (projection and stale-data cleaning), the member
+// operator fallback and the harness kind cleanup all derive from it.
+const DefaultDataRoot = "/var/lib/kubelet/etcd-multicluster"
+
+// DefaultDataDir is the default host path for a member's data:
+// DefaultDataRoot/<clusterName>/<memberName>.
+func DefaultDataDir(clusterName, memberName string) string {
+	return path.Join(DefaultDataRoot, clusterName, memberName)
+}
 
 // MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
@@ -142,8 +160,11 @@ type MemberSpec struct {
 	// this means the user has no opinion and the value is left to the
 	// platform to choose a good default, which is subject to change over
 	// time. The current default is
-	// /var/lib/etcd-quorum/<quorumName>/<memberName>. It must not be
-	// empty and must be at most 1024 characters.
+	// /var/lib/kubelet/etcd-multicluster/<quorumName>/<memberName>, which
+	// is node-local fast storage on the supported profiles; note that
+	// data under /var/lib/kubelet counts toward the kubelet's nodefs
+	// eviction thresholds. It must not be empty and must be at most 1024
+	// characters.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1
