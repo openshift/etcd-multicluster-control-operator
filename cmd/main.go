@@ -36,9 +36,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/controller"
-	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/webhook/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
+	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -51,7 +51,7 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
 	utilruntime.Must(certmanagerv1.AddToScheme(scheme))
-	utilruntime.Must(quorumv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(etcdclusterv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -184,17 +184,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.EtcdQuorumReconciler{
+	if err := (&controller.EtcdClusterReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "etcdquorum")
+		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
 	// nolint:goconst
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1alpha1.SetupEtcdQuorumWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "EtcdQuorum")
+		if err := webhookv1alpha1.SetupEtcdClusterWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "EtcdCluster")
 			os.Exit(1)
 		}
 	}

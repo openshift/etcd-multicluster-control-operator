@@ -29,14 +29,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
 	// finalizerName gates teardown of projected resources on the data
 	// planes (ADR-0017: never silently force).
-	finalizerName = "quorum.io/cleanup"
+	finalizerName = "etcd-multicluster.managed.openshift.io/cleanup"
 
 	conditionMembersReady  = "MembersReady"
 	conditionPKIReady      = "PKIReady"
@@ -48,10 +48,10 @@ const (
 	requeueSteady = 30 * time.Second
 )
 
-// EtcdQuorumReconciler reconciles an EtcdQuorum object on the management
-// cluster: PKI (ADR-0015), projection of QuorumMembers onto data planes
+// EtcdClusterReconciler reconciles an EtcdCluster object on the management
+// cluster: PKI (ADR-0015), projection of Members onto data planes
 // (ADR-0014), health aggregation, and controlled updates (ADR-0017).
-type EtcdQuorumReconciler struct {
+type EtcdClusterReconciler struct {
 	client.Client
 	// APIReader bypasses the informer cache for freshest-truth reads —
 	// the membership generation guard must not compare a stale snapshot
@@ -62,9 +62,9 @@ type EtcdQuorumReconciler struct {
 	dataplane *dataplaneCache
 }
 
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=quorum.io,resources=etcdquorums/finalizers,verbs=update
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -72,15 +72,15 @@ type EtcdQuorumReconciler struct {
 // Reconcile moves the fleet toward the desired quorum, phase-gated:
 // validate → data-plane reachability → PKI → (projection → health →
 // updates as the following milestones land).
-func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx).WithValues("etcdquorum", req.NamespacedName)
+func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx).WithValues("etcdcluster", req.NamespacedName)
 
-	var quorum quorumv1alpha1.EtcdQuorum
+	var quorum etcdclusterv1alpha1.EtcdCluster
 	if err := r.Get(ctx, req.NamespacedName, &quorum); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Deletion: projected QuorumMembers and copied Secrets live on the
+	// Deletion: projected Members and copied Secrets live on the
 	// data planes and need explicit cleanup (M6); local PKI is ownerRef'd
 	// and garbage-collected with the quorum.
 	if !quorum.DeletionTimestamp.IsZero() {
@@ -150,7 +150,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			"membership matches spec.dataPlanes")
 	}
 
-	// Projection: per-quorum namespace, copied PKI, and the QuorumMember
+	// Projection: per-quorum namespace, copied PKI, and the Member
 	// CR on every data plane (ADR-0014).
 	if err := r.projectMembers(ctx, &quorum, placements); err != nil {
 		log.Error(err, "Failed to project members to data planes")
@@ -166,7 +166,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	status.Endpoints = nil
 	allReady := true
 	for _, p := range placements {
-		m := quorumv1alpha1.MemberStatus{
+		m := etcdclusterv1alpha1.MemberStatus{
 			Name:              memberName(quorum.Name, p.DataPlane),
 			DataPlane:         p.DataPlane,
 			AdvertisedAddress: p.NodeIP,
@@ -175,7 +175,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		if remote, err := r.dataplane.dpClient(ctx, r.Client, quorum.Namespace,
 			dataPlaneRef(quorum.Spec.DataPlanes, p.DataPlane)); err == nil {
-			var qm memberv1alpha1.QuorumMember
+			var qm memberv1alpha1.Member
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
 				m.PodStatus = memberPodStatus(&qm)
 				// Compare against the member's OWN spec: during a roll the
@@ -201,7 +201,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	status.Endpoint = endpointURL(quorum.Spec.Endpoint)
 	if err := probeEndpoint(ctx, status.Endpoint, 2*time.Second); err != nil {
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               quorumv1alpha1.ConditionEndpointReady,
+			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "VIPUnreachable",
 			Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
@@ -209,7 +209,7 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		})
 	} else {
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               quorumv1alpha1.ConditionEndpointReady,
+			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
 			Status:             metav1.ConditionTrue,
 			Reason:             "VIPReachable",
 			Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
@@ -284,18 +284,18 @@ func (r *EtcdQuorumReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
 }
 
-func dataPlaneRef(refs []quorumv1alpha1.DataPlaneRef, name string) quorumv1alpha1.DataPlaneRef {
+func dataPlaneRef(refs []etcdclusterv1alpha1.DataPlaneRef, name string) etcdclusterv1alpha1.DataPlaneRef {
 	for _, r := range refs {
 		if r.Name == name {
 			return r
 		}
 	}
-	return quorumv1alpha1.DataPlaneRef{Name: name}
+	return etcdclusterv1alpha1.DataPlaneRef{Name: name}
 }
 
 // validate enforces the size grammar (ADR-0019): 1 or 3 members, one
 // per distinct data plane.
-func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
+func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) error {
 	if int(q.Spec.Members) != len(q.Spec.DataPlanes) {
 		return fmt.Errorf("spec.members (%d) must equal the number of dataPlanes (%d)",
 			q.Spec.Members, len(q.Spec.DataPlanes))
@@ -322,7 +322,7 @@ func (r *EtcdQuorumReconciler) validate(q *quorumv1alpha1.EtcdQuorum) error {
 	return nil
 }
 
-func (r *EtcdQuorumReconciler) ensureFinalizer(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+func (r *EtcdClusterReconciler) ensureFinalizer(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	if containsString(q.Finalizers, finalizerName) {
 		return nil
 	}
@@ -330,7 +330,7 @@ func (r *EtcdQuorumReconciler) ensureFinalizer(ctx context.Context, q *quorumv1a
 	return r.Update(ctx, q)
 }
 
-func (r *EtcdQuorumReconciler) finalize(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+func (r *EtcdClusterReconciler) finalize(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	// Data-plane projection first, then local PKI (cert-manager leaves
 	// issued Secrets behind when Certificates are deleted, and would
 	// re-issue them while a Certificate still exists — so delete the
@@ -348,13 +348,13 @@ func (r *EtcdQuorumReconciler) finalize(ctx context.Context, q *quorumv1alpha1.E
 	return nil
 }
 
-func (r *EtcdQuorumReconciler) record(q *quorumv1alpha1.EtcdQuorum, t, reason, msg string) {
+func (r *EtcdClusterReconciler) record(q *etcdclusterv1alpha1.EtcdCluster, t, reason, msg string) {
 	if r.Recorder != nil {
 		r.Recorder.Event(q, t, reason, msg)
 	}
 }
 
-func setCondition(ctx context.Context, r *EtcdQuorumReconciler, q *quorumv1alpha1.EtcdQuorum,
+func setCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster,
 	t string, status metav1.ConditionStatus, reason, message string) {
 	changed := meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{
 		Type: t, Status: status, Reason: reason, Message: message,
@@ -364,7 +364,7 @@ func setCondition(ctx context.Context, r *EtcdQuorumReconciler, q *quorumv1alpha
 		return
 	}
 	if err := r.Status().Update(ctx, q); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to update EtcdQuorum condition", "type", t)
+		logf.FromContext(ctx).Error(err, "Failed to update EtcdCluster condition", "type", t)
 	}
 }
 
@@ -388,9 +388,9 @@ func removeString(s []string, v string) []string {
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *EtcdQuorumReconciler) SetupWithManager(mgr ctrl.Manager) error {
+func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorderFor("etcdquorum-controller")
+		r.Recorder = mgr.GetEventRecorderFor("etcdcluster-controller")
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache()
@@ -399,7 +399,7 @@ func (r *EtcdQuorumReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.APIReader = mgr.GetAPIReader()
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&quorumv1alpha1.EtcdQuorum{}).
-		Named("etcdquorum").
+		For(&etcdclusterv1alpha1.EtcdCluster{}).
+		Named("etcdcluster").
 		Complete(r)
 }

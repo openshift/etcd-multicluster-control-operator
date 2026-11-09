@@ -27,7 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
 // healthSnapshot is the quorum state as probed with the client
@@ -52,14 +52,14 @@ func etcdCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // quorumClient builds a clientv3 connection to the quorum using the
 // consumer client certificate.
-func (r *EtcdQuorumReconciler) quorumClient(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) (*clientv3.Client, error) {
+func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (*clientv3.Client, error) {
 	return r.quorumClientFor(ctx, q, q.Status.Endpoints)
 }
 
 // quorumClientFor builds a clientv3 connection pinned to the given
 // endpoints — callers with fresh placement data pass those; stale
 // status endpoints can include members that no longer exist.
-func (r *EtcdQuorumReconciler) quorumClientFor(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) quorumClientFor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	endpoints []string) (*clientv3.Client, error) {
 
 	secret := &corev1.Secret{}
@@ -92,7 +92,7 @@ func (r *EtcdQuorumReconciler) quorumClientFor(ctx context.Context, q *quorumv1a
 // certificate and reports membership + per-endpoint health. Healthy means:
 // exactly the expected voters, no learners, no unstarted members, every
 // endpoint answering, and a leader present.
-func (r *EtcdQuorumReconciler) probeHealth(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	expectedMembers int, endpoints []string) (*healthSnapshot, error) {
 
 	cli, err := r.quorumClientFor(ctx, q, endpoints)

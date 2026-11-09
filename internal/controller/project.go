@@ -29,19 +29,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 // sourceHashAnnotation carries a hash of the source Secret's data so
 // cert-manager renewals re-propagate on the next reconcile (ADR-0015).
-const sourceHashAnnotation = "quorum.io/source-hash"
+const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash"
 
 // projectMembers creates, on every data plane, the per-quorum namespace,
-// copies of the issued PKI Secrets, and the projected QuorumMember CR
+// copies of the issued PKI Secrets, and the projected Member CR
 // (ADR-0014). Idempotent: spec drift updates the CR, which the member
 // operator resolves by restart-in-place.
-func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
 	// The founding member list, identical on every member (ADR-0017):
@@ -70,7 +70,7 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 }
 
 // projectMember ensures one data plane's namespace, copied PKI Secrets,
-// and QuorumMember CR. initialCluster and clusterState are preserved on
+// and Member CR. initialCluster and clusterState are preserved on
 // existing CRs only when refreshInitial is false (etcd ignores the
 // --initial-* flags whenever a data dir exists, so preserving them
 // avoids pointless restarts) — a joining member is (re)projected with
@@ -81,8 +81,8 @@ func (r *EtcdQuorumReconciler) projectMembers(ctx context.Context, q *quorumv1al
 // blanket image update would restart every member at once and drop the
 // quorum. Image changes are rolled one member at a time by rollUpdate
 // (ADR-0017).
-func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
-	dp quorumv1alpha1.DataPlaneRef, placement memberPlacement,
+func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	dp etcdclusterv1alpha1.DataPlaneRef, placement memberPlacement,
 	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool) error {
 
 	remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
@@ -112,9 +112,9 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 		return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
 	}
 
-	desired := &memberv1alpha1.QuorumMember{
+	desired := &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
-		Spec: memberv1alpha1.QuorumMemberSpec{
+		Spec: memberv1alpha1.MemberSpec{
 			QuorumName:          q.Name,
 			MemberName:          member,
 			Image:               q.Spec.Image,
@@ -126,22 +126,22 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 			InitialClusterToken: q.Name,
 			InitialClusterState: clusterState,
 			InitialCluster:      initialCluster,
-			TLS: memberv1alpha1.QuorumMemberTLS{
+			TLS: memberv1alpha1.MemberTLS{
 				CASecretName:   q.Name + "-ca",
 				CertSecretName: member + "-tls",
 			},
 		},
 	}
-	var existing memberv1alpha1.QuorumMember
+	var existing memberv1alpha1.Member
 	err = remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 	if apierrors.IsNotFound(err) {
 		if err := remote.Create(ctx, desired); err != nil {
-			return fmt.Errorf("creating QuorumMember on %s: %w", dp.Name, err)
+			return fmt.Errorf("creating Member on %s: %w", dp.Name, err)
 		}
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("reading QuorumMember on %s: %w", dp.Name, err)
+		return fmt.Errorf("reading Member on %s: %w", dp.Name, err)
 	}
 	// Immutable-after-creation fields keep their live values — except
 	// the bootstrap flags of a joining member, which must match the live
@@ -155,7 +155,7 @@ func (r *EtcdQuorumReconciler) projectMember(ctx context.Context, q *quorumv1alp
 	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		existing.Spec = desired.Spec
 		if err := remote.Update(ctx, &existing); err != nil {
-			return fmt.Errorf("updating QuorumMember on %s: %w", dp.Name, err)
+			return fmt.Errorf("updating Member on %s: %w", dp.Name, err)
 		}
 	}
 	return nil
@@ -235,9 +235,9 @@ func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane 
 }
 
 // cleanupDataplanes removes the per-quorum namespace (and with it the
-// projected QuorumMembers, pods, and copied Secrets) from every data
+// projected Members, pods, and copied Secrets) from every data
 // plane the quorum has ever used. Used by the finalizer path.
-func (r *EtcdQuorumReconciler) cleanupDataplanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
+func (r *EtcdClusterReconciler) cleanupDataplanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	for _, dp := range allDataPlaneRefs(q) {
 		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)
 		if err != nil {
@@ -259,8 +259,8 @@ func (r *EtcdQuorumReconciler) cleanupDataplanes(ctx context.Context, q *quorumv
 // pass cleans the residue once the plane is reachable again. The live
 // spec is re-read through the uncached API reader so a concurrent
 // re-add cannot race the deletion.
-func (r *EtcdQuorumReconciler) cleanupRetiredPlanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) {
-	var live quorumv1alpha1.EtcdQuorum
+func (r *EtcdClusterReconciler) cleanupRetiredPlanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
+	var live etcdclusterv1alpha1.EtcdCluster
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 		return
 	}

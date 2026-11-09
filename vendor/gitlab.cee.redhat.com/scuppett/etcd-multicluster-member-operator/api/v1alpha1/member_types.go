@@ -21,11 +21,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// QuorumMemberSpec defines the desired state of QuorumMember: a single etcd
+// MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
 // control and stated here; the data-plane operator adds nothing.
-type QuorumMemberSpec struct {
+type MemberSpec struct {
 	// quorumName is the name of the owning quorum, used for labeling. It
 	// must not be empty and must be at most 63 characters.
 	//
@@ -156,7 +156,7 @@ type QuorumMemberSpec struct {
 	// listeners and the peer client-auth role. It is required.
 	//
 	// +required
-	TLS QuorumMemberTLS `json:"tls,omitzero"`
+	TLS MemberTLS `json:"tls,omitzero"`
 }
 
 // MemberPeer is one entry of the static etcd initial cluster.
@@ -178,8 +178,8 @@ type MemberPeer struct {
 	PeerURL string `json:"peerURL,omitempty"`
 }
 
-// QuorumMemberTLS references the member's certificate material.
-type QuorumMemberTLS struct {
+// MemberTLS references the member's certificate material.
+type MemberTLS struct {
 	// caSecretName is the name of the Secret holding the quorum CA
 	// (ca.crt) in this namespace. It must not be empty and must be at
 	// most 253 characters.
@@ -199,10 +199,10 @@ type QuorumMemberTLS struct {
 	CertSecretName string `json:"certSecretName,omitempty"`
 }
 
-// QuorumMemberStatus defines the observed state of QuorumMember.
+// MemberStatus defines the observed state of Member.
 //
 // +kubebuilder:validation:MinProperties=1
-type QuorumMemberStatus struct {
+type MemberStatus struct {
 	// conditions represent the state of the member's pod as observed by
 	// the data-plane operator. The PodRunning condition is true when the
 	// member pod is running and ready; its reason distinguishes pending,
@@ -243,14 +243,14 @@ type QuorumMemberStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced,shortName=qm
+// +kubebuilder:resource:scope=Namespaced,shortName=em
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='PodRunning')].status`,description="Whether the member pod is running and ready"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.image`,description="Image the member pod currently runs"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the member was created"
 
-// QuorumMember is the Schema for the quorummembers API: one etcd member of
+// Member is the Schema for the members API: one etcd member of
 // a cross-cluster quorum, reconciled on the member cluster it lands on.
-type QuorumMember struct {
+type Member struct {
 	metav1.TypeMeta `json:",inline"`
 
 	// metadata is a standard object metadata
@@ -258,29 +258,29 @@ type QuorumMember struct {
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of QuorumMember
+	// spec defines the desired state of Member
 	//
 	// +required
-	Spec QuorumMemberSpec `json:"spec,omitzero"`
+	Spec MemberSpec `json:"spec,omitzero"`
 
-	// status defines the observed state of QuorumMember
+	// status defines the observed state of Member
 	//
 	// +optional
-	Status QuorumMemberStatus `json:"status,omitzero"`
+	Status MemberStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// QuorumMemberList contains a list of QuorumMember
-type QuorumMemberList struct {
+// MemberList contains a list of Member
+type MemberList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`
-	Items           []QuorumMember `json:"items"`
+	Items           []Member `json:"items"`
 }
 
 func init() {
 	SchemeBuilder.Register(func(s *runtime.Scheme) error {
-		s.AddKnownTypes(SchemeGroupVersion, &QuorumMember{}, &QuorumMemberList{})
+		s.AddKnownTypes(SchemeGroupVersion, &Member{}, &MemberList{})
 		return nil
 	})
 }

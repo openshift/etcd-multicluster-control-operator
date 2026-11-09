@@ -28,8 +28,8 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 // Member placement facts resolved from a data plane (ADR-0013: node-IP
@@ -49,8 +49,8 @@ const (
 // rememberDataPlanes persists every data plane the quorum has used:
 // shrunk-away planes leave spec, but their cleanup (member removal,
 // finalizer) still needs their kubeconfig refs (ADR-0019).
-func (r *EtcdQuorumReconciler) rememberDataPlanes(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) error {
-	known := append([]quorumv1alpha1.DataPlaneRef{}, q.Status.KnownDataPlanes...)
+func (r *EtcdClusterReconciler) rememberDataPlanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
+	known := append([]etcdclusterv1alpha1.DataPlaneRef{}, q.Status.KnownDataPlanes...)
 	changed := false
 	for _, dp := range q.Spec.DataPlanes {
 		found := false
@@ -76,12 +76,12 @@ func (r *EtcdQuorumReconciler) rememberDataPlanes(ctx context.Context, q *quorum
 // plane, peer URL). Unstarted learners are nameless in etcd's member
 // list, so the peer URL is the attribution key for their cleanup
 // (ADR-0019).
-func (r *EtcdQuorumReconciler) rememberMembers(ctx context.Context, q *quorumv1alpha1.EtcdQuorum,
+func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
-	known := append([]quorumv1alpha1.KnownMember{}, q.Status.KnownMembers...)
+	known := append([]etcdclusterv1alpha1.KnownMember{}, q.Status.KnownMembers...)
 	changed := false
 	for _, p := range placements {
-		km := quorumv1alpha1.KnownMember{
+		km := etcdclusterv1alpha1.KnownMember{
 			MemberName: memberName(p.Quorum, p.DataPlane),
 			DataPlane:  p.DataPlane,
 			PeerURL:    memberPeerURL(p),
@@ -111,7 +111,7 @@ func (r *EtcdQuorumReconciler) rememberMembers(ctx context.Context, q *quorumv1a
 
 // knownMemberByPeerURLs attributes a (possibly unstarted) etcd member to
 // its data plane via the remembered peer URLs.
-func knownMemberByPeerURLs(q *quorumv1alpha1.EtcdQuorum, peerURLs []string) *quorumv1alpha1.KnownMember {
+func knownMemberByPeerURLs(q *etcdclusterv1alpha1.EtcdCluster, peerURLs []string) *etcdclusterv1alpha1.KnownMember {
 	for i := range q.Status.KnownMembers {
 		for _, u := range peerURLs {
 			if q.Status.KnownMembers[i].PeerURL == u {
@@ -123,14 +123,14 @@ func knownMemberByPeerURLs(q *quorumv1alpha1.EtcdQuorum, peerURLs []string) *quo
 }
 
 // memberDataDir is the member's hostPath data location — set explicitly
-// on projected QuorumMembers and shared with the stale-data cleaner
+// on projected Members and shared with the stale-data cleaner
 // (ADR-0019).
 func memberDataDir(quorum, member string) string {
 	return fmt.Sprintf("/var/lib/etcd-quorum/%s/%s", quorum, member)
 }
 
 // name — current spec first, then the quorum's known history.
-func resolveDataPlaneRef(q *quorumv1alpha1.EtcdQuorum, name string) (quorumv1alpha1.DataPlaneRef, bool) {
+func resolveDataPlaneRef(q *etcdclusterv1alpha1.EtcdCluster, name string) (etcdclusterv1alpha1.DataPlaneRef, bool) {
 	for _, dp := range q.Spec.DataPlanes {
 		if dp.Name == name {
 			return dp, true
@@ -141,16 +141,16 @@ func resolveDataPlaneRef(q *quorumv1alpha1.EtcdQuorum, name string) (quorumv1alp
 			return dp, true
 		}
 	}
-	return quorumv1alpha1.DataPlaneRef{}, false
+	return etcdclusterv1alpha1.DataPlaneRef{}, false
 }
 
 // allDataPlaneRefs returns every data plane the quorum has used — current
 // spec plus known history (ADR-0019): teardown paths must clean up
 // shrunk-away planes too.
-func allDataPlaneRefs(q *quorumv1alpha1.EtcdQuorum) []quorumv1alpha1.DataPlaneRef {
+func allDataPlaneRefs(q *etcdclusterv1alpha1.EtcdCluster) []etcdclusterv1alpha1.DataPlaneRef {
 	seen := map[string]bool{}
-	var refs []quorumv1alpha1.DataPlaneRef
-	for _, dp := range append(append([]quorumv1alpha1.DataPlaneRef{}, q.Spec.DataPlanes...), q.Status.KnownDataPlanes...) {
+	var refs []etcdclusterv1alpha1.DataPlaneRef
+	for _, dp := range append(append([]etcdclusterv1alpha1.DataPlaneRef{}, q.Spec.DataPlanes...), q.Status.KnownDataPlanes...) {
 		if seen[dp.Name] {
 			continue
 		}
@@ -165,7 +165,7 @@ func memberName(quorum, dataPlane string) string { return quorum + "-" + dataPla
 // memberReady reads the PodRunning condition (booleans are forbidden in
 // the API; the condition carries the ready state — ADR-0020). An absent
 // condition counts as unknown.
-func memberReady(qm *memberv1alpha1.QuorumMember) metav1.ConditionStatus {
+func memberReady(qm *memberv1alpha1.Member) metav1.ConditionStatus {
 	if c := meta.FindStatusCondition(qm.Status.Conditions, "PodRunning"); c != nil {
 		return c.Status
 	}
@@ -175,7 +175,7 @@ func memberReady(qm *memberv1alpha1.QuorumMember) metav1.ConditionStatus {
 // memberPodStatus derives the member pod's state for status reporting
 // from the PodRunning condition reason (Running, Pending, Failed,
 // NotReady, or Unknown when no condition exists yet).
-func memberPodStatus(qm *memberv1alpha1.QuorumMember) string {
+func memberPodStatus(qm *memberv1alpha1.Member) string {
 	if c := meta.FindStatusCondition(qm.Status.Conditions, "PodRunning"); c != nil {
 		return c.Reason
 	}
@@ -206,7 +206,7 @@ func newDataplaneCache() *dataplaneCache {
 }
 
 // remoteScheme is the API surface control needs on data planes: core
-// (nodes, secrets, namespaces) and QuorumMember.
+// (nodes, secrets, namespaces) and Member.
 func remoteScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	if err := corev1.AddToScheme(s); err != nil {
@@ -221,7 +221,7 @@ func remoteScheme() *runtime.Scheme {
 // dpClient returns a cached client for the data plane, rebuilding it when
 // the kubeconfig Secret changed.
 func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
-	namespace string, dp quorumv1alpha1.DataPlaneRef) (client.Client, error) {
+	namespace string, dp etcdclusterv1alpha1.DataPlaneRef) (client.Client, error) {
 	key := dp.KubeconfigSecret.Key
 	if key == "" {
 		key = "kubeconfig"
@@ -257,7 +257,7 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
 // resolvePlacements builds the client for every data plane and resolves
 // its control-plane node (name + internal IPv4) — the node the member pod
 // pins to and whose IP is the advertised address (ADR-0016).
-func (r *EtcdQuorumReconciler) resolvePlacements(ctx context.Context, q *quorumv1alpha1.EtcdQuorum) ([]memberPlacement, error) {
+func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
 	placements := make([]memberPlacement, 0, len(q.Spec.DataPlanes))
 	for _, dp := range q.Spec.DataPlanes {
 		remote, err := r.dataplane.dpClient(ctx, r.Client, q.Namespace, dp)

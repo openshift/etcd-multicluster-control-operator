@@ -1,4 +1,4 @@
-module gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control
+module gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator
 
 go 1.26.0
 
@@ -75,7 +75,7 @@ require (
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member v0.0.0
+	gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator v0.0.0
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
 	go.opentelemetry.io/otel v1.45.0 // indirect
@@ -121,4 +121,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-member => ../operator
+replace gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator => ../member-operator

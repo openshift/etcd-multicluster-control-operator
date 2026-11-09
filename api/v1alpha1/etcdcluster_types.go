@@ -27,11 +27,11 @@ import (
 // quorum whose VIP is down still has a healthy raft group.
 const ConditionEndpointReady = "EndpointReady"
 
-// EtcdQuorumSpec defines the desired state of EtcdQuorum: an etcd quorum
+// EtcdClusterSpec defines the desired state of EtcdCluster: an etcd quorum
 // spanning data-plane clusters, one member per data plane.
 //
 // +kubebuilder:validation:XValidation:rule="self.members == self.dataPlanes.size()",message="members must equal the number of dataPlanes"
-type EtcdQuorumSpec struct {
+type EtcdClusterSpec struct {
 	// members is the quorum size: exactly one etcd member is placed on
 	// each data plane. When set to 1, the quorum runs a single member,
 	// which can later grow to 3. When set to 3, the quorum runs three
@@ -177,10 +177,10 @@ type KubeconfigSecretRef struct {
 	Key string `json:"key,omitempty"`
 }
 
-// EtcdQuorumStatus defines the observed state of EtcdQuorum.
+// EtcdClusterStatus defines the observed state of EtcdCluster.
 //
 // +kubebuilder:validation:MinProperties=1
-type EtcdQuorumStatus struct {
+type EtcdClusterStatus struct {
 	// conditions represent the state of the quorum. PKIReady is true when
 	// all member and client certificates are issued; MembersReady is true
 	// when every projected member runs the desired image; QuorumHealthy
@@ -225,7 +225,7 @@ type EtcdQuorumStatus struct {
 	ClientSecretName string `json:"clientSecretName,omitempty"`
 
 	// endpoint is the single stable client URL, ready for a consumer's
-	// --etcd-servers (for example https://quorum1-vip.example:2379). It
+	// --etcd-servers (for example https://cluster1-vip.example:2379). It
 	// must be at least 1 and at most 320 characters.
 	//
 	// +optional
@@ -385,15 +385,15 @@ type KnownMember struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced
+// +kubebuilder:resource:scope=Namespaced,shortName=ec
 // +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.conditions[?(@.type=='PKIReady')].status`,description="Whether all member and client certificates are issued"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`,description="Whether the etcd quorum is healthy with a leader"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`,description="Image every member currently runs"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the quorum was created"
 
-// EtcdQuorum is the Schema for the etcdquorums API: the service instance
+// EtcdCluster is the Schema for the etcdclusters API: the service instance
 // reconciled on the management cluster.
-type EtcdQuorum struct {
+type EtcdCluster struct {
 	metav1.TypeMeta `json:",inline"`
 
 	// metadata is a standard object metadata
@@ -401,29 +401,29 @@ type EtcdQuorum struct {
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of EtcdQuorum
+	// spec defines the desired state of EtcdCluster
 	//
 	// +required
-	Spec EtcdQuorumSpec `json:"spec,omitzero"`
+	Spec EtcdClusterSpec `json:"spec,omitzero"`
 
-	// status defines the observed state of EtcdQuorum
+	// status defines the observed state of EtcdCluster
 	//
 	// +optional
-	Status EtcdQuorumStatus `json:"status,omitzero"`
+	Status EtcdClusterStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// EtcdQuorumList contains a list of EtcdQuorum
-type EtcdQuorumList struct {
+// EtcdClusterList contains a list of EtcdCluster
+type EtcdClusterList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`
-	Items           []EtcdQuorum `json:"items"`
+	Items           []EtcdCluster `json:"items"`
 }
 
 func init() {
 	SchemeBuilder.Register(func(s *runtime.Scheme) error {
-		s.AddKnownTypes(SchemeGroupVersion, &EtcdQuorum{}, &EtcdQuorumList{})
+		s.AddKnownTypes(SchemeGroupVersion, &EtcdCluster{}, &EtcdClusterList{})
 		return nil
 	})
 }

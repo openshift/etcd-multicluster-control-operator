@@ -28,42 +28,42 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/internal/version"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
 )
 
 // nolint:unused
 // log is for logging in this package.
-var etcdquorumlog = logf.Log.WithName("etcdquorum-resource")
+var etcdclusterlog = logf.Log.WithName("etcdcluster-resource")
 
-// SetupEtcdQuorumWebhookWithManager registers the webhook for EtcdQuorum in the manager.
-func SetupEtcdQuorumWebhookWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewWebhookManagedBy(mgr, &quorumv1alpha1.EtcdQuorum{}).
-		WithValidator(&EtcdQuorumValidator{}).
+// SetupEtcdClusterWebhookWithManager registers the webhook for EtcdCluster in the manager.
+func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewWebhookManagedBy(mgr, &etcdclusterv1alpha1.EtcdCluster{}).
+		WithValidator(&EtcdClusterCustomValidator{}).
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-quorum-io-v1alpha1-etcdquorum,mutating=false,failurePolicy=fail,sideEffects=None,groups=quorum.io,resources=etcdquorums,verbs=create;update,versions=v1alpha1,name=vetcdquorum-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdcluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=create;update,versions=v1alpha1,name=vetcdcluster-v1alpha1.kb.io,admissionReviewVersions=v1
 
-// EtcdQuorumValidator validates EtcdQuorum resources: spec.etcdVersion
+// EtcdClusterCustomValidator validates EtcdCluster resources: spec.etcdVersion
 // must be a comparable X.Y.Z core, and the desired etcd version may never
 // move backwards (ADR-0018, amended by ADR-0025: the comparison uses the
 // explicit version field because digest-pinned images carry no parseable
 // tag).
-type EtcdQuorumValidator struct{}
+type EtcdClusterCustomValidator struct{}
 
-// ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
-func (v *EtcdQuorumValidator) ValidateCreate(_ context.Context, obj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
-	etcdquorumlog.Info("Validation for EtcdQuorum upon creation", "name", obj.GetName())
+// ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
+func (v *EtcdClusterCustomValidator) ValidateCreate(_ context.Context, obj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
+	etcdclusterlog.Info("Validation for EtcdCluster upon creation", "name", obj.GetName())
 	if err := validateEtcdVersion(obj); err != nil {
 		return nil, err
 	}
 	return nil, validateShape(obj)
 }
 
-// ValidateUpdate implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
-func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
-	etcdquorumlog.Info("Validation for EtcdQuorum upon update", "name", newObj.GetName())
+// ValidateUpdate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
+func (v *EtcdClusterCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
+	etcdclusterlog.Info("Validation for EtcdCluster upon update", "name", newObj.GetName())
 
 	if err := validateEtcdVersion(newObj); err != nil {
 		return nil, err
@@ -88,7 +88,7 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
 	if newV.Before(oldV) {
 		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+			schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
 			newObj.Name, field.ErrorList{
 				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
 					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
@@ -97,21 +97,21 @@ func (v *EtcdQuorumValidator) ValidateUpdate(_ context.Context, oldObj, newObj *
 	return nil, nil
 }
 
-// ValidateDelete implements admission.Validator so a webhook will be registered for the type EtcdQuorum.
-func (v *EtcdQuorumValidator) ValidateDelete(_ context.Context, obj *quorumv1alpha1.EtcdQuorum) (admission.Warnings, error) {
-	etcdquorumlog.Info("Validation for EtcdQuorum upon deletion", "name", obj.GetName())
+// ValidateDelete implements admission.Validator so a webhook will be registered for the type EtcdCluster.
+func (v *EtcdClusterCustomValidator) ValidateDelete(_ context.Context, obj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
+	etcdclusterlog.Info("Validation for EtcdCluster upon deletion", "name", obj.GetName())
 	return nil, nil
 }
 
 // validateEtcdVersion requires a parseable X.Y.Z core so every admitted
 // quorum participates in downgrade ordering (ADR-0018/0025). The image
 // reference itself is not parsed: digest pins carry no version.
-func validateEtcdVersion(obj *quorumv1alpha1.EtcdQuorum) error {
+func validateEtcdVersion(obj *etcdclusterv1alpha1.EtcdCluster) error {
 	if _, ok := version.Parse(obj.Spec.EtcdVersion); ok {
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
 		obj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "etcdVersion"), obj.Spec.EtcdVersion,
 				"etcdVersion must be an X.Y.Z version core (for example 3.6.16)"),
@@ -120,7 +120,7 @@ func validateEtcdVersion(obj *quorumv1alpha1.EtcdQuorum) error {
 
 // validateShape enforces the size grammar (ADR-0019): members is 1 or 3,
 // dataPlanes matches the count, and the names are distinct.
-func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
+func validateShape(obj *etcdclusterv1alpha1.EtcdCluster) error {
 	var errs field.ErrorList
 	if obj.Spec.Members != 1 && obj.Spec.Members != 3 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "members"), obj.Spec.Members,
@@ -144,7 +144,7 @@ func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
 	if len(errs) == 0 {
 		return nil
 	}
-	return apierrors.NewInvalid(schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"}, obj.Name, errs)
+	return apierrors.NewInvalid(schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"}, obj.Name, errs)
 }
 
 // validateDataPlaneTransition enforces the transition grammar: growing
@@ -152,7 +152,7 @@ func validateShape(obj *quorumv1alpha1.EtcdQuorum) error {
 // current members (subset); at the same size at most one data plane may
 // be replaced per update — the replacement member joins as a learner
 // and catches up before the retired member is removed.
-func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) error {
+func validateDataPlaneTransition(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
 	oldSet := dataPlaneNames(oldObj)
 	newSet := dataPlaneNames(newObj)
 
@@ -180,13 +180,13 @@ func validateDataPlaneTransition(oldObj, newObj *quorumv1alpha1.EtcdQuorum) erro
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "quorum.io", Kind: "EtcdQuorum"},
+		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
 		newObj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "dataPlanes"), sortedSet(newSet), msg),
 		})
 }
 
-func dataPlaneNames(q *quorumv1alpha1.EtcdQuorum) map[string]bool {
+func dataPlaneNames(q *etcdclusterv1alpha1.EtcdCluster) map[string]bool {
 	set := map[string]bool{}
 	for _, dp := range q.Spec.DataPlanes {
 		if dp.Name != "" {

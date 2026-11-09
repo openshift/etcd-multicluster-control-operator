@@ -7,7 +7,7 @@ ARG TARGETARCH
 
 WORKDIR /workspace
 # Copy the Go Modules manifests and the vendored dependencies. The member
-# module (etcd-quorum-operator-member) is consumed through a local
+# module (etcd-multicluster-member-operator) is consumed through a local
 # filesystem replace + vendor/ — the sibling repo is not part of this
 # build context, so there is nothing to download.
 COPY go.mod go.mod

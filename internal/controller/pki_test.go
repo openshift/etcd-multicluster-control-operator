@@ -26,27 +26,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	quorumv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-control/api/v1alpha1"
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
 var _ = Describe("Member serving certificates", func() {
 	placements := []memberPlacement{{
-		Quorum: "quorum1", DataPlane: "dp1", NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
+		Quorum: "cluster1", DataPlane: "dp1", NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
 	}}
 
-	quorumWithVIP := func(host string) *quorumv1alpha1.EtcdQuorum {
-		return &quorumv1alpha1.EtcdQuorum{
-			ObjectMeta: metav1.ObjectMeta{Name: "quorum1", Namespace: "default"},
-			Spec: quorumv1alpha1.EtcdQuorumSpec{
+	quorumWithVIP := func(host string) *etcdclusterv1alpha1.EtcdCluster {
+		return &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: "default"},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:     1,
 				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
 				EtcdVersion: "3.6.16",
-				Endpoint: quorumv1alpha1.EndpointSpec{
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Host: host,
 					Port: 22379,
 				},
-				DataPlanes: []quorumv1alpha1.DataPlaneRef{{
-					Name: "dp1", KubeconfigSecret: quorumv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"},
+				DataPlanes: []etcdclusterv1alpha1.DataPlaneRef{{
+					Name: "dp1", KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretRef{Name: "dp1-kubeconfig"},
 				}},
 			},
 		}
@@ -55,24 +55,24 @@ var _ = Describe("Member serving certificates", func() {
 	DescribeTable("carries the quorum VIP alongside the node identity",
 		func(vipHost string, wantDNS, wantIPs []string) {
 			scheme := runtime.NewScheme()
-			Expect(quorumv1alpha1.AddToScheme(scheme)).To(Succeed())
+			Expect(etcdclusterv1alpha1.AddToScheme(scheme)).To(Succeed())
 			Expect(certmanagerv1.AddToScheme(scheme)).To(Succeed())
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 			By("ensuring PKI for a quorum declaring this VIP host")
-			r := &EtcdQuorumReconciler{Client: fakeClient, Scheme: scheme}
+			r := &EtcdClusterReconciler{Client: fakeClient, Scheme: scheme}
 			_, err := r.ensurePKI(ctx, quorumWithVIP(vipHost), placements)
 			Expect(err).NotTo(HaveOccurred())
 
 			By("reading back the member serving certificate")
 			cert := &certmanagerv1.Certificate{}
-			err = fakeClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "quorum1-dp1"}, cert)
+			err = fakeClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "cluster1-dp1"}, cert)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cert.Spec.DNSNames).To(ConsistOf(append([]string{"dp1-control-plane"}, wantDNS...)))
 			Expect(cert.Spec.IPAddresses).To(ConsistOf(append([]string{"172.18.0.2"}, wantIPs...)))
 		},
 		Entry("a DNS-name VIP lands in DNSNames",
-			"quorum1-vip.quorum.local", []string{"quorum1-vip.quorum.local"}, nil),
+			"cluster1-vip.quorum.local", []string{"cluster1-vip.quorum.local"}, nil),
 		Entry("an IP-literal VIP lands in IPAddresses",
 			"10.0.0.5", nil, []string{"10.0.0.5"}),
 	)
