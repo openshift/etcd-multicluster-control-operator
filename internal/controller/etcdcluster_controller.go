@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -342,18 +344,66 @@ func (r *EtcdClusterReconciler) record(q *etcdclusterv1alpha1.EtcdCluster, t, re
 	}
 }
 
+// setCondition sets one condition on q and persists q's status, so the
+// reconciler's in-memory copy and the API server agree afterwards.
+//
+// A status write that loses an optimistic-concurrency conflict must not
+// be dropped: the condition would stay at its previous value on the
+// server while the in-memory copy already holds the new one, and the
+// change-detection below would then skip every later attempt to write
+// it. A dropped Updating=False left Updating=True stuck forever, and
+// notEvacuable refused every Dataplane evacuation (#7). So a conflict
+// re-reads the object and re-applies q's whole status onto it; whatever
+// this pass computed wins, which is right because this reconciler is
+// the status writer for EtcdCluster.
+//
+// The write is also not skipped merely because q already carried the
+// condition: q may hold a value from an earlier write that failed. It
+// is skipped only when the server already has it.
 func setCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster,
 	t string, status metav1.ConditionStatus, reason, message string) {
-	changed := meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{
+	meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{
 		Type: t, Status: status, Reason: reason, Message: message,
 		ObservedGeneration: q.Generation,
 	})
-	if !changed {
-		return
-	}
-	if err := r.Status().Update(ctx, q); err != nil {
+	if err := r.persistStatus(ctx, q); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to update EtcdCluster condition", "type", t)
 	}
+}
+
+// persistStatus writes q.Status to the API server, retrying on conflict
+// against a fresh copy so a concurrent write (another status update, a
+// spec patch by the Dataplane controller, the informer racing ahead)
+// cannot discard it. q is left holding the server's latest version.
+func (r *EtcdClusterReconciler) persistStatus(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
+	want := q.Status.DeepCopy()
+	first := true
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if !first {
+			var live etcdclusterv1alpha1.EtcdCluster
+			if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+				return err
+			}
+			if equality.Semantic.DeepEqual(live.Status, *want) {
+				*q = live
+				return nil // the server already holds exactly this status
+			}
+			live.Status = *want.DeepCopy()
+			*q = live
+		}
+		first = false
+		return r.Status().Update(ctx, q)
+	})
+}
+
+// freshReader returns the uncached API reader when the manager provided
+// one, so a conflict retry never re-reads the same stale informer copy
+// that caused the conflict.
+func (r *EtcdClusterReconciler) freshReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 func containsString(s []string, v string) bool {
