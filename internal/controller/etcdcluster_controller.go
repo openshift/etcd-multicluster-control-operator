@@ -106,6 +106,21 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil // terminal until the spec changes
 	}
 
+	// Endpoint uniqueness: a second quorum on the same VIP host:port
+	// would share a listener with the first. The older object keeps it;
+	// the newer reports the conflict and does no member work (ADR-0030).
+	if other, err := r.endpointPortConflict(ctx, &quorum); err != nil {
+		log.Error(err, "Failed to check endpoint port uniqueness")
+		return ctrl.Result{}, err
+	} else if other != nil {
+		msg := fmt.Sprintf("endpoint %s is already declared by %s/%s",
+			endpointURL(quorum.Spec.Endpoint), other.Namespace, other.Name)
+		r.record(&quorum, "Warning", "PortConflict", msg)
+		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
+			metav1.ConditionFalse, "PortConflict", msg)
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+
 	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}

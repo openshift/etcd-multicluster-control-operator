@@ -17,10 +17,17 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
@@ -74,5 +81,98 @@ var _ = Describe("member read-back ports", func() {
 		drift := classifyMembership([]*etcdserverpb.Member{voter, learner}, placements)
 		Expect(drift.toPromote).To(HaveKeyWithValue("c-dp2", uint64(7)))
 		Expect(drift.toAdd).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Endpoint port uniqueness", func() {
+	ctx := context.Background()
+
+	newQuorum := func(name, host string, port int32) *etcdclusterv1alpha1.EtcdCluster {
+		return &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
+				Members:     1,
+				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
+				EtcdVersion: "3.6.16",
+				Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
+				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+			},
+		}
+	}
+	create := func(name, host string, port int32) *etcdclusterv1alpha1.EtcdCluster {
+		q := newQuorum(name, host, port)
+		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		DeferCleanup(func() {
+			var live etcdclusterv1alpha1.EtcdCluster
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live); err == nil {
+				live.Finalizers = nil
+				_ = k8sClient.Update(ctx, &live)
+				_ = k8sClient.Delete(ctx, &live)
+			}
+		})
+		return q
+	}
+	reconcileQuorum := func(q *etcdclusterv1alpha1.EtcdCluster) {
+		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(q)})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	endpointReady := func(q *etcdclusterv1alpha1.EtcdCluster) *metav1.Condition {
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+		return meta.FindStatusCondition(live.Status.Conditions, etcdclusterv1alpha1.ConditionEndpointReady)
+	}
+
+	It("marks the newer quorum PortConflict when host and port collide", func() {
+		create("conf-a", "vip.example.test", 22379)
+		newer := create("conf-b", "vip.example.test", 22379)
+
+		reconcileQuorum(newer)
+
+		cond := endpointReady(newer)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("PortConflict"))
+		Expect(cond.Message).To(ContainSubstring("default/conf-a"))
+	})
+
+	It("leaves the older quorum alone", func() {
+		older := create("conf-a", "vip.example.test", 22379)
+		create("conf-b", "vip.example.test", 22379)
+
+		reconcileQuorum(older)
+
+		cond := endpointReady(older)
+		Expect(cond == nil || cond.Reason != "PortConflict").To(BeTrue(),
+			"only the newer quorum carries the conflict")
+	})
+
+	It("lets quorums with distinct endpoint ports proceed", func() {
+		create("conf-a", "vip.example.test", 22379)
+		b := create("conf-b", "vip.example.test", 22381)
+
+		reconcileQuorum(b)
+
+		cond := endpointReady(b)
+		Expect(cond == nil || cond.Reason != "PortConflict").To(BeTrue())
+	})
+})
+
+var _ = Describe("newerThan", func() {
+	at := func(seconds int64, name string) *etcdclusterv1alpha1.EtcdCluster {
+		return &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default",
+			CreationTimestamp: metav1.NewTime(time.Unix(seconds, 0)),
+		}}
+	}
+
+	It("uses the creation timestamp first", func() {
+		Expect(newerThan(at(200, "a"), at(100, "z"))).To(BeTrue())
+		Expect(newerThan(at(100, "z"), at(200, "a"))).To(BeFalse())
+	})
+
+	It("breaks equal timestamps on namespace/name", func() {
+		Expect(newerThan(at(100, "b"), at(100, "a"))).To(BeTrue())
+		Expect(newerThan(at(100, "a"), at(100, "b"))).To(BeFalse())
 	})
 })

@@ -37,6 +37,46 @@ func endpointURL(ep etcdclusterv1alpha1.EndpointSpec) string {
 	return fmt.Sprintf("https://%s:%d", ep.Host, port)
 }
 
+// endpointPortConflict returns a live quorum that already declares the
+// same endpoint host and port as q, when q is the newer of the two. Two
+// clusters sharing one VIP host:port would interleave their members
+// behind the same listener, so the older object keeps the endpoint and
+// the newer reports EndpointReady=False/PortConflict and waits
+// (ADR-0030). The older object is never touched.
+func (r *EtcdClusterReconciler) endpointPortConflict(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (*etcdclusterv1alpha1.EtcdCluster, error) {
+	var list etcdclusterv1alpha1.EtcdClusterList
+	if err := r.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("listing EtcdClusters: %w", err)
+	}
+	want := endpointURL(q.Spec.Endpoint)
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Namespace == q.Namespace && o.Name == q.Name {
+			continue
+		}
+		if !o.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if endpointURL(o.Spec.Endpoint) != want {
+			continue
+		}
+		if newerThan(q, o) {
+			return o, nil
+		}
+	}
+	return nil, nil
+}
+
+// newerThan reports whether q is the newer of two conflicting quorums:
+// creationTimestamp first, then namespace/name so simultaneous creations
+// resolve deterministically.
+func newerThan(q, o *etcdclusterv1alpha1.EtcdCluster) bool {
+	if !q.CreationTimestamp.Equal(&o.CreationTimestamp) {
+		return q.CreationTimestamp.After(o.CreationTimestamp.Time)
+	}
+	return q.Namespace+"/"+q.Name > o.Namespace+"/"+o.Name
+}
+
 // probeEndpoint opens a TCP connection to the VIP with a short deadline.
 // A plain connect is the same check an L4 load balancer performs; TLS and
 // client auth are exercised by the consumer, not here.
