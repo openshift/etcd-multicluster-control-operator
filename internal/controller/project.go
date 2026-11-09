@@ -145,12 +145,7 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 	// Immutable-after-creation fields keep their live values — except
 	// the bootstrap flags of a joining member, which must match the live
 	// member set (see the comment on refreshInitial).
-	desired.Spec.Image = existing.Spec.Image
-	if !refreshInitial {
-		desired.Spec.InitialCluster = existing.Spec.InitialCluster
-		desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
-	}
-	desired.Spec.DataDir = existing.Spec.DataDir
+	desired.Spec = mergeMemberSpec(desired.Spec, existing.Spec, refreshInitial)
 	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		existing.Spec = desired.Spec
 		if err := remote.Update(ctx, &existing); err != nil {
@@ -158,6 +153,23 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 		}
 	}
 	return nil
+}
+
+// mergeMemberSpec applies the immutable-after-creation rules to an
+// existing Member: the image and data dir are taken from the live object
+// (a blanket image update would restart every member at once; image
+// changes roll via rollUpdate), and the bootstrap flags are preserved
+// only when they were already projected. An empty initialCluster means
+// the Member was projected before its NodePorts were known; the completed
+// list must then be written, or the member would wait forever (ADR-0030).
+func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial bool) memberv1alpha1.MemberSpec {
+	desired.Image = existing.Image
+	if !refreshInitial && len(existing.InitialCluster) > 0 {
+		desired.InitialCluster = existing.InitialCluster
+		desired.InitialClusterState = existing.InitialClusterState
+	}
+	desired.DataDir = existing.DataDir
+	return desired
 }
 
 // copySecret upserts a subset of a source Secret's data on a remote

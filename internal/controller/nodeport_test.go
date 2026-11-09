@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 func placement(dp, ip string, clientPort, peerPort int32) memberPlacement {
@@ -174,5 +175,37 @@ var _ = Describe("newerThan", func() {
 	It("breaks equal timestamps on namespace/name", func() {
 		Expect(newerThan(at(100, "b"), at(100, "a"))).To(BeTrue())
 		Expect(newerThan(at(100, "a"), at(100, "b"))).To(BeFalse())
+	})
+})
+
+var _ = Describe("mergeMemberSpec", func() {
+	peers := []memberv1alpha1.MemberPeer{{Name: "c-dp1", PeerURL: "https://10.0.0.1:32001"}}
+	otherPeers := []memberv1alpha1.MemberPeer{{Name: "c-dp2", PeerURL: "https://10.0.0.2:32002"}}
+	desired := memberv1alpha1.MemberSpec{
+		Image: "new", DataDir: "/desired", InitialCluster: peers, InitialClusterState: "new",
+	}
+	existing := memberv1alpha1.MemberSpec{
+		Image: "live", DataDir: "/live", InitialClusterState: "existing",
+	}
+
+	It("writes the completed bootstrap list onto a Member projected without one", func() {
+		got := mergeMemberSpec(desired, existing, false)
+		Expect(got.InitialCluster).To(Equal(peers), "an empty live list means the bootstrap is still pending")
+		Expect(got.Image).To(Equal("live"), "image changes roll via rollUpdate, not projection")
+		Expect(got.DataDir).To(Equal("/live"))
+	})
+
+	It("preserves a live bootstrap list for a steady member", func() {
+		live := existing
+		live.InitialCluster = otherPeers
+		got := mergeMemberSpec(desired, live, false)
+		Expect(got.InitialCluster).To(Equal(otherPeers))
+	})
+
+	It("takes fresh bootstrap flags for a joining member", func() {
+		live := existing
+		live.InitialCluster = otherPeers
+		got := mergeMemberSpec(desired, live, true)
+		Expect(got.InitialCluster).To(Equal(peers))
 	})
 })
