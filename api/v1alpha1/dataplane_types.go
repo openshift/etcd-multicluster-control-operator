@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -56,6 +57,54 @@ type DataplaneSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	FailureDomain string `json:"failureDomain,omitempty"`
+
+	// volumeClaimTemplates are the PVC templates backing the data of
+	// members placed on this data plane. Members created on this data
+	// plane receive these templates verbatim at creation; changing them
+	// affects only members created after the change, because a member's
+	// storage is immutable for its life and rolls out through member
+	// replacement. When set, members run on PVCs and their dataDir is
+	// left empty; when omitted, members use the hostPath default.
+	// Exactly one claim named data is honored today; wal is reserved.
+	// The list must contain at least one and at most 2 entries, keyed by
+	// claim name.
+	//
+	// + ---
+	//
+	// The item is a local type rather than corev1.PersistentVolumeClaim:
+	// CRD schema generation prunes the embedded ObjectMeta of an external
+	// type to an empty object, so a claim's name would not survive
+	// admission. Carrying the name as an item property keeps the list a
+	// map keyed by name, the statefulset convention.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=2
+	VolumeClaimTemplates []DataplaneVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
+}
+
+// DataplaneVolumeClaimTemplate is one PVC template backing a member's
+// data on this data plane: the claim's name and the claim spec, applied
+// verbatim to the claim the data-plane operator creates.
+type DataplaneVolumeClaimTemplate struct {
+	// name is the claim name. Exactly one claim named data is honored
+	// today; wal is reserved for a separate WAL volume. It must not be
+	// empty, must be a DNS label and must be at most 63 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')`,message="name must be a DNS label"
+	Name string `json:"name,omitempty"`
+
+	// spec is the persistent volume claim spec, applied verbatim to the
+	// claim the data-plane operator creates, and immutable for the life of
+	// the member.
+	//
+	// +required
+	Spec *corev1.PersistentVolumeClaimSpec `json:"spec,omitempty"`
 }
 
 // KubeconfigSecretReference locates a kubeconfig Secret.
