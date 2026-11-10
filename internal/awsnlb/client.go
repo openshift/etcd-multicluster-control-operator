@@ -79,9 +79,9 @@ type Client interface {
 	EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) error
 
 	// DeleteQuorum deletes the quorum's listeners (found by the
-	// etcdcluster tag) and its target group, retrying while AWS still
-	// reports the target group in use.
-	DeleteQuorum(ctx context.Context, cfg Config, lbARN, quorum string) error
+	// etcdcluster tag on the fleet NLB named by cfg) and its target group,
+	// retrying while AWS still reports the target group in use.
+	DeleteQuorum(ctx context.Context, cfg Config, quorum string) error
 
 	// TargetHealth summarises the registered targets' health.
 	TargetHealth(ctx context.Context, targetGroupARN string) (Health, error)

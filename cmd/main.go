@@ -19,6 +19,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -133,6 +134,23 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The aws-nlb endpoint provider is opt-in: its client is built only
+	// when every flag is present, so a kind or external-VIP deployment
+	// never touches AWS (ADR-0031).
+	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets)
+	var nlbClient awsnlb.Client
+	if awsnlbCfg != nil && awsnlbCfg.Configured() {
+		client, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
+		if err != nil {
+			setupLog.Error(err, "Failed to build the AWS NLB client")
+			os.Exit(1)
+		}
+		nlbClient = client
+	} else if awsnlbCfg != nil {
+		setupLog.Info("aws-nlb provider is incompletely configured",
+			"region", awsRegion, "name", awsNLBName, "vpc", awsNLBVPCID, "subnets", awsNLBSubnets)
+	}
+
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
 	// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
@@ -229,7 +247,8 @@ func main() {
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		MaxMembersPerNode: maxMembersPerNode,
-		AWSNLB:            awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets),
+		AWSNLB:            awsnlbCfg,
+		NLBClient:         nlbClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)

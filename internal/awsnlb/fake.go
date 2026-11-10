@@ -114,7 +114,7 @@ func (f *FakeClient) EnsureListener(_ context.Context, _ Config, _ string, quoru
 }
 
 // DeleteQuorum implements Client.
-func (f *FakeClient) DeleteQuorum(_ context.Context, _ Config, _ string, quorum string) error {
+func (f *FakeClient) DeleteQuorum(_ context.Context, _ Config, quorum string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("DeleteQuorum/" + quorum)

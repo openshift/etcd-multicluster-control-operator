@@ -286,8 +286,13 @@ func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quoru
 }
 
 // DeleteQuorum implements Client.
-func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, lbARN, quorum string) error {
-	if lbARN != "" {
+func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, quorum string) error {
+	lb, err := c.describeLoadBalancer(ctx, cfg.LoadBalancerName)
+	if err != nil {
+		return err
+	}
+	if lb != nil && lb.ARN != "" {
+		lbARN := lb.ARN
 		out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
 			LoadBalancerArn: aws.String(lbARN),
 		})

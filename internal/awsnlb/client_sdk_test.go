@@ -368,6 +368,11 @@ func TestSDKDeleteQuorum(t *testing.T) {
 	mock := &mockELB{}
 	var deletedListeners []string
 	var deleteCalls int
+	mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
+		return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
+			LoadBalancerArn: aws.String("lb-arn"),
+		}}}, nil
+	}
 	mock.describeListenersFn = func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error) {
 		return &elbv2.DescribeListenersOutput{Listeners: []elbv2types.Listener{
 			{ListenerArn: aws.String("listener-quorum-a"), Port: aws.Int32(2379)},
@@ -410,7 +415,7 @@ func TestSDKDeleteQuorum(t *testing.T) {
 	client := newSDKClient(mock)
 	client.retries = 3
 	client.retryInterval = 0
-	if err := client.DeleteQuorum(ctx, cfg, "lb-arn", "quorum-a"); err != nil {
+	if err := client.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
 		t.Fatalf("DeleteQuorum: %v", err)
 	}
 	if len(deletedListeners) != 1 || deletedListeners[0] != "listener-quorum-a" {
@@ -435,7 +440,7 @@ func TestSDKDeleteTargetGroupRetryExhausted(t *testing.T) {
 	client := newSDKClient(mock)
 	client.retries = 2
 	client.retryInterval = 0
-	if err := client.DeleteQuorum(ctx, testConfig(), "", "quorum-a"); err == nil {
+	if err := client.DeleteQuorum(ctx, testConfig(), "quorum-a"); err == nil {
 		t.Fatal("DeleteQuorum must fail when the target group never becomes deletable")
 	}
 }

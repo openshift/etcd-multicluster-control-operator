@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -76,6 +77,13 @@ type EtcdClusterReconciler struct {
 	// select it report EndpointReady=False/ProviderNotConfigured and
 	// crash nothing (ADR-0031).
 	AWSNLB *awsnlb.Config
+	// NLBClient is the AWS ELB API used by the aws-nlb provider. Nil when
+	// AWSNLB is unset; tests inject a fake.
+	NLBClient awsnlb.Client
+	// awsnlbMu serialises fleet-NLB creation across quorum reconciles:
+	// two quorums reconciling at once must create one NLB, not race two
+	// create calls (ADR-0031).
+	awsnlbMu sync.Mutex
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
@@ -134,7 +142,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	} else if other != nil {
 		msg := fmt.Sprintf("endpoint %s is already declared by %s/%s",
-			endpointURL(quorum.Spec.Endpoint), other.Namespace, other.Name)
+			endpointDescription(&quorum), other.Namespace, other.Name)
 		r.record(&quorum, "Warning", "PortConflict", msg)
 		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
 			metav1.ConditionFalse, "PortConflict", msg)
@@ -144,6 +152,42 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
+
+	// aws-nlb: own the fleet NLB, the quorum's target group and its
+	// listener. This runs before projection so the target-group ARN is
+	// known when TargetGroupBindings are rendered (ADR-0031).
+	if quorum.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
+		if err := r.ensureAWSNLBFinalizer(ctx, &quorum); err != nil {
+			return ctrl.Result{}, err
+		}
+		if _, err := r.ensureAWSNLB(ctx, &quorum); err != nil {
+			if errors.Is(err, awsnlb.ErrListenerConflict) {
+				msg := fmt.Sprintf("listener port %d on the fleet NLB is already used by another quorum",
+					endpointPort(quorum.Spec.Endpoint))
+				r.record(&quorum, "Warning", "PortConflict", msg)
+				setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
+					metav1.ConditionFalse, "PortConflict", msg)
+				return ctrl.Result{RequeueAfter: requeueSteady}, nil
+			}
+			log.Error(err, "Failed to reconcile the fleet NLB")
+			r.record(&quorum, "Warning", "AWSNLBError", err.Error())
+			setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
+				metav1.ConditionFalse, "ProviderError", err.Error())
+			return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		}
+	} else if containsString(quorum.Finalizers, awsnlbFinalizerName) {
+		// The quorum switched away from aws-nlb: release its listener and
+		// target group so they do not outlive the endpoint tier change.
+		if err := r.deleteAWSNLB(ctx, &quorum); err != nil {
+			log.Error(err, "Failed to release the aws-nlb endpoint")
+			return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		}
+		quorum.Finalizers = removeString(quorum.Finalizers, awsnlbFinalizerName)
+		if err := r.Update(ctx, &quorum); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	if err := r.rememberDataplanes(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -250,28 +294,33 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
 
-	// Single stable endpoint: publish the VIP URL and report its
-	// reachability with a TCP probe — the same check an L4 load balancer
-	// performs. EndpointReady is reported, never required for
-	// QuorumHealthy: a quorum whose VIP is down still has a healthy raft
-	// group.
-	status.Endpoint = endpointURL(quorum.Spec.Endpoint)
-	if err := probeEndpoint(ctx, status.Endpoint, 2*time.Second); err != nil {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             "VIPUnreachable",
-			Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
-			ObservedGeneration: quorum.Generation,
-		})
+	// Single stable endpoint: for provider external publish the declared
+	// VIP URL and report its reachability with a TCP probe — the same
+	// check an L4 load balancer performs. EndpointReady is reported, never
+	// required for QuorumHealthy: a quorum whose VIP is down still has a
+	// healthy raft group. For provider aws-nlb ensureAWSNLB published the
+	// resolved NLB URL and derived EndpointReady from target health.
+	if quorum.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
+		status.Endpoint = quorum.Status.Endpoint
 	} else {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-			Status:             metav1.ConditionTrue,
-			Reason:             "VIPReachable",
-			Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
-			ObservedGeneration: quorum.Generation,
-		})
+		status.Endpoint = endpointURL(quorum.Spec.Endpoint)
+		if err := probeEndpoint(ctx, status.Endpoint, 2*time.Second); err != nil {
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+				Type:               etcdclusterv1alpha1.ConditionEndpointReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             "VIPUnreachable",
+				Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
+				ObservedGeneration: quorum.Generation,
+			})
+		} else {
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+				Type:               etcdclusterv1alpha1.ConditionEndpointReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             "VIPReachable",
+				Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
+				ObservedGeneration: quorum.Generation,
+			})
+		}
 	}
 
 	if !allReady {
@@ -390,6 +439,16 @@ func (r *EtcdClusterReconciler) finalize(ctx context.Context, q *etcdclusterv1al
 	}
 	if err := r.cleanupPKI(ctx, q); err != nil {
 		return err
+	}
+	// The fleet-NLB resources go after the planes' namespaces (and with
+	// them the TargetGroupBindings) have been deleted, so the Load
+	// Balancer Controllers have deregistered membership first (ADR-0031).
+	if containsString(q.Finalizers, awsnlbFinalizerName) {
+		if err := r.deleteAWSNLB(ctx, q); err != nil {
+			return err
+		}
+		q.Finalizers = removeString(q.Finalizers, awsnlbFinalizerName)
+		return r.Update(ctx, q)
 	}
 	if containsString(q.Finalizers, finalizerName) {
 		q.Finalizers = removeString(q.Finalizers, finalizerName)

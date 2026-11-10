@@ -129,13 +129,13 @@ func TestFakeClientLifecycle(t *testing.T) {
 		t.Fatalf("DeleteLoadBalancerIfEmpty with a listener = %v, want ErrLoadBalancerNotEmpty", err)
 	}
 
-	if err := f.DeleteQuorum(ctx, cfg, first.ARN, "quorum-a"); err != nil {
+	if err := f.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
 		t.Fatalf("DeleteQuorum: %v", err)
 	}
 	if len(f.Listeners) != 0 || len(f.TargetGroups) != 0 {
 		t.Fatalf("DeleteQuorum left state behind: listeners=%v targetGroups=%v", f.Listeners, f.TargetGroups)
 	}
-	if err := f.DeleteQuorum(ctx, cfg, first.ARN, "quorum-a"); err != nil {
+	if err := f.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
 		t.Fatalf("DeleteQuorum is not idempotent: %v", err)
 	}
 
