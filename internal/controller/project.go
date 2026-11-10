@@ -88,16 +88,82 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 // shares the Member's lifecycle: it lives in the per-quorum namespace, so
 // unprojecting the member or moving it to another plane (namespace
 // deletion) removes it.
+// The Dataplane's volume claim templates are validated and stamped into a
+// Member at creation; an existing member keeps the storage backing it was
+// born with (see mergeMemberSpec).
 func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	dp etcdclusterv1alpha1.DataplaneReference, placement memberPlacement,
 	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool,
 	targetGroupARN string) error {
 
+	// Validation comes before any projection: a bad template must not
+	// leave a half-created namespace or Member on the plane.
+	templates, err := r.memberVolumeClaimTemplates(ctx, dp.Name)
+	if err != nil {
+		return err
+	}
+
 	remote, err := r.dataplaneClient(ctx, dp.Name)
 	if err != nil {
 		return err
 	}
-	return r.projectMemberOn(ctx, q, remote, dp, placement, initialCluster, clusterState, refreshInitial, targetGroupARN)
+	return r.projectMemberOn(ctx, q, remote, dp, placement, initialCluster, clusterState, refreshInitial,
+		targetGroupARN, templates)
+}
+
+// memberVolumeClaimTemplates reads a Dataplane's PVC templates and
+// converts them to the Member API. The CRD accepts the reserved wal name
+// (the seam for a separate WAL volume, #15) but only data is honored
+// today, so projection rejects wal and any other name here with a clear
+// error instead of silently projecting a claim the member operator would
+// ignore.
+func (r *EtcdClusterReconciler) memberVolumeClaimTemplates(ctx context.Context, name string) (
+	[]memberv1alpha1.MemberVolumeClaimTemplate, error) {
+
+	var dp etcdclusterv1alpha1.Dataplane
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
+		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
+	}
+	templates, err := convertVolumeClaimTemplates(dp.Spec.VolumeClaimTemplates)
+	if err != nil {
+		return nil, fmt.Errorf("dataplane %s: %w", name, err)
+	}
+	return templates, nil
+}
+
+// convertVolumeClaimTemplates validates a Dataplane's claim templates and
+// converts them field by field to the Member API. The two APIs define
+// structurally identical local types rather than importing one another,
+// so the conversion is explicit.
+func convertVolumeClaimTemplates(templates []etcdclusterv1alpha1.DataplaneVolumeClaimTemplate) (
+	[]memberv1alpha1.MemberVolumeClaimTemplate, error) {
+
+	if len(templates) == 0 {
+		return nil, nil
+	}
+	out := make([]memberv1alpha1.MemberVolumeClaimTemplate, 0, len(templates))
+	hasData := false
+	for _, t := range templates {
+		switch t.Name {
+		case "data":
+			hasData = true
+		case "wal":
+			return nil, fmt.Errorf("volume claim template %q is not supported yet (#15)", t.Name)
+		default:
+			return nil, fmt.Errorf("volume claim template %q is not supported: only the data claim is honored", t.Name)
+		}
+		if t.Spec == nil {
+			return nil, fmt.Errorf("volume claim template %q has no spec", t.Name)
+		}
+		out = append(out, memberv1alpha1.MemberVolumeClaimTemplate{
+			Name: t.Name,
+			Spec: t.Spec.DeepCopy(),
+		})
+	}
+	if !hasData {
+		return nil, fmt.Errorf("volume claim templates must include a data claim")
+	}
+	return out, nil
 }
 
 // projectMemberOn is projectMember against an explicit plane client, so
@@ -105,7 +171,7 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	remote client.Client, dp etcdclusterv1alpha1.DataplaneReference, placement memberPlacement,
 	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool,
-	targetGroupARN string) error {
+	targetGroupARN string, volumeClaimTemplates []memberv1alpha1.MemberVolumeClaimTemplate) error {
 
 	if err := ensureNamespace(ctx, remote, q.Name, dp.Name); err != nil {
 		return err
@@ -129,18 +195,27 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 		return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
 	}
 
+	// A PVC-backed member has no host path: dataDir stays empty and the
+	// member operator mounts the data claim at the in-pod data directory
+	// (design decision B2). Without templates the hostPath default stands.
+	dataDir := memberv1alpha1.DefaultDataDir(q.Name, member)
+	if len(volumeClaimTemplates) > 0 {
+		dataDir = ""
+	}
+
 	desired := &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
 		Spec: memberv1alpha1.MemberSpec{
-			QuorumName:          q.Name,
-			MemberName:          member,
-			Image:               q.Spec.Image,
-			NodeName:            placement.NodeName,
-			AdvertisedAddress:   placement.NodeIP,
-			DataDir:             memberv1alpha1.DefaultDataDir(q.Name, member),
-			InitialClusterToken: q.Name,
-			InitialClusterState: clusterState,
-			InitialCluster:      initialCluster,
+			QuorumName:           q.Name,
+			MemberName:           member,
+			Image:                q.Spec.Image,
+			NodeName:             placement.NodeName,
+			AdvertisedAddress:    placement.NodeIP,
+			DataDir:              dataDir,
+			VolumeClaimTemplates: volumeClaimTemplates,
+			InitialClusterToken:  q.Name,
+			InitialClusterState:  clusterState,
+			InitialCluster:       initialCluster,
 			TLS: memberv1alpha1.MemberTLS{
 				CASecretName:   q.Name + "-ca",
 				CertSecretName: member + "-tls",
@@ -181,12 +256,15 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 }
 
 // mergeMemberSpec applies the immutable-after-creation rules to an
-// existing Member: the image and data dir are taken from the live object
-// (a blanket image update would restart every member at once; image
-// changes roll via rollUpdate), and the bootstrap flags are preserved
-// only when they were already projected. An empty initialCluster means
-// the Member was projected before its NodePorts were known; the completed
-// list must then be written, or the member would wait forever (ADR-0030).
+// existing Member: the image, data dir and volume claim templates are
+// taken from the live object (a blanket image update would restart every
+// member at once; image changes roll via rollUpdate). Storage is
+// immutable for a member's life: a template change affects only members
+// created after it, and a live member is never flipped between hostPath
+// and PVC. The bootstrap flags are preserved only when they were already
+// projected. An empty initialCluster means the Member was projected
+// before its NodePorts were known; the completed list must then be
+// written, or the member would wait forever (ADR-0030).
 func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial bool) memberv1alpha1.MemberSpec {
 	desired.Image = existing.Image
 	if !refreshInitial && len(existing.InitialCluster) > 0 {
@@ -194,6 +272,7 @@ func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial
 		desired.InitialClusterState = existing.InitialClusterState
 	}
 	desired.DataDir = existing.DataDir
+	desired.VolumeClaimTemplates = existing.VolumeClaimTemplates
 	return desired
 }
 
