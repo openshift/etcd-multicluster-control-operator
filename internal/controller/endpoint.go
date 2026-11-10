@@ -45,7 +45,9 @@ func endpointURL(ep etcdclusterv1alpha1.EndpointSpec) string {
 // (ADR-0030). The older object is never touched.
 func (r *EtcdClusterReconciler) endpointPortConflict(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (*etcdclusterv1alpha1.EtcdCluster, error) {
 	var list etcdclusterv1alpha1.EtcdClusterList
-	if err := r.List(ctx, &list); err != nil {
+	// The uncached reader: with --watch-namespace the cache sees only this
+	// hub's namespace, but a VIP port collision is a fleet-wide fact.
+	if err := r.freshReader().List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("listing EtcdClusters: %w", err)
 	}
 	want := endpointURL(q.Spec.Endpoint)

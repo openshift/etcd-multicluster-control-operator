@@ -243,7 +243,10 @@ func operatorNamespace() string {
 
 // dpClient returns a cached client for the data plane, rebuilding it when
 // the kubeconfig Secret changed (or the Dataplane now points elsewhere).
-func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
+// local must be a reader that can see the Secret's namespace even when
+// the controller's cache is namespace-scoped (--watch-namespace): callers
+// pass the uncached API reader.
+func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
 	ref := dp.Spec.KubeconfigSecret
 	key := ref.Key
@@ -292,7 +295,7 @@ func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
 		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
 	}
-	return r.dataplane.dpClient(ctx, r.Client, &dp)
+	return r.dataplane.dpClient(ctx, r.freshReader(), &dp)
 }
 
 // nodeReady reports whether the node's Ready condition is True and it is
