@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -69,6 +70,12 @@ type EtcdClusterReconciler struct {
 	// correctness constraint in production; the kind harness (one node
 	// per plane) runs uncapped (ADR-0030).
 	MaxMembersPerNode int
+
+	// AWSNLB configures the operator-owned fleet NLB. Nil (or incomplete)
+	// means the aws-nlb endpoint provider is unavailable: quorums that
+	// select it report EndpointReady=False/ProviderNotConfigured and
+	// crash nothing (ADR-0031).
+	AWSNLB *awsnlb.Config
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
@@ -104,6 +111,19 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		r.record(&quorum, "Warning", "InvalidSpec", err.Error())
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
 		return ctrl.Result{}, nil // terminal until the spec changes
+	}
+
+	// The aws-nlb provider is feature-gated on operator flags. A quorum
+	// that selects it on an operator started without them is reported,
+	// never failed: the CRD and webhook stay provider-agnostic and the
+	// same operator binary serves both endpoint tiers (ADR-0031).
+	if quorum.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB && !r.awsnlbConfigured() {
+		msg := "endpoint provider aws-nlb requires the operator flags --aws-region, --aws-nlb-name, " +
+			"--aws-nlb-vpc-id and --aws-nlb-subnets"
+		r.record(&quorum, "Warning", "ProviderNotConfigured", msg)
+		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
+			metav1.ConditionFalse, "ProviderNotConfigured", msg)
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 
 	// Endpoint uniqueness: a second quorum on the same VIP host:port
@@ -337,6 +357,11 @@ func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) err
 	if q.Spec.EtcdVersion == "" {
 		return fmt.Errorf("spec.etcdVersion is required")
 	}
+	// The CRD enforces this too; validating here keeps the condition
+	// meaningful for objects created before that rule existed.
+	if q.Spec.Endpoint.Provider != etcdclusterv1alpha1.EndpointProviderAWSNLB && q.Spec.Endpoint.Host == "" {
+		return fmt.Errorf("spec.endpoint.host is required unless spec.endpoint.provider is aws-nlb")
+	}
 	seen := map[string]bool{}
 	for _, dp := range q.Spec.Dataplanes {
 		if seen[dp.Name] {
@@ -439,6 +464,12 @@ func (r *EtcdClusterReconciler) freshReader() client.Reader {
 		return r.APIReader
 	}
 	return r.Client
+}
+
+// awsnlbConfigured reports whether the aws-nlb provider is available on
+// this operator instance.
+func (r *EtcdClusterReconciler) awsnlbConfigured() bool {
+	return r.AWSNLB != nil && r.AWSNLB.Configured()
 }
 
 func containsString(s []string, v string) bool {

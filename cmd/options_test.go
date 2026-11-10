@@ -20,6 +20,28 @@ import (
 	"testing"
 )
 
+func TestAWSNLBConfig(t *testing.T) {
+	if got := awsnlbConfig("", "", "", ""); got != nil {
+		t.Fatalf("no flags must leave the provider absent, got %+v", got)
+	}
+	got := awsnlbConfig("us-east-1", "eqo-vip", "vpc-123", " subnet-a, ,subnet-b ")
+	if got == nil {
+		t.Fatal("flags must produce a config")
+	}
+	if !got.Configured() {
+		t.Fatalf("expected a complete config, got %+v", got)
+	}
+	if got.Fleet() != "eqo" {
+		t.Fatalf("fleet tag should trim the -vip suffix, got %q", got.Fleet())
+	}
+	if len(got.SubnetIDs) != 2 || got.SubnetIDs[0] != "subnet-a" || got.SubnetIDs[1] != "subnet-b" {
+		t.Fatalf("subnets should be trimmed and empty entries dropped, got %v", got.SubnetIDs)
+	}
+	if partial := awsnlbConfig("us-east-1", "", "", ""); partial.Configured() {
+		t.Fatal("an incomplete flag set must not report configured")
+	}
+}
+
 func TestCacheOptions(t *testing.T) {
 	if got := cacheOptions(""); len(got.DefaultNamespaces) != 0 {
 		t.Fatalf("empty watch namespace must leave the cache cluster-wide, got %v", got.DefaultNamespaces)

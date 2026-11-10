@@ -1,0 +1,67 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package awsnlb owns the fleet AWS Network Load Balancer used by
+// EtcdClusters whose endpoint provider is aws-nlb. The operator creates
+// one internal NLB, one target group and one listener per quorum; target
+// membership is rendered by the control operator as TargetGroupBindings
+// and maintained by the AWS Load Balancer Controller on each data plane
+// (ADR-0031).
+package awsnlb
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+)
+
+// Config describes the operator-owned fleet NLB. Every field comes from
+// an operator flag; Configured reports whether the aws-nlb provider was
+// enabled at startup.
+type Config struct {
+	// Region is the AWS region holding the fleet NLB.
+	Region string
+	// LoadBalancerName is the fleet NLB's name (at most 32 characters).
+	LoadBalancerName string
+	// VPCID is the VPC the fleet NLB lives in (a member VPC, ADR-0010).
+	VPCID string
+	// SubnetIDs are the private subnets the NLB is placed across.
+	SubnetIDs []string
+}
+
+// Configured reports whether every flag the provider needs was set.
+func (c Config) Configured() bool {
+	return c.Region != "" && c.LoadBalancerName != "" && c.VPCID != "" && len(c.SubnetIDs) > 0
+}
+
+// Fleet is the fleet tag value. The fleet NLB is named "<fleet>-vip", as
+// the harness has always named it; resources are tagged fleet=<fleet> so
+// the harness' read-only helpers can find them.
+func (c Config) Fleet() string {
+	return strings.TrimSuffix(c.LoadBalancerName, "-vip")
+}
+
+// TargetGroupName is the quorum's target-group name, at most 32
+// characters. A sha256 suffix keeps long quorum names valid without
+// collisions — the same rule as harness/aws/nlb.sh's tg_name.
+func TargetGroupName(quorum string) string {
+	name := quorum + "-tg"
+	if len(name) <= 32 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(quorum))
+	return name[:23] + "-" + hex.EncodeToString(sum[:])[:8]
+}
