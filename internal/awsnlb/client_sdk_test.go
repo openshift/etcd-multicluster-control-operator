@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -314,6 +315,7 @@ func TestSDKEnsureTargetGroupConvergesExisting(t *testing.T) {
 	mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
 		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
 			TargetGroupArn: aws.String("tg-existing"),
+			VpcId:          aws.String("vpc-123"),
 		}}}, nil
 	}
 	mock.createTargetGroupFn = func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error) {
@@ -336,6 +338,33 @@ func TestSDKEnsureTargetGroupConvergesExisting(t *testing.T) {
 		aws.ToString(modify.HealthCheckPort) != "traffic-port" ||
 		aws.ToInt32(modify.HealthCheckIntervalSeconds) != 5 {
 		t.Fatalf("ModifyTargetGroup input = %+v", modify)
+	}
+}
+
+func TestSDKEnsureTargetGroupRejectsForeignVPC(t *testing.T) {
+	ctx := context.Background()
+	mock := &mockELB{}
+	mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
+		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
+			TargetGroupArn: aws.String("tg-stale"),
+			VpcId:          aws.String("vpc-other"),
+		}}}, nil
+	}
+	mock.createTargetGroupFn = func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error) {
+		t.Fatal("CreateTargetGroup must not be called for an existing target group")
+		return nil, nil
+	}
+	mock.modifyTargetGroupFn = func(in *elbv2.ModifyTargetGroupInput) (*elbv2.ModifyTargetGroupOutput, error) {
+		t.Fatal("ModifyTargetGroup must not be called for a target group in a foreign VPC")
+		return nil, nil
+	}
+
+	_, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), "quorum-a", 2379)
+	if err == nil {
+		t.Fatal("EnsureTargetGroup must reject a same-named target group in a foreign VPC")
+	}
+	if !strings.Contains(err.Error(), "vpc-other") || !strings.Contains(err.Error(), "vpc-123") {
+		t.Fatalf("error should name both VPCs for the operator, got: %v", err)
 	}
 }
 

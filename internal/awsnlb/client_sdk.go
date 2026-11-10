@@ -259,6 +259,18 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 		arn = aws.ToString(out.TargetGroups[0].TargetGroupArn)
 	} else {
 		arn = aws.ToString(existing.TargetGroupArn)
+		// A target group's VPC is immutable. A same-named group left over
+		// from another VPC (a stale harness-era group, or a pool NLB moved
+		// VPCs) would otherwise be adopted silently and every
+		// CreateListener against it would fail with AWS's confusing
+		// "target groups are in a different VPC than load balancer"
+		// InvalidConfigurationRequest, forever. Gate-found at the #35 AWS
+		// cue point: a stale dp1-VPC eqo-three-tg survived a teardown and
+		// bricked the quorum's endpoint reconcile until manual deletion.
+		if aws.ToString(existing.VpcId) != cfg.VPCID {
+			return "", fmt.Errorf("target group %s already exists in VPC %s, but the fleet NLB is in VPC %s — delete the stale target group or change --aws-nlb-vpc-id (a target group's VPC is immutable)",
+				name, aws.ToString(existing.VpcId), cfg.VPCID)
+		}
 		if _, err := c.api.ModifyTargetGroup(ctx, &elbv2.ModifyTargetGroupInput{
 			TargetGroupArn:             aws.String(arn),
 			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
