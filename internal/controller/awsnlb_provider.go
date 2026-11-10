@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
@@ -112,6 +113,22 @@ func (r *EtcdClusterReconciler) ensureAWSNLB(ctx context.Context,
 		return awsnlbState{}, fmt.Errorf("publishing aws-nlb endpoint for %s: %w", q.Name, err)
 	}
 	return awsnlbState{TargetGroupARN: targetGroupARN, Endpoint: endpoint, Health: health}, nil
+}
+
+// deleteQuorumTargetGroupBindings removes the quorum's bindings from every
+// data plane it has used. Namespace deletion covers unproject and move;
+// this covers a provider switch away from aws-nlb, where the namespaces
+// (and the Members) stay.
+func (r *EtcdClusterReconciler) deleteQuorumTargetGroupBindings(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
+	for _, dp := range allDataplaneRefs(q) {
+		remote, err := r.dataplaneClient(ctx, dp.Name)
+		if err != nil {
+			continue
+		}
+		if err := deleteTargetGroupBinding(ctx, remote, q.Name, memberName(q.Name, dp.Name)); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to delete TargetGroupBinding", "dataPlane", dp.Name)
+		}
+	}
 }
 
 // deleteAWSNLB deletes the quorum's listener and target group, then the

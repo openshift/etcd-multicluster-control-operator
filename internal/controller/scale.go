@@ -238,7 +238,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 
 	if p.PeerNodePort == 0 {
 		if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
-			nil, "existing", true); err != nil {
+			nil, "existing", true, ""); err != nil {
 			return err
 		}
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
@@ -289,7 +289,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 		Name: member, PeerURL: memberPeerURL(*p),
 	})
 	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
-		initialCluster, "existing", true); err != nil {
+		initialCluster, "existing", true, ""); err != nil {
 		return err
 	}
 

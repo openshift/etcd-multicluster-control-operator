@@ -49,7 +49,7 @@ const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash
 // no pods); the caller requeues, reads the ports back, and the next pass
 // projects the complete list. ready is false until that is possible.
 func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) (ready bool, err error) {
+	placements []memberPlacement, targetGroupARN string) (ready bool, err error) {
 
 	// The founding member list, identical on every member (ADR-0017):
 	// a fresh quorum bootstraps statically, whatever its size.
@@ -63,7 +63,7 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 				break
 			}
 		}
-		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false); err != nil {
+		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false, targetGroupARN); err != nil {
 			return ready, err
 		}
 	}
@@ -82,14 +82,30 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 // blanket image update would restart every member at once and drop the
 // quorum. Image changes are rolled one member at a time by rollUpdate
 // (ADR-0017).
+// projectMember also renders the member's TargetGroupBinding when the
+// quorum's aws-nlb target group is known (targetGroupARN is empty for
+// provider external, which renders nothing — ADR-0031). The binding
+// shares the Member's lifecycle: it lives in the per-quorum namespace, so
+// unprojecting the member or moving it to another plane (namespace
+// deletion) removes it.
 func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	dp etcdclusterv1alpha1.DataplaneReference, placement memberPlacement,
-	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool) error {
+	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool,
+	targetGroupARN string) error {
 
 	remote, err := r.dataplaneClient(ctx, dp.Name)
 	if err != nil {
 		return err
 	}
+	return r.projectMemberOn(ctx, q, remote, dp, placement, initialCluster, clusterState, refreshInitial, targetGroupARN)
+}
+
+// projectMemberOn is projectMember against an explicit plane client, so
+// tests can exercise projection without a kubeconfig Secret.
+func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	remote client.Client, dp etcdclusterv1alpha1.DataplaneReference, placement memberPlacement,
+	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool,
+	targetGroupARN string) error {
 
 	if err := ensureNamespace(ctx, remote, q.Name, dp.Name); err != nil {
 		return err
@@ -132,24 +148,33 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 		},
 	}
 	var existing memberv1alpha1.Member
-	err = remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
-	if apierrors.IsNotFound(err) {
+	err := remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	switch {
+	case apierrors.IsNotFound(err):
 		if err := remote.Create(ctx, desired); err != nil {
 			return fmt.Errorf("creating Member on %s: %w", dp.Name, err)
 		}
-		return nil
-	}
-	if err != nil {
+	case err != nil:
 		return fmt.Errorf("reading Member on %s: %w", dp.Name, err)
+	default:
+		// Immutable-after-creation fields keep their live values — except
+		// the bootstrap flags of a joining member, which must match the live
+		// member set (see the comment on refreshInitial).
+		desired.Spec = mergeMemberSpec(desired.Spec, existing.Spec, refreshInitial)
+		if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
+			existing.Spec = desired.Spec
+			if err := remote.Update(ctx, &existing); err != nil {
+				return fmt.Errorf("updating Member on %s: %w", dp.Name, err)
+			}
+		}
 	}
-	// Immutable-after-creation fields keep their live values — except
-	// the bootstrap flags of a joining member, which must match the live
-	// member set (see the comment on refreshInitial).
-	desired.Spec = mergeMemberSpec(desired.Spec, existing.Spec, refreshInitial)
-	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
-		existing.Spec = desired.Spec
-		if err := remote.Update(ctx, &existing); err != nil {
-			return fmt.Errorf("updating Member on %s: %w", dp.Name, err)
+
+	if targetGroupARN != "" {
+		if r.AWSNLB == nil {
+			return fmt.Errorf("projecting TargetGroupBinding for %s on %s: aws-nlb provider is not configured", member, dp.Name)
+		}
+		if err := ensureTargetGroupBinding(ctx, remote, q.Name, member, targetGroupARN, r.AWSNLB.VPCID); err != nil {
+			return fmt.Errorf("projecting TargetGroupBinding for %s on %s: %w", member, dp.Name, err)
 		}
 	}
 	return nil

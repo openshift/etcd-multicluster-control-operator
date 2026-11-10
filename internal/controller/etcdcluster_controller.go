@@ -156,11 +156,13 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// aws-nlb: own the fleet NLB, the quorum's target group and its
 	// listener. This runs before projection so the target-group ARN is
 	// known when TargetGroupBindings are rendered (ADR-0031).
+	targetGroupARN := ""
 	if quorum.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
 		if err := r.ensureAWSNLBFinalizer(ctx, &quorum); err != nil {
 			return ctrl.Result{}, err
 		}
-		if _, err := r.ensureAWSNLB(ctx, &quorum); err != nil {
+		state, err := r.ensureAWSNLB(ctx, &quorum)
+		if err != nil {
 			if errors.Is(err, awsnlb.ErrListenerConflict) {
 				msg := fmt.Sprintf("listener port %d on the fleet NLB is already used by another quorum",
 					endpointPort(quorum.Spec.Endpoint))
@@ -175,9 +177,12 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				metav1.ConditionFalse, "ProviderError", err.Error())
 			return ctrl.Result{RequeueAfter: requeueSteady}, nil
 		}
+		targetGroupARN = state.TargetGroupARN
 	} else if containsString(quorum.Finalizers, awsnlbFinalizerName) {
-		// The quorum switched away from aws-nlb: release its listener and
-		// target group so they do not outlive the endpoint tier change.
+		// The quorum switched away from aws-nlb: release its bindings,
+		// listener and target group so they do not outlive the endpoint
+		// tier change.
+		r.deleteQuorumTargetGroupBindings(ctx, &quorum)
 		if err := r.deleteAWSNLB(ctx, &quorum); err != nil {
 			log.Error(err, "Failed to release the aws-nlb endpoint")
 			return ctrl.Result{RequeueAfter: requeueSteady}, nil
@@ -248,7 +253,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// CR on every data plane (ADR-0014). The bootstrap flags are only
 	// projected once every member has published the NodePorts its
 	// Service was assigned (ADR-0030); until then the members wait.
-	ready, err = r.projectMembers(ctx, &quorum, placements)
+	ready, err = r.projectMembers(ctx, &quorum, placements, targetGroupARN)
 	if err != nil {
 		log.Error(err, "Failed to project members to data planes")
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "ProjectionFailed", err.Error())
