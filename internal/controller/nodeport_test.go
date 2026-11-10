@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -207,5 +208,33 @@ var _ = Describe("mergeMemberSpec", func() {
 		live.InitialCluster = otherPeers
 		got := mergeMemberSpec(desired, live, true)
 		Expect(got.InitialCluster).To(Equal(peers))
+	})
+
+	It("keeps the volume claim templates a member was born with", func() {
+		storageClass := testStorageClass
+		born := []memberv1alpha1.MemberVolumeClaimTemplate{{
+			Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{StorageClassName: &storageClass},
+		}}
+		live := memberv1alpha1.MemberSpec{VolumeClaimTemplates: born}
+		proposed := memberv1alpha1.MemberSpec{
+			DataDir:              memberv1alpha1.DefaultDataDir("c", "c-dp1"),
+			VolumeClaimTemplates: born,
+		}
+		got := mergeMemberSpec(proposed, live, false)
+		Expect(got.VolumeClaimTemplates).To(Equal(born), "storage changes roll via replacement, never in place")
+		Expect(got.DataDir).To(BeEmpty(), "a PVC member has no host path")
+	})
+
+	It("does not add templates to a live hostPath member", func() {
+		storageClass := testStorageClass
+		proposed := memberv1alpha1.MemberSpec{
+			VolumeClaimTemplates: []memberv1alpha1.MemberVolumeClaimTemplate{{
+				Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{StorageClassName: &storageClass},
+			}},
+		}
+		live := memberv1alpha1.MemberSpec{DataDir: "/live"}
+		got := mergeMemberSpec(proposed, live, false)
+		Expect(got.VolumeClaimTemplates).To(BeEmpty(), "never flip a live member between backings")
+		Expect(got.DataDir).To(Equal("/live"))
 	})
 })
