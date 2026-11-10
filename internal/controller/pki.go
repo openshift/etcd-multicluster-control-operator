@@ -82,8 +82,13 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	// IP (peers and clients connect there — ADR-0013), the node name, and
 	// the quorum VIP (clients reaching a member through the endpoint —
 	// ADR-0010/0022). A single cert serves both listeners and the peer
-	// client-auth role.
+	// client-auth role. For provider aws-nlb the VIP is the operator-
+	// resolved fleet NLB DNS name, published in status.endpoint before
+	// PKI runs (ADR-0031); spec.endpoint.host carries nothing then.
 	vipSANs := endpointSANs(q.Spec.Endpoint)
+	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
+		vipSANs = urlSANs(q.Status.Endpoint)
+	}
 	for _, p := range placements {
 		member := memberName(q.Name, p.DataPlane)
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
@@ -147,7 +152,21 @@ func certificateReady(cert *certmanagerv1.Certificate) bool {
 // IPAddresses. The host is taken from the spec, not discovered from the
 // load balancer, so the SAN stays stable across LB recreation.
 func endpointSANs(ep etcdclusterv1alpha1.EndpointSpec) (out struct{ dns, ips []string }) {
-	host := strings.TrimSpace(ep.Host)
+	return hostSANs(ep.Host)
+}
+
+// urlSANs is endpointSANs for an already-rendered consumer URL, such as
+// the aws-nlb status.endpoint (https://<nlb-dns>:<port>).
+func urlSANs(rawURL string) (out struct{ dns, ips []string }) {
+	host := strings.TrimPrefix(strings.TrimSpace(rawURL), "https://")
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return hostSANs(host)
+}
+
+func hostSANs(raw string) (out struct{ dns, ips []string }) {
+	host := strings.TrimSpace(raw)
 	if host == "" {
 		return
 	}

@@ -37,6 +37,19 @@ var _ = Describe("Endpoint reporting", func() {
 			etcdclusterv1alpha1.EndpointSpec{Host: "10.0.0.5", Port: 22379}, "https://10.0.0.5:22379"),
 	)
 
+	DescribeTable("urlSANs",
+		func(url string, wantDNS, wantIP []string) {
+			sans := urlSANs(url)
+			Expect(sans.dns).To(Equal(wantDNS))
+			Expect(sans.ips).To(Equal(wantIP))
+		},
+		Entry("extracts the DNS name from an aws-nlb URL",
+			"https://eqo-vip-0123456789abcdef.elb.us-east-1.amazonaws.com:2379",
+			[]string{"eqo-vip-0123456789abcdef.elb.us-east-1.amazonaws.com"}, nil),
+		Entry("extracts an IP VIP", "https://10.0.0.5:22379", nil, []string{"10.0.0.5"}),
+		Entry("tolerates an empty endpoint", "", nil, nil),
+	)
+
 	It("probes a listening TCP endpoint successfully", func() {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		Expect(err).NotTo(HaveOccurred())
