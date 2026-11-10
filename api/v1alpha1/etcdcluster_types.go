@@ -27,6 +27,15 @@ import (
 // quorum whose VIP is down still has a healthy raft group.
 const ConditionEndpointReady = "EndpointReady"
 
+// Endpoint providers. External means the VIP is provisioned outside the
+// operator (harness HAProxy, IaC NLB); the operator only declares and
+// health-reports it. AWSNLB means the operator owns the fleet AWS Network
+// Load Balancer and publishes its resolved URL in status.endpoint.
+const (
+	EndpointProviderExternal = "external"
+	EndpointProviderAWSNLB   = "aws-nlb"
+)
+
 // EtcdClusterSpec defines the desired state of EtcdCluster: an etcd quorum
 // spanning data-plane clusters, one member per data plane.
 //
@@ -111,13 +120,20 @@ type EtcdClusterSpec struct {
 // EndpointSpec declares the single stable client endpoint (VIP) that
 // fronts every member. Consumers (kube-apiservers) use this and never
 // the per-member URLs in status.endpoints.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.provider) && self.provider == 'aws-nlb') || (has(self.host) && self.host.size() > 0)",message="spec.endpoint.host is required unless spec.endpoint.provider is aws-nlb"
+// +kubebuilder:validation:MinProperties=1
 type EndpointSpec struct {
-	// host is the VIP's DNS name or IP address. A DNS name is required
-	// where the load balancer's address is provider-generated; declaring
-	// it here keeps the member certificate SANs stable across LB
-	// recreation. It must not be empty and at most 253 characters.
+	// host is the VIP's DNS name or IP address. It is required when
+	// provider is external: a DNS name is needed where the load
+	// balancer's address is provider-generated, and declaring it here
+	// keeps the member certificate SANs stable across LB recreation. When
+	// provider is aws-nlb, host may be omitted: the operator resolves the
+	// fleet NLB's DNS name and publishes the consumer URL in
+	// status.endpoint. When set it must be at most 253 characters; an
+	// empty value is only valid with provider aws-nlb.
 	//
-	// +required
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Host string `json:"host,omitempty"`
@@ -202,8 +218,10 @@ type EtcdClusterStatus struct {
 	ClientSecretName string `json:"clientSecretName,omitempty"`
 
 	// endpoint is the single stable client URL, ready for a consumer's
-	// --etcd-servers (for example https://cluster1-vip.example:2379). It
-	// must be at least 1 and at most 320 characters.
+	// --etcd-servers (for example https://cluster1-vip.example:2379). For
+	// provider external it is rendered from spec.endpoint; for provider
+	// aws-nlb it is the operator-resolved fleet NLB URL. It must be at
+	// least 1 and at most 320 characters.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1

@@ -19,9 +19,11 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -40,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fips"
 	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
@@ -72,6 +75,8 @@ func main() {
 	var requireFIPS bool
 	var maxMembersPerNode int
 	var watchNamespace string
+	var awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets string
+	var awsNLBAssumeRoleARN, awsNLBExternalID string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -100,6 +105,23 @@ func main() {
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
 		"Restrict the controller cache to one namespace (empty watches all). "+
 			"Multiple hubs on one management cluster use this to own disjoint quorums.")
+	flag.StringVar(&awsRegion, "aws-region", "",
+		"AWS region of the operator-owned fleet NLB. Setting the --aws-nlb-* flags "+
+			"together enables the aws-nlb endpoint provider; quorums selecting it "+
+			"without these flags report ProviderNotConfigured.")
+	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
+		"Name of the operator-owned fleet NLB (at most 32 characters, conventionally <fleet>-vip).")
+	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
+		"VPC ID the fleet NLB lives in — a member VPC, never only the management cluster's (ADR-0010).")
+	flag.StringVar(&awsNLBSubnets, "aws-nlb-subnets", "",
+		"Comma-separated private subnet IDs the fleet NLB is placed across.")
+	flag.StringVar(&awsNLBAssumeRoleARN, "aws-nlb-assume-role-arn", "",
+		"IAM role ARN to assume for fleet NLB operations when the NLB lives in a "+
+			"different AWS account than the management cluster. Empty keeps the default "+
+			"credential chain (IRSA, environment or shared profile).")
+	flag.StringVar(&awsNLBExternalID, "aws-nlb-external-id", "",
+		"External ID the assumed role's trust policy requires. Ignored unless "+
+			"--aws-nlb-assume-role-arn is set.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -118,6 +140,23 @@ func main() {
 	if err := fips.Enforce(requireFIPS); err != nil {
 		setupLog.Error(err, "refusing to start")
 		os.Exit(1)
+	}
+
+	// The aws-nlb endpoint provider is opt-in: its client is built only
+	// when every flag is present, so a kind or external-VIP deployment
+	// never touches AWS (ADR-0031).
+	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets, awsNLBAssumeRoleARN, awsNLBExternalID)
+	var nlbClient awsnlb.Client
+	if awsnlbCfg != nil && awsnlbCfg.Configured() {
+		client, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
+		if err != nil {
+			setupLog.Error(err, "Failed to build the AWS NLB client")
+			os.Exit(1)
+		}
+		nlbClient = client
+	} else if awsnlbCfg != nil {
+		setupLog.Info("aws-nlb provider is incompletely configured",
+			"region", awsRegion, "name", awsNLBName, "vpc", awsNLBVPCID, "subnets", awsNLBSubnets)
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -216,6 +255,8 @@ func main() {
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		MaxMembersPerNode: maxMembersPerNode,
+		AWSNLB:            awsnlbCfg,
+		NLBClient:         nlbClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
@@ -257,6 +298,30 @@ func main() {
 // management cluster with disjoint quorum ownership (ADR-0009): each hub
 // watches only its own namespace, so two hubs never reconcile the same
 // EtcdCluster. An empty value keeps the cache cluster-wide.
+// awsnlbConfig builds the fleet NLB configuration from the operator
+// flags. No flag set means the provider is absent (nil), so quorums using
+// provider aws-nlb report ProviderNotConfigured. A partial set still
+// yields a Config so the startup log can report exactly what is missing.
+func awsnlbConfig(region, name, vpcID, subnets, assumeRoleARN, externalID string) *awsnlb.Config {
+	if region == "" && name == "" && vpcID == "" && subnets == "" && assumeRoleARN == "" && externalID == "" {
+		return nil
+	}
+	var ids []string
+	for _, s := range strings.Split(subnets, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			ids = append(ids, s)
+		}
+	}
+	return &awsnlb.Config{
+		Region:           region,
+		LoadBalancerName: name,
+		VPCID:            vpcID,
+		SubnetIDs:        ids,
+		AssumeRoleARN:    assumeRoleARN,
+		ExternalID:       externalID,
+	}
+}
+
 func cacheOptions(namespace string) cache.Options {
 	if namespace == "" {
 		return cache.Options{}
