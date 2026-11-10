@@ -20,12 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	elbv2types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 const (
@@ -79,13 +82,50 @@ type sdkClient struct {
 
 // NewClient builds an ELBv2 client from the default AWS config chain:
 // credentials come from IRSA on the management cluster with no code
-// (ADR-0031).
+// (ADR-0031). When Config.AssumeRoleARN is set, the default chain supplies
+// the source credentials and the client instead assumes that role, which is
+// how a management account reaches a fleet NLB in a data-plane account.
 func NewClient(ctx context.Context, cfg Config) (Client, error) {
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.Region))
 	if err != nil {
 		return nil, fmt.Errorf("loading AWS config for region %s: %w", cfg.Region, err)
 	}
+	awsCfg.Credentials = credentialsFor(awsCfg, cfg)
 	return newSDKClient(elbv2.NewFromConfig(awsCfg)), nil
+}
+
+// credentialsFor resolves the credentials the ELBv2 client uses. With no
+// AssumeRoleARN it returns the default chain unchanged: IRSA in cluster, the
+// environment or a shared profile locally. With an ARN the default chain is
+// the source and the returned provider assumes the role in the data-plane
+// account, optionally guarded by an ExternalID.
+func credentialsFor(awsCfg aws.Config, cfg Config) aws.CredentialsProvider {
+	if cfg.AssumeRoleARN == "" {
+		return awsCfg.Credentials
+	}
+	provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(awsCfg), cfg.AssumeRoleARN, assumeRoleOptions(cfg))
+	return aws.NewCredentialsCache(provider)
+}
+
+// assumeRoleOptions configures the assume-role provider. The token provider
+// is only consulted when the role's trust policy requires MFA.
+func assumeRoleOptions(cfg Config) func(*stscreds.AssumeRoleOptions) {
+	return func(o *stscreds.AssumeRoleOptions) {
+		o.TokenProvider = stderrTokenProvider
+		if cfg.ExternalID != "" {
+			o.ExternalID = aws.String(cfg.ExternalID)
+		}
+	}
+}
+
+// stderrTokenProvider mirrors stscreds.StdinTokenProvider but writes its
+// prompt to stderr, so an MFA prompt never corrupts structured logs on
+// stdout. It is only reached when the assumed role requires MFA.
+func stderrTokenProvider() (string, error) {
+	fmt.Fprint(os.Stderr, "Assume role MFA token code: ")
+	var v string
+	_, err := fmt.Scanln(&v)
+	return v, err
 }
 
 func newSDKClient(api elbv2API) *sdkClient {

@@ -40,6 +40,13 @@ type Config struct {
 	VPCID string
 	// SubnetIDs are the private subnets the NLB is placed across.
 	SubnetIDs []string
+	// AssumeRoleARN is an IAM role in the data-plane account to assume for
+	// fleet NLB operations. Empty keeps the default credential chain, which
+	// is what single-account deployments use.
+	AssumeRoleARN string `json:"assumeRoleARN,omitempty"`
+	// ExternalID is the External ID the assumed role's trust policy may
+	// require. It is ignored unless AssumeRoleARN is set.
+	ExternalID string `json:"externalID,omitempty"`
 }
 
 // Configured reports whether every flag the provider needs was set.

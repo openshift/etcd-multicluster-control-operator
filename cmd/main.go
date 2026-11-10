@@ -76,6 +76,7 @@ func main() {
 	var maxMembersPerNode int
 	var watchNamespace string
 	var awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets string
+	var awsNLBAssumeRoleARN, awsNLBExternalID string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -114,6 +115,13 @@ func main() {
 		"VPC ID the fleet NLB lives in — a member VPC, never only the management cluster's (ADR-0010).")
 	flag.StringVar(&awsNLBSubnets, "aws-nlb-subnets", "",
 		"Comma-separated private subnet IDs the fleet NLB is placed across.")
+	flag.StringVar(&awsNLBAssumeRoleARN, "aws-nlb-assume-role-arn", "",
+		"IAM role ARN to assume for fleet NLB operations when the NLB lives in a "+
+			"different AWS account than the management cluster. Empty keeps the default "+
+			"credential chain (IRSA, environment or shared profile).")
+	flag.StringVar(&awsNLBExternalID, "aws-nlb-external-id", "",
+		"External ID the assumed role's trust policy requires. Ignored unless "+
+			"--aws-nlb-assume-role-arn is set.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -137,7 +145,7 @@ func main() {
 	// The aws-nlb endpoint provider is opt-in: its client is built only
 	// when every flag is present, so a kind or external-VIP deployment
 	// never touches AWS (ADR-0031).
-	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets)
+	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets, awsNLBAssumeRoleARN, awsNLBExternalID)
 	var nlbClient awsnlb.Client
 	if awsnlbCfg != nil && awsnlbCfg.Configured() {
 		client, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
@@ -294,8 +302,8 @@ func main() {
 // flags. No flag set means the provider is absent (nil), so quorums using
 // provider aws-nlb report ProviderNotConfigured. A partial set still
 // yields a Config so the startup log can report exactly what is missing.
-func awsnlbConfig(region, name, vpcID, subnets string) *awsnlb.Config {
-	if region == "" && name == "" && vpcID == "" && subnets == "" {
+func awsnlbConfig(region, name, vpcID, subnets, assumeRoleARN, externalID string) *awsnlb.Config {
+	if region == "" && name == "" && vpcID == "" && subnets == "" && assumeRoleARN == "" && externalID == "" {
 		return nil
 	}
 	var ids []string
@@ -304,7 +312,14 @@ func awsnlbConfig(region, name, vpcID, subnets string) *awsnlb.Config {
 			ids = append(ids, s)
 		}
 	}
-	return &awsnlb.Config{Region: region, LoadBalancerName: name, VPCID: vpcID, SubnetIDs: ids}
+	return &awsnlb.Config{
+		Region:           region,
+		LoadBalancerName: name,
+		VPCID:            vpcID,
+		SubnetIDs:        ids,
+		AssumeRoleARN:    assumeRoleARN,
+		ExternalID:       externalID,
+	}
 }
 
 func cacheOptions(namespace string) cache.Options {

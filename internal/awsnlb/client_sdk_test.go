@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awscredentials "github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	elbv2types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
 )
@@ -154,6 +156,49 @@ func tagMap(tags []elbv2types.Tag) map[string]string {
 
 func testConfig() Config {
 	return Config{Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-123", SubnetIDs: []string{"subnet-a", "subnet-b"}}
+}
+
+func TestCredentialsFor(t *testing.T) {
+	static := awscredentials.NewStaticCredentialsProvider("AKID", "SECRET", "")
+	awsCfg := aws.Config{Credentials: &static}
+
+	t.Run("no assume-role ARN keeps the default chain", func(t *testing.T) {
+		if got := credentialsFor(awsCfg, testConfig()); got != &static {
+			t.Fatalf("credentialsFor = %T, want the default chain provider unchanged", got)
+		}
+	})
+
+	t.Run("assume-role ARN wraps the default chain", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		if _, ok := credentialsFor(awsCfg, cfg).(*aws.CredentialsCache); !ok {
+			t.Fatalf("credentialsFor = %T, want *aws.CredentialsCache", credentialsFor(awsCfg, cfg))
+		}
+	})
+
+	t.Run("external ID is passed to the assume-role provider", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		cfg.ExternalID = "eqo-42"
+		var opts stscreds.AssumeRoleOptions
+		assumeRoleOptions(cfg)(&opts)
+		if aws.ToString(opts.ExternalID) != "eqo-42" {
+			t.Fatalf("ExternalID = %q, want eqo-42", aws.ToString(opts.ExternalID))
+		}
+		if opts.TokenProvider == nil {
+			t.Fatal("TokenProvider must be set for MFA-protected roles")
+		}
+	})
+
+	t.Run("no external ID leaves it unset", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		var opts stscreds.AssumeRoleOptions
+		assumeRoleOptions(cfg)(&opts)
+		if opts.ExternalID != nil {
+			t.Fatalf("ExternalID = %q, want nil", aws.ToString(opts.ExternalID))
+		}
+	})
 }
 
 func TestSDKEnsureLoadBalancerCreatesInternalNetworkLB(t *testing.T) {
