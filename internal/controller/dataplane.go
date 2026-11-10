@@ -38,17 +38,36 @@ import (
 
 // Member placement facts resolved from a data plane (ADR-0013: node-IP
 // addressing; the node is an ordinary Ready worker, see selectNode).
+// ClientNodePort and PeerNodePort are read back from the Member's status:
+// the plane's API server assigns them to the member's Service, and they
+// are the ports in the member's advertised URLs. Both are zero until the
+// member operator has created that Service (ADR-0030).
 type memberPlacement struct {
-	Quorum    string
-	DataPlane string
-	NodeName  string
-	NodeIP    string
+	Quorum         string
+	DataPlane      string
+	NodeName       string
+	NodeIP         string
+	ClientNodePort int32
+	PeerNodePort   int32
 }
 
-const (
-	memberClientPort = 12379
-	memberPeerPort   = 12380
-)
+// bootstrapPeerList renders the founding members' initial cluster once
+// every placement has published its peer NodePort. Until then it returns
+// (nil, false) and the control operator withholds spec.initialCluster so
+// no member starts against an incomplete member list (ADR-0030).
+func bootstrapPeerList(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) ([]memberv1alpha1.MemberPeer, bool) {
+	peers := make([]memberv1alpha1.MemberPeer, 0, len(placements))
+	for _, p := range placements {
+		if p.PeerNodePort == 0 {
+			return nil, false
+		}
+		peers = append(peers, memberv1alpha1.MemberPeer{
+			Name:    memberName(q.Name, p.DataPlane),
+			PeerURL: memberPeerURL(p),
+		})
+	}
+	return peers, true
+}
 
 // rememberDataplanes persists every data plane the quorum has used:
 // shrunk-away planes leave spec, but their cleanup (member removal,
@@ -87,6 +106,9 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 	known := append([]etcdclusterv1alpha1.KnownMember{}, q.Status.KnownMembers...)
 	changed := false
 	for _, p := range placements {
+		if p.PeerNodePort == 0 {
+			continue // the Service has not published its NodePort yet
+		}
 		km := etcdclusterv1alpha1.KnownMember{
 			MemberName: memberName(p.Quorum, p.DataPlane),
 			DataPlane:  p.DataPlane,
@@ -166,9 +188,10 @@ func memberPodStatus(qm *memberv1alpha1.Member) string {
 	return "Unknown"
 }
 
-// memberPeerURL is the member's advertised peer URL (ADR-0013).
+// memberPeerURL is the member's advertised peer URL: the node IP and the
+// peer NodePort the plane's API server assigned to its Service (ADR-0030).
 func memberPeerURL(p memberPlacement) string {
-	return fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort)
+	return fmt.Sprintf("https://%s:%d", p.NodeIP, p.PeerNodePort)
 }
 
 // dataplaneCache caches per-data-plane clients built from kubeconfig
@@ -220,7 +243,10 @@ func operatorNamespace() string {
 
 // dpClient returns a cached client for the data plane, rebuilding it when
 // the kubeconfig Secret changed (or the Dataplane now points elsewhere).
-func (c *dataplaneCache) dpClient(ctx context.Context, local client.Client,
+// local must be a reader that can see the Secret's namespace even when
+// the controller's cache is namespace-scoped (--watch-namespace): callers
+// pass the uncached API reader.
+func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
 	ref := dp.Spec.KubeconfigSecret
 	key := ref.Key
@@ -269,7 +295,7 @@ func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
 		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
 	}
-	return r.dataplane.dpClient(ctx, r.Client, &dp)
+	return r.dataplane.dpClient(ctx, r.freshReader(), &dp)
 }
 
 // nodeReady reports whether the node's Ready condition is True and it is
@@ -289,13 +315,17 @@ func nodeReady(n *corev1.Node) bool {
 // selectNode picks the node a member runs on from a data plane's nodes.
 // Placement is sticky: the node IP is the member's peer identity, so the
 // member's current node is kept for as long as it stays Ready (even if
-// cordoned — a cordon does not move a running pod). Otherwise any Ready,
-// schedulable node qualifies (the lowest name, for determinism); members
-// run on ordinary workers, not control-plane nodes.
-func selectNode(nodes []corev1.Node, current string) (*corev1.Node, error) {
+// cordoned — a cordon does not move a running pod), regardless of
+// density. Otherwise the least-occupied Ready, schedulable node wins
+// (tie-break: lowest name, for determinism); etcd is fsync-sensitive, so
+// spreading members across nodes is a correctness constraint, not just
+// etiquette (ADR-0030). maxPerNode caps members per node (0 = uncapped);
+// a node at the cap is not a candidate.
+func selectNode(nodes []corev1.Node, current, plane string, density map[string]int, maxPerNode int) (*corev1.Node, error) {
 	sorted := append([]corev1.Node{}, nodes...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	var pick *corev1.Node
+	schedulable := false
 	for i := range sorted {
 		n := &sorted[i]
 		if !nodeReady(n) {
@@ -304,34 +334,46 @@ func selectNode(nodes []corev1.Node, current string) (*corev1.Node, error) {
 		if current != "" && n.Name == current {
 			return n, nil
 		}
-		if pick == nil && !n.Spec.Unschedulable {
+		if n.Spec.Unschedulable {
+			continue
+		}
+		schedulable = true
+		if maxPerNode > 0 && density[n.Name] >= maxPerNode {
+			continue
+		}
+		if pick == nil || density[n.Name] < density[pick.Name] {
 			pick = n
 		}
 	}
 	if pick == nil {
+		if schedulable && maxPerNode > 0 {
+			return nil, fmt.Errorf("all nodes on %s at member density cap (%d)", plane, maxPerNode)
+		}
 		return nil, fmt.Errorf("no Ready schedulable node")
 	}
 	return pick, nil
 }
 
-// currentMemberNode returns the node a data plane's Member currently
-// names, or "" when there is none yet (the Member, or its CRD, is absent).
-func currentMemberNode(ctx context.Context, remote client.Client, quorum, member string) (string, error) {
+// currentMember returns the data plane's Member, or nil when there is
+// none yet (the Member, or its CRD, is absent). It carries the node the
+// member is pinned to and the NodePorts its Service was assigned.
+func currentMember(ctx context.Context, remote client.Client, quorum, member string) (*memberv1alpha1.Member, error) {
 	var m memberv1alpha1.Member
 	err := remote.Get(ctx, client.ObjectKey{Namespace: quorum, Name: member}, &m)
 	switch {
 	case err == nil:
-		return m.Spec.NodeName, nil
+		return &m, nil
 	case apierrors.IsNotFound(err) || meta.IsNoMatchError(err):
-		return "", nil
+		return nil, nil
 	default:
-		return "", err
+		return nil, err
 	}
 }
 
 // resolvePlacements builds the client for every data plane and resolves
 // the member's node (name + internal IPv4) — the node the member pod pins
-// to and whose IP is the advertised address (ADR-0016).
+// to and whose IP is the advertised address (ADR-0016) — plus the
+// NodePorts the member's Service was assigned, read back from its status.
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
 	placements := make([]memberPlacement, 0, len(q.Spec.Dataplanes))
 	for _, dp := range q.Spec.Dataplanes {
@@ -343,11 +385,26 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if err := remote.List(ctx, &nodes); err != nil {
 			return nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 		}
-		current, err := currentMemberNode(ctx, remote, q.Name, memberName(q.Name, dp.Name))
+		// Occupancy of every node on this plane, across all quorums: the
+		// same allocator serves every hub, so density is a plane-wide
+		// fact, not a per-quorum one (ADR-0030).
+		var members memberv1alpha1.MemberList
+		if err := remote.List(ctx, &members, client.InNamespace(metav1.NamespaceAll)); err != nil {
+			return nil, fmt.Errorf("listing Members on %s: %w", dp.Name, err)
+		}
+		density := map[string]int{}
+		for i := range members.Items {
+			density[members.Items[i].Spec.NodeName]++
+		}
+		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, dp.Name))
 		if err != nil {
 			return nil, fmt.Errorf("reading Member on %s: %w", dp.Name, err)
 		}
-		node, err := selectNode(nodes.Items, current)
+		nodeName := ""
+		if current != nil {
+			nodeName = current.Spec.NodeName
+		}
+		node, err := selectNode(nodes.Items, nodeName, dp.Name, density, r.MaxMembersPerNode)
 		if err != nil {
 			return nil, fmt.Errorf("placing member on %s: %w", dp.Name, err)
 		}
@@ -360,9 +417,14 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if ip == "" {
 			return nil, fmt.Errorf("node %s on %s has no internal IP", node.Name, dp.Name)
 		}
-		placements = append(placements, memberPlacement{
+		p := memberPlacement{
 			Quorum: q.Name, DataPlane: dp.Name, NodeName: node.Name, NodeIP: ip,
-		})
+		}
+		if current != nil {
+			p.ClientNodePort = current.Status.ClientNodePort
+			p.PeerNodePort = current.Status.PeerNodePort
+		}
+		placements = append(placements, p)
 	}
 	return placements, nil
 }

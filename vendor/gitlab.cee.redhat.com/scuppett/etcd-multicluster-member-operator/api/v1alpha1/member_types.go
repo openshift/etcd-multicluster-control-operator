@@ -86,34 +86,40 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=45
 	AdvertisedAddress string `json:"advertisedAddress,omitempty"`
 
-	// clientPort is the etcd client port on the node. When omitted, the
-	// default is 12379, which is part of the API contract. The value must
-	// be between 1024 and 65535, inclusive.
+	// clientPort is the etcd client port inside the member pod. When
+	// omitted, the default is 2379, which is part of the API contract.
+	// The value must be between 1024 and 65535, inclusive.
 	//
 	// + ---
 	//
-	// The non-standard value avoids kind control-plane nodes' own etcd,
-	// which binds 2379 and 2380.
+	// The member runs in the pod network, so its listeners cannot collide
+	// with a node's own etcd. The port the member advertises is the
+	// NodePort the plane's API server assigns to its client Service,
+	// published in status.clientNodePort; see ADR-0030 in the design
+	// repository.
 	//
 	// +optional
 	// +kubebuilder:validation:Minimum=1024
 	// +kubebuilder:validation:Maximum=65535
-	// +default=12379
+	// +default=2379
 	ClientPort int32 `json:"clientPort,omitempty"`
 
-	// peerPort is the etcd peer port on the node. When omitted, the
-	// default is 12380, which is part of the API contract. The value must
-	// be between 1024 and 65535, inclusive.
+	// peerPort is the etcd peer port inside the member pod. When omitted,
+	// the default is 2380, which is part of the API contract. The value
+	// must be between 1024 and 65535, inclusive.
 	//
 	// + ---
 	//
-	// The non-standard value avoids kind control-plane nodes' own etcd,
-	// which binds 2379 and 2380.
+	// The member runs in the pod network, so its listeners cannot collide
+	// with a node's own etcd. The port the member advertises is the
+	// NodePort the plane's API server assigns to its peer Service,
+	// published in status.peerNodePort; see ADR-0030 in the design
+	// repository.
 	//
 	// +optional
 	// +kubebuilder:validation:Minimum=1024
 	// +kubebuilder:validation:Maximum=65535
-	// +default=12380
+	// +default=2380
 	PeerPort int32 `json:"peerPort,omitempty"`
 
 	// initialClusterToken is the etcd bootstrap token, by convention the
@@ -142,7 +148,10 @@ type MemberSpec struct {
 	// founding members the full static list, for joining members the
 	// current voters plus themselves — at most four entries, since a
 	// joiner starts against every voter of a three-member quorum plus
-	// itself. It must contain at least one entry.
+	// itself. When omitted, the member has not been given its bootstrap
+	// configuration yet and must not start; the control operator withholds
+	// it until every member of the quorum has published its assigned
+	// NodePorts. When present it must contain at least one entry.
 	//
 	// + ---
 	//
@@ -150,7 +159,7 @@ type MemberSpec struct {
 	// restarts are safe and this field is immutable in effect. See
 	// ADR-0017 and ADR-0019 in the design repository.
 	//
-	// +required
+	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=4
 	// +listType=atomic
@@ -260,6 +269,28 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
+
+	// clientNodePort is the NodePort the plane's API server assigned to
+	// this member's client Service port. It is assigned once at Service
+	// creation and is stable for the life of the Service; it is the port
+	// in the member's advertised client URL. The value must be between 1
+	// and 65535, inclusive.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	ClientNodePort int32 `json:"clientNodePort,omitempty"`
+
+	// peerNodePort is the NodePort the plane's API server assigned to
+	// this member's peer Service port. It is assigned once at Service
+	// creation and is stable for the life of the Service; it is the port
+	// in the member's advertised peer URL. The value must be between 1
+	// and 65535, inclusive.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	PeerNodePort int32 `json:"peerNodePort,omitempty"`
 }
 
 // +kubebuilder:object:root=true

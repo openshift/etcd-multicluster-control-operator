@@ -57,6 +57,10 @@ const (
 // on the plane (ADR-0027).
 type DataplaneReconciler struct {
 	client.Client
+	// APIReader bypasses the informer cache for kubeconfig Secret reads:
+	// with --watch-namespace the cache is scoped to the hub's namespace,
+	// but the Dataplane's kubeconfig Secret may live elsewhere.
+	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
@@ -238,7 +242,7 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 // probe checks that the Dataplane's kubeconfig resolves and its API
 // answers with a Ready schedulable node — what member placement needs.
 func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) error {
-	remote, err := r.dataplane.dpClient(ctx, r.Client, dp)
+	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	if err != nil {
 		return err
 	}
@@ -248,7 +252,7 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 	if err := remote.List(cctx, &nodes); err != nil {
 		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
 	}
-	if _, err := selectNode(nodes.Items, ""); err != nil {
+	if _, err := selectNode(nodes.Items, "", dp.Name, nil, 0); err != nil {
 		return fmt.Errorf("%s on %s", err, dp.Name)
 	}
 	return nil
@@ -271,7 +275,7 @@ func (r *DataplaneReconciler) projectionResidue(ctx context.Context, dp *etcdclu
 		}
 		if remote == nil {
 			var err error
-			if remote, err = r.dataplane.dpClient(ctx, r.Client, dp); err != nil {
+			if remote, err = r.dataplane.dpClient(ctx, r.freshReader(), dp); err != nil {
 				return nil, err
 			}
 		}
@@ -425,10 +429,23 @@ func clusterToDataplanes(_ context.Context, obj client.Object) []reconcile.Reque
 	return reqs
 }
 
+// freshReader returns the uncached API reader when the manager provided
+// one, so kubeconfig Secrets are visible even under a namespace-scoped
+// cache.
+func (r *DataplaneReconciler) freshReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *DataplaneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("dataplane-controller")
+	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache()

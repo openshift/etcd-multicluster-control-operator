@@ -41,18 +41,19 @@ const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash
 // copies of the issued PKI Secrets, and the projected Member CR
 // (ADR-0014). Idempotent: spec drift updates the CR, which the member
 // operator resolves by restart-in-place.
+//
+// The founding member list needs every member's advertised peer NodePort,
+// which only exists once that member's Service has been created. On the
+// first pass the Members are projected with no initialCluster at all (the
+// member operator creates the Services and publishes the ports but starts
+// no pods); the caller requeues, reads the ports back, and the next pass
+// projects the complete list. ready is false until that is possible.
 func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error {
+	placements []memberPlacement) (ready bool, err error) {
 
 	// The founding member list, identical on every member (ADR-0017):
 	// a fresh quorum bootstraps statically, whatever its size.
-	initialCluster := make([]memberv1alpha1.MemberPeer, 0, len(placements))
-	for _, p := range placements {
-		initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
-			Name:    memberName(q.Name, p.DataPlane),
-			PeerURL: fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
-		})
-	}
+	initialCluster, ready := bootstrapPeerList(q, placements)
 
 	for _, dp := range q.Spec.Dataplanes {
 		var placement memberPlacement
@@ -63,10 +64,10 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 			}
 		}
 		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false); err != nil {
-			return err
+			return ready, err
 		}
 	}
-	return nil
+	return ready, nil
 }
 
 // projectMember ensures one data plane's namespace, copied PKI Secrets,
@@ -120,8 +121,6 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 			Image:               q.Spec.Image,
 			NodeName:            placement.NodeName,
 			AdvertisedAddress:   placement.NodeIP,
-			ClientPort:          memberClientPort,
-			PeerPort:            memberPeerPort,
 			DataDir:             memberv1alpha1.DefaultDataDir(q.Name, member),
 			InitialClusterToken: q.Name,
 			InitialClusterState: clusterState,
@@ -146,12 +145,7 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 	// Immutable-after-creation fields keep their live values — except
 	// the bootstrap flags of a joining member, which must match the live
 	// member set (see the comment on refreshInitial).
-	desired.Spec.Image = existing.Spec.Image
-	if !refreshInitial {
-		desired.Spec.InitialCluster = existing.Spec.InitialCluster
-		desired.Spec.InitialClusterState = existing.Spec.InitialClusterState
-	}
-	desired.Spec.DataDir = existing.Spec.DataDir
+	desired.Spec = mergeMemberSpec(desired.Spec, existing.Spec, refreshInitial)
 	if !equality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		existing.Spec = desired.Spec
 		if err := remote.Update(ctx, &existing); err != nil {
@@ -159,6 +153,23 @@ func (r *EtcdClusterReconciler) projectMember(ctx context.Context, q *etcdcluste
 		}
 	}
 	return nil
+}
+
+// mergeMemberSpec applies the immutable-after-creation rules to an
+// existing Member: the image and data dir are taken from the live object
+// (a blanket image update would restart every member at once; image
+// changes roll via rollUpdate), and the bootstrap flags are preserved
+// only when they were already projected. An empty initialCluster means
+// the Member was projected before its NodePorts were known; the completed
+// list must then be written, or the member would wait forever (ADR-0030).
+func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial bool) memberv1alpha1.MemberSpec {
+	desired.Image = existing.Image
+	if !refreshInitial && len(existing.InitialCluster) > 0 {
+		desired.InitialCluster = existing.InitialCluster
+		desired.InitialClusterState = existing.InitialClusterState
+	}
+	desired.DataDir = existing.DataDir
+	return desired
 }
 
 // copySecret upserts a subset of a source Secret's data on a remote

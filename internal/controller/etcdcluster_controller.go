@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -62,6 +63,12 @@ type EtcdClusterReconciler struct {
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
+
+	// MaxMembersPerNode caps how many member pods may share one node
+	// (0 = uncapped). etcd is fsync-sensitive, so density is a
+	// correctness constraint in production; the kind harness (one node
+	// per plane) runs uncapped (ADR-0030).
+	MaxMembersPerNode int
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
@@ -97,6 +104,21 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		r.record(&quorum, "Warning", "InvalidSpec", err.Error())
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
 		return ctrl.Result{}, nil // terminal until the spec changes
+	}
+
+	// Endpoint uniqueness: a second quorum on the same VIP host:port
+	// would share a listener with the first. The older object keeps it;
+	// the newer reports the conflict and does no member work (ADR-0030).
+	if other, err := r.endpointPortConflict(ctx, &quorum); err != nil {
+		log.Error(err, "Failed to check endpoint port uniqueness")
+		return ctrl.Result{}, err
+	} else if other != nil {
+		msg := fmt.Sprintf("endpoint %s is already declared by %s/%s",
+			endpointURL(quorum.Spec.Endpoint), other.Namespace, other.Name)
+		r.record(&quorum, "Warning", "PortConflict", msg)
+		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionEndpointReady,
+			metav1.ConditionFalse, "PortConflict", msg)
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 
 	if err := r.ensureFinalizer(ctx, &quorum); err != nil {
@@ -145,6 +167,11 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			fmt.Sprintf("aligning membership with spec: %d to add, %d to remove, %d learners to promote",
 				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
 		if err := r.reconcileMembership(ctx, &quorum, placements); err != nil {
+			if errors.Is(err, errAwaitingMemberPorts) {
+				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingNodePorts",
+					"Waiting for a joining member's Service to publish its peer NodePort")
+				return ctrl.Result{RequeueAfter: requeuePKI}, nil
+			}
 			log.Error(err, "Membership change failed")
 			setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "MembershipError", err.Error())
 			return ctrl.Result{}, err
@@ -154,11 +181,19 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
-	// CR on every data plane (ADR-0014).
-	if err := r.projectMembers(ctx, &quorum, placements); err != nil {
+	// CR on every data plane (ADR-0014). The bootstrap flags are only
+	// projected once every member has published the NodePorts its
+	// Service was assigned (ADR-0030); until then the members wait.
+	ready, err = r.projectMembers(ctx, &quorum, placements)
+	if err != nil {
 		log.Error(err, "Failed to project members to data planes")
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "ProjectionFailed", err.Error())
 		return ctrl.Result{}, err
+	}
+	if !ready {
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingNodePorts",
+			"Waiting for every member's Service to publish its assigned peer NodePort")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 
 	// Build status: members, endpoints, client secret, pod phases.
@@ -173,8 +208,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			Name:              memberName(quorum.Name, p.DataPlane),
 			DataPlane:         p.DataPlane,
 			AdvertisedAddress: p.NodeIP,
-			PeerEndpoint:      fmt.Sprintf("https://%s:%d", p.NodeIP, memberPeerPort),
-			ClientEndpoint:    fmt.Sprintf("https://%s:%d", p.NodeIP, memberClientPort),
+			PeerEndpoint:      memberPeerURL(p),
+			ClientEndpoint:    memberEndpoint(p),
 		}
 		if remote, err := r.dataplaneClient(ctx, p.DataPlane); err == nil {
 			var qm memberv1alpha1.Member

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -37,6 +38,11 @@ const (
 	scaleGateTimeout  = 180 * time.Second // per member
 	scaleGateInterval = 5 * time.Second
 )
+
+// errAwaitingMemberPorts means a joining member has been projected but
+// its Service has not published the peer NodePort the learner must
+// advertise yet. The caller requeues instead of treating it as a failure.
+var errAwaitingMemberPorts = errors.New("waiting for the joining member's Service to publish its peer NodePort")
 
 // membershipDrift is the difference between live etcd membership and the
 // expected member set (spec.dataplanes).
@@ -176,7 +182,8 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	}
 
 	// Grow (resume interrupted learners first, then new members).
-	for _, p := range placements {
+	for i := range placements {
+		p := &placements[i]
 		cctx, cancel := etcdCallCtx(ctx)
 		ml, err := cli.MemberList(cctx)
 		cancel()
@@ -217,10 +224,37 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 // (unless an interrupted run already did), project the joining member
 // (state=existing), then promote once etcd accepts it — etcd itself
 // refuses promotion until the learner has caught up.
+//
+// A new joiner has no Member or Service yet, so its advertised peer URL
+// (node IP + assigned peer NodePort) is not known when the learner would
+// otherwise be registered. The Member is therefore projected first with
+// no bootstrap flags — the member operator creates the Service and
+// publishes the port, but starts no pod — and the caller requeues until
+// the port appears (ADR-0030).
 func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli *clientv3.Client, p memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
+	cli *clientv3.Client, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
 	member := memberName(p.Quorum, p.DataPlane)
+
+	if p.PeerNodePort == 0 {
+		if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
+			nil, "existing", true); err != nil {
+			return err
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return err
+		}
+		live, err := currentMember(ctx, remote, q.Name, member)
+		if err != nil {
+			return fmt.Errorf("reading joining Member %s: %w", member, err)
+		}
+		if live == nil || live.Status.PeerNodePort == 0 {
+			return errAwaitingMemberPorts
+		}
+		p.PeerNodePort = live.Status.PeerNodePort
+		p.ClientNodePort = live.Status.ClientNodePort
+	}
 
 	// Stale data from a previous membership would make the joiner resume
 	// a dead member ID and never start (etcd ignores the --initial-*
@@ -232,12 +266,12 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 
 	if learnerID == 0 {
 		cctx, cancel := etcdCallCtx(ctx)
-		resp, err := cli.MemberAddAsLearner(cctx, []string{memberPeerURL(p)})
+		resp, err := cli.MemberAddAsLearner(cctx, []string{memberPeerURL(*p)})
 		cancel()
 		if err != nil {
 			// A crash between add and classify surfaces as a duplicate
 			// peer URL: adopt the existing learner instead of failing.
-			if existing := findLearnerByPeerURL(ml.Members, memberPeerURL(p)); existing != nil {
+			if existing := findLearnerByPeerURL(ml.Members, memberPeerURL(*p)); existing != nil {
 				learnerID = uint64(existing.ID)
 			} else {
 				return fmt.Errorf("adding learner %s: %w", member, err)
@@ -252,9 +286,9 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 	// configuration etcdctl member add prints for joiners.
 	initialCluster := voterPeers(ml.Members)
 	initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
-		Name: member, PeerURL: memberPeerURL(p),
+		Name: member, PeerURL: memberPeerURL(*p),
 	})
-	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, p,
+	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
 		initialCluster, "existing", true); err != nil {
 		return err
 	}
