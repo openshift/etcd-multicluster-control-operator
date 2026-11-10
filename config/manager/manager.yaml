@@ -63,6 +63,9 @@ spec:
         args:
           - --leader-elect
           - --health-probe-bind-address=:8081
+          # FIPS 140-3 is the build baseline (#14, ADR-0033): the operator
+          # refuses to start if the runtime mode is not active.
+          - --require-fips=true
         image: controller:latest
         name: manager
         ports:

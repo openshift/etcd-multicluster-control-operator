@@ -1,3 +1,5 @@
+//go:debug fips140=on
+
 /*
 Copyright 2026.
 
@@ -39,6 +41,7 @@ import (
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fips"
 	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -66,6 +69,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var requireFIPS bool
 	var maxMembersPerNode int
 	var watchNamespace string
 	var tlsOpts []func(*tls.Config)
@@ -88,6 +92,9 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.BoolVar(&requireFIPS, "require-fips", true,
+		"Refuse to start unless Go's FIPS 140-3 mode is active. FIPS is the "+
+			"build baseline (ADR-0033); set false only for a deliberate non-FIPS run.")
 	flag.IntVar(&maxMembersPerNode, "max-members-per-node", 2,
 		"Maximum member pods per node; 0 disables the cap.")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -100,6 +107,18 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	// FIPS is the build baseline (#14, ADR-0033). Report the mode this
+	// process actually got — GODEBUG can be supplied by the container
+	// environment, so the build configuration is not proof — and fail closed
+	// when the mode is required but inactive rather than serving traffic with
+	// non-compliant crypto.
+	setupLog.Info("FIPS 140-3 mode",
+		"enabled", fips.Enabled(), "required", requireFIPS, "module", fips.Module())
+	if err := fips.Enforce(requireFIPS); err != nil {
+		setupLog.Error(err, "refusing to start")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
