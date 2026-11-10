@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"path"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -180,6 +181,34 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=1024
 	DataDir string `json:"dataDir,omitempty"`
 
+	// volumeClaimTemplates are the PVC templates backing this member's data,
+	// copied verbatim from the Dataplane at creation time and immutable for
+	// the life of the member: storage changes roll out through member
+	// replacement, never in place. When set, the member runs on PVCs and
+	// dataDir must be empty; when omitted, the member uses the hostPath
+	// default. Exactly one claim named data is honored today; wal is
+	// reserved. The list must contain at least one and at most 2 entries,
+	// keyed by claim name.
+	//
+	// + ---
+	//
+	// Members created on a Dataplane receive these templates verbatim at
+	// creation; changing the template affects only members created after
+	// the change (ADR-0032 in the design repository).
+	//
+	// The item is a local type rather than corev1.PersistentVolumeClaim:
+	// CRD schema generation prunes the embedded ObjectMeta of an external
+	// type to an empty object, so a claim's name would not survive
+	// admission. Carrying the name as an item property keeps the list a
+	// map keyed by name, the statefulset convention.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=2
+	VolumeClaimTemplates []MemberVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
+
 	// tls references the Secrets holding the member's PKI material: the
 	// quorum CA (ca.crt) and the member serving certificate
 	// (tls.crt/tls.key), the same certificate serving the client and peer
@@ -187,6 +216,28 @@ type MemberSpec struct {
 	//
 	// +required
 	TLS MemberTLS `json:"tls,omitzero"`
+}
+
+// MemberVolumeClaimTemplate is one PVC template backing a member's data:
+// the claim's name and the claim spec, which is applied verbatim to the
+// claim the data-plane operator creates.
+type MemberVolumeClaimTemplate struct {
+	// name is the claim name. Exactly one claim named data is honored
+	// today; wal is reserved for a separate WAL volume. It must not be
+	// empty, must be a DNS label and must be at most 63 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')`,message="name must be a DNS label"
+	Name string `json:"name,omitempty"`
+
+	// spec is the persistent volume claim spec, applied verbatim to the
+	// claim the data-plane operator creates, and immutable for the life of
+	// the member.
+	//
+	// +required
+	Spec *corev1.PersistentVolumeClaimSpec `json:"spec,omitempty"`
 }
 
 // MemberPeer is one entry of the static etcd initial cluster.
