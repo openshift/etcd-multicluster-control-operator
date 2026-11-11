@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 
@@ -35,6 +36,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -106,9 +108,10 @@ func main() {
 		"Restrict the controller cache to one namespace (empty watches all). "+
 			"Multiple hubs on one management cluster use this to own disjoint quorums.")
 	flag.StringVar(&awsRegion, "aws-region", "",
-		"AWS region of the operator-owned fleet NLB. Setting the --aws-nlb-* flags "+
-			"together enables the aws-nlb endpoint provider; quorums selecting it "+
-			"without these flags report ProviderNotConfigured.")
+		"AWS region of the operator-owned fleet NLB, and the default region for "+
+			"Dataplanes using spec.sts when their own region is empty. Setting the "+
+			"--aws-nlb-* flags together enables the aws-nlb endpoint provider; quorums "+
+			"selecting it without these flags report ProviderNotConfigured.")
 	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
 		"Name of the operator-owned fleet NLB (at most 32 characters, conventionally <fleet>-vip).")
 	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
@@ -251,19 +254,30 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Fail fast when an existing Dataplane would be unreachable by design:
+	// STS auth with no region of its own and no --aws-region fallback.
+	if awsRegion == "" {
+		if err := requireDataplaneSTSRegions(context.Background(), mgr.GetAPIReader()); err != nil {
+			setupLog.Error(err, "Dataplane STS auth has no region")
+			os.Exit(1)
+		}
+	}
+
 	if err := (&controller.EtcdClusterReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		MaxMembersPerNode: maxMembersPerNode,
 		AWSNLB:            awsnlbCfg,
 		NLBClient:         nlbClient,
+		AWSRegion:         awsRegion,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
 	if err := (&controller.DataplaneReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		AWSRegion: awsRegion,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
 		os.Exit(1)
@@ -331,4 +345,26 @@ func cacheOptions(namespace string) cache.Options {
 		return cache.Options{}
 	}
 	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
+}
+
+// requireDataplaneSTSRegions fails startup when an existing Dataplane uses
+// STS auth without spec.sts.region and the operator has no --aws-region:
+// such a plane could never build a client (#18). Dataplanes that set
+// their own region, and kubeconfig-profile Dataplanes, are unaffected.
+func requireDataplaneSTSRegions(ctx context.Context, reader client.Reader) error {
+	var dataplanes etcdclusterv1alpha1.DataplaneList
+	if err := reader.List(ctx, &dataplanes); err != nil {
+		return fmt.Errorf("listing Dataplanes: %w", err)
+	}
+	var missing []string
+	for _, dp := range dataplanes.Items {
+		if dp.Spec.STS.Configured() && dp.Spec.STS.Region == "" {
+			missing = append(missing, dp.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("Dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
+		strings.Join(missing, ", "))
 }
