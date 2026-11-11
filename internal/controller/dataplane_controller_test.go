@@ -149,7 +149,7 @@ var _ = Describe("Dataplane controller", func() {
 	var r *DataplaneReconciler
 
 	BeforeEach(func() {
-		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache()}
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache("")}
 	})
 
 	AfterEach(func() {

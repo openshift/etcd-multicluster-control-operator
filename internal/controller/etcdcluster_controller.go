@@ -66,6 +66,10 @@ type EtcdClusterReconciler struct {
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
 
+	// AWSRegion is the operator's --aws-region: the fallback region for
+	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
+	AWSRegion string
+
 	// MaxMembersPerNode caps how many member pods may share one node
 	// (0 = uncapped). etcd is fsync-sensitive, so density is a
 	// correctness constraint in production; the kind harness (one node
@@ -561,7 +565,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Recorder = mgr.GetEventRecorderFor("etcdcluster-controller")
 	}
 	if r.dataplane == nil {
-		r.dataplane = newDataplaneCache()
+		r.dataplane = newDataplaneCache(r.AWSRegion)
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
