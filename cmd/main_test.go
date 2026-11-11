@@ -29,23 +29,43 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
-func TestRequireDataplaneSTSRegions(t *testing.T) {
+const (
+	testRoleARN = "arn:aws:iam::123456789012:role/eqo-dp-admin"
+	testRegion  = "us-east-2"
+)
+
+func TestRequireDataplaneSTSSettings(t *testing.T) {
 	stsWithoutRegion := &etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-region"},
 		Spec: etcdclusterv1alpha1.DataplaneSpec{
 			STS: etcdclusterv1alpha1.STSAuth{
 				ClusterName: "eqo-dp1",
-				RoleARN:     "arn:aws:iam::123456789012:role/eqo-dp-admin",
+				RoleARN:     testRoleARN,
 			},
 		},
 	}
-	stsWithRegion := &etcdclusterv1alpha1.Dataplane{
-		ObjectMeta: metav1.ObjectMeta{Name: "with-region"},
+	stsWithoutRole := &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-role"},
 		Spec: etcdclusterv1alpha1.DataplaneSpec{
 			STS: etcdclusterv1alpha1.STSAuth{
 				ClusterName: "eqo-dp2",
-				RoleARN:     "arn:aws:iam::123456789012:role/eqo-dp-admin",
-				Region:      "us-east-2",
+				Region:      testRegion,
+			},
+		},
+	}
+	stsBare := &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: "bare"},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-dp3"},
+		},
+	}
+	stsComplete := &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: "complete"},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			STS: etcdclusterv1alpha1.STSAuth{
+				ClusterName: "eqo-dp4",
+				RoleARN:     testRoleARN,
+				Region:      testRegion,
 			},
 		},
 	}
@@ -57,13 +77,39 @@ func TestRequireDataplaneSTSRegions(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		objects []*etcdclusterv1alpha1.Dataplane
-		wantErr string
+		objects   []*etcdclusterv1alpha1.Dataplane
+		awsRegion string
+		roleARN   string
+		wantErr   string
 	}{
-		"regionless sts fails":  {objects: []*etcdclusterv1alpha1.Dataplane{stsWithoutRegion}, wantErr: "no-region"},
-		"loose region succeeds": {objects: []*etcdclusterv1alpha1.Dataplane{stsWithRegion}},
-		"kubeconfig is exempt":  {objects: []*etcdclusterv1alpha1.Dataplane{kubeconfig}},
-		"nothing configured":    {},
+		"regionless sts without --aws-region fails": {
+			objects: []*etcdclusterv1alpha1.Dataplane{stsWithoutRegion}, roleARN: testRoleARN,
+			wantErr: "no-region",
+		},
+		"regionless sts with --aws-region succeeds": {
+			objects:   []*etcdclusterv1alpha1.Dataplane{stsWithoutRegion},
+			awsRegion: testRegion, roleARN: testRoleARN,
+		},
+		"roleless sts without --aws-sts-role-arn fails": {
+			objects:   []*etcdclusterv1alpha1.Dataplane{stsWithoutRole},
+			awsRegion: testRegion,
+			wantErr:   "no-role",
+		},
+		"roleless sts with --aws-sts-role-arn succeeds": {
+			objects:   []*etcdclusterv1alpha1.Dataplane{stsWithoutRole},
+			awsRegion: testRegion, roleARN: testRoleARN,
+		},
+		"bare sts names the plane": {
+			objects: []*etcdclusterv1alpha1.Dataplane{stsBare},
+			wantErr: "bare",
+		},
+		"complete sts succeeds": {
+			objects: []*etcdclusterv1alpha1.Dataplane{stsComplete},
+		},
+		"kubeconfig is exempt": {
+			objects: []*etcdclusterv1alpha1.Dataplane{kubeconfig},
+		},
+		"nothing configured": {},
 	}
 	scheme := runtime.NewScheme()
 	if err := etcdclusterv1alpha1.AddToScheme(scheme); err != nil {
@@ -75,12 +121,12 @@ func TestRequireDataplaneSTSRegions(t *testing.T) {
 			objects = append(objects, dp)
 		}
 		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-		err := requireDataplaneSTSRegions(context.Background(), reader)
+		err := requireDataplaneSTSSettings(context.Background(), reader, tc.awsRegion, tc.roleARN)
 		switch {
 		case tc.wantErr == "" && err != nil:
-			t.Errorf("%s: requireDataplaneSTSRegions() error: %v", name, err)
+			t.Errorf("%s: requireDataplaneSTSSettings() error: %v", name, err)
 		case tc.wantErr != "" && err == nil:
-			t.Errorf("%s: requireDataplaneSTSRegions() succeeded, want an error naming %s", name, tc.wantErr)
+			t.Errorf("%s: requireDataplaneSTSSettings() succeeded, want an error naming %s", name, tc.wantErr)
 		case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
 			t.Errorf("%s: error = %v, want it to name %s", name, err, tc.wantErr)
 		}

@@ -21,6 +21,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -77,7 +78,7 @@ func main() {
 	var requireFIPS bool
 	var maxMembersPerNode int
 	var watchNamespace string
-	var awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets string
+	var awsRegion, awsSTSRoleARN, awsNLBName, awsNLBVPCID, awsNLBSubnets string
 	var awsNLBAssumeRoleARN, awsNLBExternalID string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -112,6 +113,10 @@ func main() {
 			"Dataplanes using spec.sts when their own region is empty. Setting the "+
 			"--aws-nlb-* flags together enables the aws-nlb endpoint provider; quorums "+
 			"selecting it without these flags report ProviderNotConfigured.")
+	flag.StringVar(&awsSTSRoleARN, "aws-sts-role-arn", "",
+		"Full IAM role ARN the operator assumes for Dataplanes using spec.sts when "+
+			"their own spec.sts.roleARN is empty. A Dataplane's roleARN overrides this "+
+			"flag for that plane. No bare role names are resolved.")
 	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
 		"Name of the operator-owned fleet NLB (at most 32 characters, conventionally <fleet>-vip).")
 	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
@@ -255,12 +260,11 @@ func main() {
 	}
 
 	// Fail fast when an existing Dataplane would be unreachable by design:
-	// STS auth with no region of its own and no --aws-region fallback.
-	if awsRegion == "" {
-		if err := requireDataplaneSTSRegions(context.Background(), mgr.GetAPIReader()); err != nil {
-			setupLog.Error(err, "Dataplane STS auth has no region")
-			os.Exit(1)
-		}
+	// STS auth with no region or no assume-role target resolvable from its
+	// own spec or the operator flags.
+	if err := requireDataplaneSTSSettings(context.Background(), mgr.GetAPIReader(), awsRegion, awsSTSRoleARN); err != nil {
+		setupLog.Error(err, "Dataplane STS auth is incomplete")
+		os.Exit(1)
 	}
 
 	if err := (&controller.EtcdClusterReconciler{
@@ -270,14 +274,16 @@ func main() {
 		AWSNLB:            awsnlbCfg,
 		NLBClient:         nlbClient,
 		AWSRegion:         awsRegion,
+		AWSSTSRoleARN:     awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
 	if err := (&controller.DataplaneReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		AWSRegion: awsRegion,
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		AWSRegion:     awsRegion,
+		AWSSTSRoleARN: awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
 		os.Exit(1)
@@ -347,24 +353,41 @@ func cacheOptions(namespace string) cache.Options {
 	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
 }
 
-// requireDataplaneSTSRegions fails startup when an existing Dataplane uses
-// STS auth without spec.sts.region and the operator has no --aws-region:
-// such a plane could never build a client (#18). Dataplanes that set
-// their own region, and kubeconfig-profile Dataplanes, are unaffected.
-func requireDataplaneSTSRegions(ctx context.Context, reader client.Reader) error {
+// requireDataplaneSTSSettings fails startup when an existing Dataplane uses
+// STS auth but cannot build a client from its own spec and the operator
+// flags: no region (neither spec.sts.region nor --aws-region) or no role
+// (neither spec.sts.roleARN nor --aws-sts-role-arn) (#18). Dataplanes that
+// supply both themselves, and kubeconfig-profile Dataplanes, are unaffected.
+func requireDataplaneSTSSettings(ctx context.Context, reader client.Reader, awsRegion, awsSTSRoleARN string) error {
 	var dataplanes etcdclusterv1alpha1.DataplaneList
 	if err := reader.List(ctx, &dataplanes); err != nil {
 		return fmt.Errorf("listing dataplanes: %w", err)
 	}
-	var missing []string
+	var missingRegion, missingRole []string
 	for _, dp := range dataplanes.Items {
-		if dp.Spec.STS.Configured() && dp.Spec.STS.Region == "" {
-			missing = append(missing, dp.Name)
+		if !dp.Spec.STS.Configured() {
+			continue
+		}
+		if dp.Spec.STS.Region == "" && awsRegion == "" {
+			missingRegion = append(missingRegion, dp.Name)
+		}
+		if dp.Spec.STS.RoleARN == "" && awsSTSRoleARN == "" {
+			missingRole = append(missingRole, dp.Name)
 		}
 	}
-	if len(missing) == 0 {
+	var problems []string
+	if len(missingRegion) > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
+			strings.Join(missingRegion, ", ")))
+	}
+	if len(missingRole) > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"dataplanes %s use spec.sts without spec.sts.roleARN; set --aws-sts-role-arn or set roleARN on each",
+			strings.Join(missingRole, ", ")))
+	}
+	if len(problems) == 0 {
 		return nil
 	}
-	return fmt.Errorf("dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
-		strings.Join(missing, ", "))
+	return errors.New(strings.Join(problems, "; "))
 }

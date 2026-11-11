@@ -208,6 +208,10 @@ type dataplaneCache struct {
 	// awsRegion is the operator's --aws-region fallback for Dataplanes
 	// whose spec.sts.region is empty.
 	awsRegion string
+	// awsSTSRoleARN is the operator's --aws-sts-role-arn: the role the
+	// operator assumes for every sts-auth Dataplane that sets no
+	// per-plane spec.sts.roleARN override.
+	awsSTSRoleARN string
 	// buildSTS builds a client for an STS-auth Dataplane and reports the
 	// resolved API endpoint, which is part of the cache key. Tests inject
 	// a fake; nil uses the awssts package.
@@ -224,8 +228,13 @@ type cachedClient struct {
 // whose endpoint moved gets a fresh client.
 type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Client, string, error)
 
-func newDataplaneCache(awsRegion string) *dataplaneCache {
-	return &dataplaneCache{scheme: remoteScheme(), clients: map[string]cachedClient{}, awsRegion: awsRegion}
+func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
+	return &dataplaneCache{
+		scheme:        remoteScheme(),
+		clients:       map[string]cachedClient{},
+		awsRegion:     awsRegion,
+		awsSTSRoleARN: awsSTSRoleARN,
+	}
 }
 
 // remoteScheme is the API surface control needs on data planes: core
@@ -313,11 +322,13 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 }
 
 // stsClient builds (or reuses) the client for an STS-profile Dataplane.
-// The cache key names the assumed role, the cluster and the resolved
-// endpoint: changing any of them rebuilds the client, and an endpoint
-// change self-heals through the awssts endpoint cache. Building before
-// the key lookup is cheap — DescribeCluster is cached for 15 minutes in
-// awssts, so a rebuild is a local client construction.
+// The effective role is the per-plane spec.sts.roleARN when set, else the
+// operator's --aws-sts-role-arn. The cache key names that effective role,
+// the cluster and the resolved endpoint: changing any of them rebuilds the
+// client, and an endpoint change self-heals through the awssts endpoint
+// cache. Building before the key lookup is cheap — DescribeCluster is
+// cached for 15 minutes in awssts, so a rebuild is a local client
+// construction.
 func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
 	region := dp.Spec.STS.Region
 	if region == "" {
@@ -326,9 +337,16 @@ func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.
 	if region == "" {
 		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
 	}
+	roleARN := dp.Spec.STS.RoleARN
+	if roleARN == "" {
+		roleARN = c.awsSTSRoleARN
+	}
+	if roleARN == "" {
+		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
+	}
 	cfg := awssts.Config{
 		ClusterName: dp.Spec.STS.ClusterName,
-		RoleARN:     dp.Spec.STS.RoleARN,
+		RoleARN:     roleARN,
 		Region:      region,
 	}
 

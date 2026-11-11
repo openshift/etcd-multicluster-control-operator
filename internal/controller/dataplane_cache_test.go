@@ -35,6 +35,7 @@ import (
 const (
 	testRoleARN     = "arn:aws:iam::123456789012:role/eqo-dp-admin"
 	testClusterName = "eqo-dp1"
+	testEndpoint    = "https://abc.eks.amazonaws.com"
 )
 
 // fakeSTSBuilder records every build request and returns a fixed client
@@ -54,11 +55,11 @@ func (f *fakeSTSBuilder) build(_ context.Context, cfg awssts.Config) (client.Cli
 	return f.client, f.endpoint, nil
 }
 
-func stsDataplane(region string) *etcdclusterv1alpha1.Dataplane {
+func stsDataplane(region, roleARN string) *etcdclusterv1alpha1.Dataplane {
 	return &etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: "sts-plane"},
 		Spec: etcdclusterv1alpha1.DataplaneSpec{
-			STS: etcdclusterv1alpha1.STSAuth{ClusterName: testClusterName, RoleARN: testRoleARN, Region: region},
+			STS: etcdclusterv1alpha1.STSAuth{ClusterName: testClusterName, RoleARN: roleARN, Region: region},
 		},
 	}
 }
@@ -66,10 +67,10 @@ func stsDataplane(region string) *etcdclusterv1alpha1.Dataplane {
 func TestDataplaneCacheBuildsSTSClient(t *testing.T) {
 	remote := fake.NewClientBuilder().Build()
 	builder := &fakeSTSBuilder{client: remote, endpoint: "https://ABC123.gr7.us-east-2.eks.amazonaws.com"}
-	cache := newDataplaneCache("us-east-2")
+	cache := newDataplaneCache("us-east-2", "")
 	cache.buildSTS = builder.build
 
-	dp := stsDataplane("")
+	dp := stsDataplane("", testRoleARN)
 
 	got, err := cache.dpClient(context.Background(), nil, dp)
 	if err != nil {
@@ -92,11 +93,11 @@ func TestDataplaneCacheBuildsSTSClient(t *testing.T) {
 }
 
 func TestDataplaneCacheSTSRegionPrecedence(t *testing.T) {
-	builder := &fakeSTSBuilder{client: fake.NewClientBuilder().Build(), endpoint: "https://abc.eks.amazonaws.com"}
-	cache := newDataplaneCache("us-east-2")
+	builder := &fakeSTSBuilder{client: fake.NewClientBuilder().Build(), endpoint: testEndpoint}
+	cache := newDataplaneCache("us-east-2", "")
 	cache.buildSTS = builder.build
 
-	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("eu-west-1")); err != nil {
+	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("eu-west-1", testRoleARN)); err != nil {
 		t.Fatalf("dpClient() error: %v", err)
 	}
 	if got := builder.configs[0].Region; got != "eu-west-1" {
@@ -104,13 +105,69 @@ func TestDataplaneCacheSTSRegionPrecedence(t *testing.T) {
 	}
 }
 
+// TestDataplaneCacheSTSFlagRoleFallback covers the deployment-wide role:
+// when the Dataplane sets no per-plane override, the operator's
+// --aws-sts-role-arn supplies the assumed role and the cache key.
+func TestDataplaneCacheSTSFlagRoleFallback(t *testing.T) {
+	const flagRole = "arn:aws:iam::123456789012:role/eqo-fleet-dp-admin"
+	builder := &fakeSTSBuilder{client: fake.NewClientBuilder().Build(), endpoint: testEndpoint}
+	cache := newDataplaneCache("us-east-2", flagRole)
+	cache.buildSTS = builder.build
+
+	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("", "")); err != nil {
+		t.Fatalf("dpClient() error: %v", err)
+	}
+	if got := builder.configs[0].RoleARN; got != flagRole {
+		t.Errorf("roleARN = %q, want the --aws-sts-role-arn fallback %q", got, flagRole)
+	}
+	wantKey := "sts:" + flagRole + "/eqo-dp1@" + testEndpoint
+	if got := cache.clients["sts-plane"].rv; got != wantKey {
+		t.Errorf("cache key = %q, want %q (the effective role is part of identity)", got, wantKey)
+	}
+}
+
+// TestDataplaneCacheSTSSpecRoleWins covers the per-plane override: a
+// Dataplane's roleARN beats the operator flag for that plane only.
+func TestDataplaneCacheSTSSpecRoleWins(t *testing.T) {
+	const flagRole = "arn:aws:iam::123456789012:role/eqo-fleet-dp-admin"
+	builder := &fakeSTSBuilder{client: fake.NewClientBuilder().Build(), endpoint: testEndpoint}
+	cache := newDataplaneCache("us-east-2", flagRole)
+	cache.buildSTS = builder.build
+
+	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("", testRoleARN)); err != nil {
+		t.Fatalf("dpClient() error: %v", err)
+	}
+	if got := builder.configs[0].RoleARN; got != testRoleARN {
+		t.Errorf("roleARN = %q, want the spec override %q", got, testRoleARN)
+	}
+	wantKey := "sts:" + testRoleARN + "/eqo-dp1@" + testEndpoint
+	if got := cache.clients["sts-plane"].rv; got != wantKey {
+		t.Errorf("cache key = %q, want %q (the spec override is part of identity)", got, wantKey)
+	}
+}
+
+func TestDataplaneCacheSTSRequiresRole(t *testing.T) {
+	cache := newDataplaneCache("us-east-2", "")
+	cache.buildSTS = func(context.Context, awssts.Config) (client.Client, string, error) {
+		t.Fatal("builder must not run without an assume-role target")
+		return nil, "", nil
+	}
+	_, err := cache.dpClient(context.Background(), nil, stsDataplane("", ""))
+	if err == nil {
+		t.Fatal("dpClient() succeeded without a role")
+	}
+	if !strings.Contains(err.Error(), "--aws-sts-role-arn") {
+		t.Errorf("error = %v, want it to name --aws-sts-role-arn", err)
+	}
+}
+
 func TestDataplaneCacheSTSRequiresRegion(t *testing.T) {
-	cache := newDataplaneCache("")
+	cache := newDataplaneCache("", testRoleARN)
 	cache.buildSTS = func(context.Context, awssts.Config) (client.Client, string, error) {
 		t.Fatal("builder must not run without a region")
 		return nil, "", nil
 	}
-	_, err := cache.dpClient(context.Background(), nil, stsDataplane(""))
+	_, err := cache.dpClient(context.Background(), nil, stsDataplane("", testRoleARN))
 	if err == nil {
 		t.Fatal("dpClient() succeeded without a region")
 	}
@@ -121,10 +178,10 @@ func TestDataplaneCacheSTSRequiresRegion(t *testing.T) {
 
 func TestDataplaneCacheSTSBuilderError(t *testing.T) {
 	boom := errors.New("boom")
-	cache := newDataplaneCache("us-east-2")
+	cache := newDataplaneCache("us-east-2", "")
 	cache.buildSTS = (&fakeSTSBuilder{err: boom}).build
 
-	_, err := cache.dpClient(context.Background(), nil, stsDataplane(""))
+	_, err := cache.dpClient(context.Background(), nil, stsDataplane("", testRoleARN))
 	if !errors.Is(err, boom) {
 		t.Fatalf("dpClient() error = %v, want %v", err, boom)
 	}
@@ -158,7 +215,7 @@ users:
 	}
 	local := fake.NewClientBuilder().WithObjects(secret).Build()
 
-	cache := newDataplaneCache("")
+	cache := newDataplaneCache("", "")
 	cache.buildSTS = func(context.Context, awssts.Config) (client.Client, string, error) {
 		t.Fatal("the kubeconfig profile must not use the STS builder")
 		return nil, "", nil
@@ -185,7 +242,7 @@ users:
 }
 
 func TestDataplaneCacheRejectsNoAuth(t *testing.T) {
-	cache := newDataplaneCache("")
+	cache := newDataplaneCache("", "")
 	dp := &etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-auth-plane"},
 		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: "az-a"},
