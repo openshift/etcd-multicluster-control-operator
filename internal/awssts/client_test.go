@@ -35,11 +35,13 @@ import (
 	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
 )
 
+const testRegion = "us-east-2"
+
 // testAWSConfig is a static, offline SigV4 identity: presigning is a local
 // operation, so no request ever leaves the process.
 func testAWSConfig() aws.Config {
 	return aws.Config{
-		Region:      "us-east-2",
+		Region:      testRegion,
 		Credentials: credentials.NewStaticCredentialsProvider("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", ""),
 	}
 }
@@ -67,7 +69,7 @@ func (f *fakeEKS) DescribeCluster(_ context.Context, _ *eks.DescribeClusterInput
 
 func testBuilder(t *testing.T, describe eksAPI) *builder {
 	t.Helper()
-	b := newBuilder(testAWSConfig(), Config{ClusterName: "eqo-dp1", Region: "us-east-2"})
+	b := newBuilder(testAWSConfig(), Config{ClusterName: "eqo-dp1", Region: testRegion})
 	b.describe = describe
 	b.resolver = newClusterResolver(clusterInfoTTL, time.Now)
 	return b
@@ -176,10 +178,10 @@ func TestRestConfigTLS(t *testing.T) {
 	if cfg.Host != endpoint {
 		t.Errorf("Host = %q, want %q", cfg.Host, endpoint)
 	}
-	if string(cfg.TLSClientConfig.CAData) != string(caPEM) {
-		t.Errorf("CAData = %q, want the decoded CA %q", cfg.TLSClientConfig.CAData, caPEM)
+	if string(cfg.CAData) != string(caPEM) {
+		t.Errorf("CAData = %q, want the decoded CA %q", cfg.CAData, caPEM)
 	}
-	if cfg.TLSClientConfig.Insecure {
+	if cfg.Insecure {
 		t.Error("TLS must never be insecure")
 	}
 	if cfg.WrapTransport == nil {
@@ -196,7 +198,7 @@ func TestDescribeClusterCached(t *testing.T) {
 	b := testBuilder(t, fake)
 	b.resolver = newClusterResolver(clusterInfoTTL, func() time.Time { return now })
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := b.restConfig(context.Background()); err != nil {
 			t.Fatalf("restConfig() call %d error: %v", i+1, err)
 		}

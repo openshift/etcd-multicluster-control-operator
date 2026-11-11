@@ -32,7 +32,10 @@ import (
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 )
 
-const testRoleARN = "arn:aws:iam::123456789012:role/eqo-dp-admin"
+const (
+	testRoleARN     = "arn:aws:iam::123456789012:role/eqo-dp-admin"
+	testClusterName = "eqo-dp1"
+)
 
 // fakeSTSBuilder records every build request and returns a fixed client
 // and endpoint, so the STS path never touches AWS.
@@ -51,11 +54,11 @@ func (f *fakeSTSBuilder) build(_ context.Context, cfg awssts.Config) (client.Cli
 	return f.client, f.endpoint, nil
 }
 
-func stsDataplane(name, clusterName, region string) *etcdclusterv1alpha1.Dataplane {
+func stsDataplane(region string) *etcdclusterv1alpha1.Dataplane {
 	return &etcdclusterv1alpha1.Dataplane{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		ObjectMeta: metav1.ObjectMeta{Name: "sts-plane"},
 		Spec: etcdclusterv1alpha1.DataplaneSpec{
-			STS: etcdclusterv1alpha1.STSAuth{ClusterName: clusterName, RoleARN: testRoleARN, Region: region},
+			STS: etcdclusterv1alpha1.STSAuth{ClusterName: testClusterName, RoleARN: testRoleARN, Region: region},
 		},
 	}
 }
@@ -66,7 +69,7 @@ func TestDataplaneCacheBuildsSTSClient(t *testing.T) {
 	cache := newDataplaneCache("us-east-2")
 	cache.buildSTS = builder.build
 
-	dp := stsDataplane("dp1", "eqo-dp1", "")
+	dp := stsDataplane("")
 
 	got, err := cache.dpClient(context.Background(), nil, dp)
 	if err != nil {
@@ -78,12 +81,12 @@ func TestDataplaneCacheBuildsSTSClient(t *testing.T) {
 	if len(builder.configs) != 1 {
 		t.Fatalf("builder calls = %d, want 1", len(builder.configs))
 	}
-	if want := (awssts.Config{ClusterName: "eqo-dp1", RoleARN: testRoleARN, Region: "us-east-2"}); builder.configs[0] != want {
+	if want := (awssts.Config{ClusterName: testClusterName, RoleARN: testRoleARN, Region: "us-east-2"}); builder.configs[0] != want {
 		t.Errorf("builder config = %+v, want %+v (empty spec.sts.region falls back to --aws-region)", builder.configs[0], want)
 	}
 
 	wantKey := "sts:" + testRoleARN + "/eqo-dp1@https://ABC123.gr7.us-east-2.eks.amazonaws.com"
-	if got := cache.clients["dp1"].rv; got != wantKey {
+	if got := cache.clients["sts-plane"].rv; got != wantKey {
 		t.Errorf("cache key = %q, want %q", got, wantKey)
 	}
 }
@@ -93,7 +96,7 @@ func TestDataplaneCacheSTSRegionPrecedence(t *testing.T) {
 	cache := newDataplaneCache("us-east-2")
 	cache.buildSTS = builder.build
 
-	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("dp1", "eqo-dp1", "eu-west-1")); err != nil {
+	if _, err := cache.dpClient(context.Background(), nil, stsDataplane("eu-west-1")); err != nil {
 		t.Fatalf("dpClient() error: %v", err)
 	}
 	if got := builder.configs[0].Region; got != "eu-west-1" {
@@ -107,7 +110,7 @@ func TestDataplaneCacheSTSRequiresRegion(t *testing.T) {
 		t.Fatal("builder must not run without a region")
 		return nil, "", nil
 	}
-	_, err := cache.dpClient(context.Background(), nil, stsDataplane("dp1", "eqo-dp1", ""))
+	_, err := cache.dpClient(context.Background(), nil, stsDataplane(""))
 	if err == nil {
 		t.Fatal("dpClient() succeeded without a region")
 	}
@@ -121,7 +124,7 @@ func TestDataplaneCacheSTSBuilderError(t *testing.T) {
 	cache := newDataplaneCache("us-east-2")
 	cache.buildSTS = (&fakeSTSBuilder{err: boom}).build
 
-	_, err := cache.dpClient(context.Background(), nil, stsDataplane("dp1", "eqo-dp1", ""))
+	_, err := cache.dpClient(context.Background(), nil, stsDataplane(""))
 	if !errors.Is(err, boom) {
 		t.Fatalf("dpClient() error = %v, want %v", err, boom)
 	}
@@ -145,9 +148,10 @@ users:
   user:
     token: test
 `
+	const testNamespace = "test-ns"
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "dp1-kubeconfig", Namespace: "default",
+			Name: "kubeconfig-plane-kubeconfig", Namespace: testNamespace,
 			UID: types.UID("secret-uid"), ResourceVersion: "42",
 		},
 		Data: map[string][]byte{"kubeconfig": []byte(kubeconfig)},
@@ -160,9 +164,11 @@ users:
 		return nil, "", nil
 	}
 	dp := &etcdclusterv1alpha1.Dataplane{
-		ObjectMeta: metav1.ObjectMeta{Name: "dp1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeconfig-plane"},
 		Spec: etcdclusterv1alpha1.DataplaneSpec{
-			KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{Name: "dp1-kubeconfig"},
+			KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{
+				Name: "kubeconfig-plane-kubeconfig", Namespace: testNamespace,
+			},
 		},
 	}
 
@@ -173,7 +179,7 @@ users:
 	if remote == nil {
 		t.Fatal("dpClient() returned a nil client")
 	}
-	if got, want := cache.clients["dp1"].rv, "secret-uid/42"; got != want {
+	if got, want := cache.clients["kubeconfig-plane"].rv, "secret-uid/42"; got != want {
 		t.Errorf("cache key = %q, want %q (the Secret identity path is unchanged)", got, want)
 	}
 }
@@ -181,7 +187,7 @@ users:
 func TestDataplaneCacheRejectsNoAuth(t *testing.T) {
 	cache := newDataplaneCache("")
 	dp := &etcdclusterv1alpha1.Dataplane{
-		ObjectMeta: metav1.ObjectMeta{Name: "dp1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "no-auth-plane"},
 		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: "az-a"},
 	}
 	_, err := cache.dpClient(context.Background(), nil, dp)

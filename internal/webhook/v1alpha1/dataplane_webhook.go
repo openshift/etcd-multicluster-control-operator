@@ -29,6 +29,9 @@ import (
 	etcdmulticlusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
+// dataplaneGroup is the API group of the Dataplane kind.
+const dataplaneGroup = "etcd-multicluster.managed.openshift.io"
+
 // nolint:unused
 // log is for logging in this package.
 var dataplanelog = logf.Log.WithName("dataplane-resource")
@@ -103,6 +106,6 @@ func validateDataplaneAuth(dp *etcdmulticlusterv1alpha1.Dataplane) error {
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "Dataplane"},
+		schema.GroupKind{Group: dataplaneGroup, Kind: "Dataplane"},
 		dp.Name, errs)
 }

@@ -151,12 +151,12 @@ func main() {
 	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets, awsNLBAssumeRoleARN, awsNLBExternalID)
 	var nlbClient awsnlb.Client
 	if awsnlbCfg != nil && awsnlbCfg.Configured() {
-		client, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
+		nlb, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
 		if err != nil {
 			setupLog.Error(err, "Failed to build the AWS NLB client")
 			os.Exit(1)
 		}
-		nlbClient = client
+		nlbClient = nlb
 	} else if awsnlbCfg != nil {
 		setupLog.Info("aws-nlb provider is incompletely configured",
 			"region", awsRegion, "name", awsNLBName, "vpc", awsNLBVPCID, "subnets", awsNLBSubnets)
@@ -354,7 +354,7 @@ func cacheOptions(namespace string) cache.Options {
 func requireDataplaneSTSRegions(ctx context.Context, reader client.Reader) error {
 	var dataplanes etcdclusterv1alpha1.DataplaneList
 	if err := reader.List(ctx, &dataplanes); err != nil {
-		return fmt.Errorf("listing Dataplanes: %w", err)
+		return fmt.Errorf("listing dataplanes: %w", err)
 	}
 	var missing []string
 	for _, dp := range dataplanes.Items {
@@ -365,6 +365,6 @@ func requireDataplaneSTSRegions(ctx context.Context, reader client.Reader) error
 	if len(missing) == 0 {
 		return nil
 	}
-	return fmt.Errorf("Dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
+	return fmt.Errorf("dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
 		strings.Join(missing, ", "))
 }

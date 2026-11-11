@@ -270,7 +270,7 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 		return c.stsClient(ctx, dp)
 	}
 	if dp.Spec.KubeconfigSecret.Name == "" {
-		return nil, fmt.Errorf("Dataplane %s sets neither kubeconfigSecret nor sts; exactly one is required", dp.Name)
+		return nil, fmt.Errorf("dataplane %s sets neither kubeconfigSecret nor sts; exactly one is required", dp.Name)
 	}
 
 	ref := dp.Spec.KubeconfigSecret
@@ -324,7 +324,7 @@ func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.
 		region = c.awsRegion
 	}
 	if region == "" {
-		return nil, fmt.Errorf("Dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
+		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
 	}
 	cfg := awssts.Config{
 		ClusterName: dp.Spec.STS.ClusterName,
@@ -353,7 +353,7 @@ func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.
 
 // stsClientFor is the production STS builder: awssts resolves the
 // endpoint and CA and wraps the transport with short-lived EKS bearer
-// tokens, and the client speaks the remoteScheme API surface.
+// tokens, and the client uses the remoteScheme API surface.
 func (c *dataplaneCache) stsClientFor(ctx context.Context, cfg awssts.Config) (client.Client, string, error) {
 	restCfg, err := awssts.RestConfig(ctx, cfg)
 	if err != nil {
