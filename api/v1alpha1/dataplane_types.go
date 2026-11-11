@@ -39,12 +39,23 @@ const (
 )
 
 // DataplaneSpec defines the desired state of a member cluster data plane.
+//
+// +kubebuilder:validation:MinProperties=1
 type DataplaneSpec struct {
 	// kubeconfigSecret locates the data plane's kubeconfig Secret on this
-	// cluster. It is required.
+	// cluster. Exactly one of kubeconfigSecret or sts must be set;
+	// kubeconfigSecret is the kind/dev profile, sts the cloud profile.
 	//
-	// +required
+	// +optional
 	KubeconfigSecret KubeconfigSecretReference `json:"kubeconfigSecret,omitzero"`
+
+	// sts configures AWS STS assume-role access to an EKS data plane
+	// (#18, ADR-0035). Mutually exclusive with kubeconfigSecret. Auth
+	// fields are mutable: changing them rebuilds the data-plane client
+	// only; members are unaffected.
+	//
+	// +optional
+	STS STSAuth `json:"sts,omitzero"`
 
 	// failureDomain declares the failure domain (for example a cloud
 	// availability zone or an on-prem site) of this data plane. Evacuation

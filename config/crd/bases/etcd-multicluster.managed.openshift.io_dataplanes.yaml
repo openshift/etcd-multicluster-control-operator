@@ -61,6 +61,7 @@ spec:
             type: object
           spec:
             description: spec defines the desired state of Dataplane
+            minProperties: 1
             properties:
               failureDomain:
                 description: |-
@@ -76,7 +77,8 @@ spec:
               kubeconfigSecret:
                 description: |-
                   kubeconfigSecret locates the data plane's kubeconfig Secret on this
-                  cluster. It is required.
+                  cluster. Exactly one of kubeconfigSecret or sts must be set;
+                  kubeconfigSecret is the kind/dev profile, sts the cloud profile.
                 properties:
                   key:
                     default: kubeconfig
@@ -104,6 +106,45 @@ spec:
                     type: string
                 required:
                 - name
+                type: object
+              sts:
+                description: |-
+                  sts configures AWS STS assume-role access to an EKS data plane
+                  (#18, ADR-0035). Mutually exclusive with kubeconfigSecret. Auth
+                  fields are mutable: changing them rebuilds the data-plane client
+                  only; members are unaffected.
+                properties:
+                  clusterName:
+                    description: |-
+                      clusterName is the EKS cluster name of this data plane. The
+                      operator resolves its API endpoint and CA with DescribeCluster.
+                      It must not be empty.
+                    maxLength: 100
+                    minLength: 1
+                    type: string
+                  region:
+                    description: |-
+                      region is the AWS region of clusterName. When omitted, the
+                      operator's --aws-region flag supplies it. It must not be empty
+                      when the operator itself runs without --aws-region.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  roleARN:
+                    description: |-
+                      roleARN is the data-plane administration IAM role the control
+                      operator assumes before authenticating to this data plane. It is
+                      mapped to Kubernetes RBAC by an EKS access entry on clusterName.
+                      It must not be empty.
+                    maxLength: 2048
+                    minLength: 20
+                    type: string
+                    x-kubernetes-validations:
+                    - message: roleARN must be an IAM role ARN (arn:aws:iam::<account>:role/<name>)
+                      rule: self.matches('^arn:[^:]+:iam::[^:]*:role/.+$')
+                required:
+                - clusterName
+                - roleARN
                 type: object
               volumeClaimTemplates:
                 description: |-
@@ -347,8 +388,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-            required:
-            - kubeconfigSecret
             type: object
           status:
             description: status defines the observed state of Dataplane
