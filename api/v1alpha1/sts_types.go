@@ -34,9 +34,11 @@ type STSAuth struct {
 	// roleARN is the data-plane administration IAM role the control
 	// operator assumes before authenticating to this data plane. It is
 	// mapped to Kubernetes RBAC by an EKS access entry on clusterName.
-	// It must not be empty.
+	// When omitted, the operator's --aws-sts-role-arn flag supplies the
+	// role it assumes for every data plane; when set, it overrides that
+	// flag for this data plane only. It must be an IAM role ARN when set.
 	//
-	// +required
+	// +optional
 	// +kubebuilder:validation:MinLength=20
 	// +kubebuilder:validation:MaxLength=2048
 	// +kubebuilder:validation:XValidation:rule=`self.matches('^arn:[^:]+:iam::[^:]*:role/.+$')`,message="roleARN must be an IAM role ARN (arn:aws:iam::<account>:role/<name>)"

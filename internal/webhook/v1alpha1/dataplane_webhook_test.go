@@ -86,11 +86,12 @@ var _ = Describe("Dataplane Webhook", func() {
 			Expect(err).To(HaveOccurred())
 		})
 
-		It("rejects sts without roleARN", func() {
+		It("admits sts without roleARN", func() {
+			// The operator's --aws-sts-role-arn flag supplies the role when
+			// the per-plane override is absent (#18).
 			dp := dataplaneWithSTS("sts-no-role", "eqo-dp1")
 			dp.Spec.STS.RoleARN = ""
-			err := k8sClient.Create(ctx, dp)
-			Expect(err).To(HaveOccurred())
+			Expect(k8sClient.Create(ctx, dp)).To(Succeed())
 		})
 
 		It("rejects a roleARN that is not an IAM role ARN", func() {
@@ -140,16 +141,16 @@ var _ = Describe("Dataplane Webhook", func() {
 			Expect(strings.ToLower(err.Error())).To(ContainSubstring("exactly one of spec.kubeconfigsecret or spec.sts must be set"))
 		})
 
-		It("rejects sts field presence violations the webhook owns", func() {
+		It("rejects sts without clusterName but admits it without roleARN", func() {
 			_, err := validator.ValidateCreate(ctx, dataplaneWithSTS("direct-no-cluster", ""))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.sts.clusterName"))
 
+			// roleARN is an optional per-plane override of the operator flag.
 			dp := dataplaneWithSTS("direct-no-role", "eqo-dp1")
 			dp.Spec.STS.RoleARN = ""
 			_, err = validator.ValidateCreate(ctx, dp)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("spec.sts.roleARN"))
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("admits both auth profiles on update after a flip", func() {

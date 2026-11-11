@@ -75,8 +75,11 @@ func (v *DataplaneValidator) ValidateDelete(_ context.Context, obj *etcdmulticlu
 }
 
 // validateDataplaneAuth requires exactly one auth profile and, when sts is
-// the profile, both of its identifying fields (an empty field would
-// otherwise be indistinguishable from an absent sts block on the wire).
+// the profile, its cluster name (an empty field would otherwise be
+// indistinguishable from an absent sts block on the wire). The role ARN is
+// not required here: spec.sts.roleARN overrides the operator's
+// --aws-sts-role-arn flag when set, and the flag alone is a valid
+// deployment configuration (#18).
 func validateDataplaneAuth(dp *etcdmulticlusterv1alpha1.Dataplane) error {
 	path := field.NewPath("spec")
 	var errs field.ErrorList
@@ -91,15 +94,9 @@ func validateDataplaneAuth(dp *etcdmulticlusterv1alpha1.Dataplane) error {
 		errs = append(errs, field.Invalid(path, "", "exactly one of spec.kubeconfigSecret or spec.sts must be set"))
 	}
 
-	if hasSTS {
-		if dp.Spec.STS.ClusterName == "" {
-			errs = append(errs, field.Required(path.Child("sts", "clusterName"),
-				"clusterName is required when spec.sts is set"))
-		}
-		if dp.Spec.STS.RoleARN == "" {
-			errs = append(errs, field.Required(path.Child("sts", "roleARN"),
-				"roleARN is required when spec.sts is set"))
-		}
+	if hasSTS && dp.Spec.STS.ClusterName == "" {
+		errs = append(errs, field.Required(path.Child("sts", "clusterName"),
+			"clusterName is required when spec.sts is set"))
 	}
 
 	if len(errs) == 0 {
