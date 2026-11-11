@@ -94,7 +94,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		placement.NodeName = placement.DataPlane + "-node"
 		hubSecrets(q.Name, memberName(q.Name, placement.DataPlane))
 		r := &EtcdClusterReconciler{
-			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache(),
+			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache("", ""),
 		}
 		return r, q, tgbPlaneClient(), placement
 	}
@@ -113,7 +113,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
 		r := &EtcdClusterReconciler{
-			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache(),
+			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: newDataplaneCache("", ""),
 		}
 		return r, dp.Name
 	}

@@ -64,6 +64,15 @@ type DataplaneReconciler struct {
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
+
+	// AWSRegion is the operator's --aws-region: the fallback region for
+	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
+	AWSRegion string
+
+	// AWSSTSRoleARN is the operator's --aws-sts-role-arn: the role assumed
+	// for sts-auth Dataplanes that set no per-plane spec.sts.roleARN
+	// override (#18, ADR-0035).
+	AWSSTSRoleARN string
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=dataplanes,verbs=get;list;watch;update;patch
@@ -448,7 +457,7 @@ func (r *DataplaneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.APIReader = mgr.GetAPIReader()
 	}
 	if r.dataplane == nil {
-		r.dataplane = newDataplaneCache()
+		r.dataplane = newDataplaneCache(r.AWSRegion, r.AWSSTSRoleARN)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdclusterv1alpha1.Dataplane{}).

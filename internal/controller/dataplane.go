@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -194,13 +195,27 @@ func memberPeerURL(p memberPlacement) string {
 	return fmt.Sprintf("https://%s:%d", p.NodeIP, p.PeerNodePort)
 }
 
-// dataplaneCache caches per-data-plane clients built from kubeconfig
-// Secrets (ADR-0014), keyed by the Secret's resourceVersion so rotation
-// rebuilds the client.
+// dataplaneCache caches per-data-plane clients. A kubeconfig-profile
+// client (ADR-0014) is keyed by the Secret's resourceVersion so rotation
+// rebuilds it; an STS-profile client (#18, ADR-0035) is keyed by the
+// assumed role, cluster and resolved endpoint so a moved endpoint
+// rebuilds it too.
 type dataplaneCache struct {
 	mu      sync.Mutex
 	scheme  *runtime.Scheme
 	clients map[string]cachedClient
+
+	// awsRegion is the operator's --aws-region fallback for Dataplanes
+	// whose spec.sts.region is empty.
+	awsRegion string
+	// awsSTSRoleARN is the operator's --aws-sts-role-arn: the role the
+	// operator assumes for every sts-auth Dataplane that sets no
+	// per-plane spec.sts.roleARN override.
+	awsSTSRoleARN string
+	// buildSTS builds a client for an STS-auth Dataplane and reports the
+	// resolved API endpoint, which is part of the cache key. Tests inject
+	// a fake; nil uses the awssts package.
+	buildSTS stsClientBuilder
 }
 
 type cachedClient struct {
@@ -208,8 +223,18 @@ type cachedClient struct {
 	client client.Client
 }
 
-func newDataplaneCache() *dataplaneCache {
-	return &dataplaneCache{scheme: remoteScheme(), clients: map[string]cachedClient{}}
+// stsClientBuilder builds an STS-auth client and returns its resolved
+// endpoint. The endpoint participates in the cache key so a Dataplane
+// whose endpoint moved gets a fresh client.
+type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Client, string, error)
+
+func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
+	return &dataplaneCache{
+		scheme:        remoteScheme(),
+		clients:       map[string]cachedClient{},
+		awsRegion:     awsRegion,
+		awsSTSRoleARN: awsSTSRoleARN,
+	}
 }
 
 // remoteScheme is the API surface control needs on data planes: core
@@ -242,12 +267,21 @@ func operatorNamespace() string {
 }
 
 // dpClient returns a cached client for the data plane, rebuilding it when
-// the kubeconfig Secret changed (or the Dataplane now points elsewhere).
-// local must be a reader that can see the Secret's namespace even when
-// the controller's cache is namespace-scoped (--watch-namespace): callers
-// pass the uncached API reader.
+// the auth profile or its identity changed. An STS-profile Dataplane
+// (#18, ADR-0035) is built through the AWS assume-role builder; a
+// kubeconfig-profile one is untouched by that path. local must be a
+// reader that can see the Secret's namespace even when the controller's
+// cache is namespace-scoped (--watch-namespace): callers pass the
+// uncached API reader.
 func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
+	if dp.Spec.STS.Configured() {
+		return c.stsClient(ctx, dp)
+	}
+	if dp.Spec.KubeconfigSecret.Name == "" {
+		return nil, fmt.Errorf("dataplane %s sets neither kubeconfigSecret nor sts; exactly one is required", dp.Name)
+	}
+
 	ref := dp.Spec.KubeconfigSecret
 	key := ref.Key
 	if key == "" {
@@ -285,6 +319,69 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	}
 	c.clients[dp.Name] = cachedClient{rv: version, client: remote}
 	return remote, nil
+}
+
+// stsClient builds (or reuses) the client for an STS-profile Dataplane.
+// The effective role is the per-plane spec.sts.roleARN when set, else the
+// operator's --aws-sts-role-arn. The cache key names that effective role,
+// the cluster and the resolved endpoint: changing any of them rebuilds the
+// client, and an endpoint change self-heals through the awssts endpoint
+// cache. Building before the key lookup is cheap — DescribeCluster is
+// cached for 15 minutes in awssts, so a rebuild is a local client
+// construction.
+func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
+	region := dp.Spec.STS.Region
+	if region == "" {
+		region = c.awsRegion
+	}
+	if region == "" {
+		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
+	}
+	roleARN := dp.Spec.STS.RoleARN
+	if roleARN == "" {
+		roleARN = c.awsSTSRoleARN
+	}
+	if roleARN == "" {
+		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
+	}
+	cfg := awssts.Config{
+		ClusterName: dp.Spec.STS.ClusterName,
+		RoleARN:     roleARN,
+		Region:      region,
+	}
+
+	build := c.buildSTS
+	if build == nil {
+		build = c.stsClientFor
+	}
+	remote, endpoint, err := build(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("building STS client for Dataplane %s: %w", dp.Name, err)
+	}
+
+	key := fmt.Sprintf("sts:%s/%s@%s", cfg.RoleARN, cfg.ClusterName, endpoint)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.clients[dp.Name]; ok && cached.rv == key {
+		return cached.client, nil
+	}
+	c.clients[dp.Name] = cachedClient{rv: key, client: remote}
+	return remote, nil
+}
+
+// stsClientFor is the production STS builder: awssts resolves the
+// endpoint and CA and wraps the transport with short-lived EKS bearer
+// tokens, and the client uses the remoteScheme API surface.
+func (c *dataplaneCache) stsClientFor(ctx context.Context, cfg awssts.Config) (client.Client, string, error) {
+	restCfg, err := awssts.RestConfig(ctx, cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	remote, err := client.New(restCfg, client.Options{Scheme: c.scheme})
+	if err != nil {
+		return nil, "", err
+	}
+	return remote, restCfg.Host, nil
 }
 
 // dataplaneClient resolves a Dataplane by name and returns its client.

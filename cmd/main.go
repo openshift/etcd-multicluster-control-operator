@@ -21,7 +21,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 
@@ -35,6 +37,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -75,7 +78,7 @@ func main() {
 	var requireFIPS bool
 	var maxMembersPerNode int
 	var watchNamespace string
-	var awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets string
+	var awsRegion, awsSTSRoleARN, awsNLBName, awsNLBVPCID, awsNLBSubnets string
 	var awsNLBAssumeRoleARN, awsNLBExternalID string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -106,9 +109,14 @@ func main() {
 		"Restrict the controller cache to one namespace (empty watches all). "+
 			"Multiple hubs on one management cluster use this to own disjoint quorums.")
 	flag.StringVar(&awsRegion, "aws-region", "",
-		"AWS region of the operator-owned fleet NLB. Setting the --aws-nlb-* flags "+
-			"together enables the aws-nlb endpoint provider; quorums selecting it "+
-			"without these flags report ProviderNotConfigured.")
+		"AWS region of the operator-owned fleet NLB, and the default region for "+
+			"Dataplanes using spec.sts when their own region is empty. Setting the "+
+			"--aws-nlb-* flags together enables the aws-nlb endpoint provider; quorums "+
+			"selecting it without these flags report ProviderNotConfigured.")
+	flag.StringVar(&awsSTSRoleARN, "aws-sts-role-arn", "",
+		"Full IAM role ARN the operator assumes for Dataplanes using spec.sts when "+
+			"their own spec.sts.roleARN is empty. A Dataplane's roleARN overrides this "+
+			"flag for that plane. No bare role names are resolved.")
 	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
 		"Name of the operator-owned fleet NLB (at most 32 characters, conventionally <fleet>-vip).")
 	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
@@ -148,12 +156,12 @@ func main() {
 	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets, awsNLBAssumeRoleARN, awsNLBExternalID)
 	var nlbClient awsnlb.Client
 	if awsnlbCfg != nil && awsnlbCfg.Configured() {
-		client, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
+		nlb, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
 		if err != nil {
 			setupLog.Error(err, "Failed to build the AWS NLB client")
 			os.Exit(1)
 		}
-		nlbClient = client
+		nlbClient = nlb
 	} else if awsnlbCfg != nil {
 		setupLog.Info("aws-nlb provider is incompletely configured",
 			"region", awsRegion, "name", awsNLBName, "vpc", awsNLBVPCID, "subnets", awsNLBSubnets)
@@ -251,19 +259,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Fail fast when an existing Dataplane would be unreachable by design:
+	// STS auth with no region or no assume-role target resolvable from its
+	// own spec or the operator flags.
+	if err := requireDataplaneSTSSettings(context.Background(), mgr.GetAPIReader(), awsRegion, awsSTSRoleARN); err != nil {
+		setupLog.Error(err, "Dataplane STS auth is incomplete")
+		os.Exit(1)
+	}
+
 	if err := (&controller.EtcdClusterReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		MaxMembersPerNode: maxMembersPerNode,
 		AWSNLB:            awsnlbCfg,
 		NLBClient:         nlbClient,
+		AWSRegion:         awsRegion,
+		AWSSTSRoleARN:     awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
 	if err := (&controller.DataplaneReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		AWSRegion:     awsRegion,
+		AWSSTSRoleARN: awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
 		os.Exit(1)
@@ -272,6 +292,10 @@ func main() {
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
 		if err := webhookv1alpha1.SetupEtcdClusterWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "EtcdCluster")
+			os.Exit(1)
+		}
+		if err := webhookv1alpha1.SetupDataplaneWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Dataplane")
 			os.Exit(1)
 		}
 	}
@@ -327,4 +351,43 @@ func cacheOptions(namespace string) cache.Options {
 		return cache.Options{}
 	}
 	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
+}
+
+// requireDataplaneSTSSettings fails startup when an existing Dataplane uses
+// STS auth but cannot build a client from its own spec and the operator
+// flags: no region (neither spec.sts.region nor --aws-region) or no role
+// (neither spec.sts.roleARN nor --aws-sts-role-arn) (#18). Dataplanes that
+// supply both themselves, and kubeconfig-profile Dataplanes, are unaffected.
+func requireDataplaneSTSSettings(ctx context.Context, reader client.Reader, awsRegion, awsSTSRoleARN string) error {
+	var dataplanes etcdclusterv1alpha1.DataplaneList
+	if err := reader.List(ctx, &dataplanes); err != nil {
+		return fmt.Errorf("listing dataplanes: %w", err)
+	}
+	var missingRegion, missingRole []string
+	for _, dp := range dataplanes.Items {
+		if !dp.Spec.STS.Configured() {
+			continue
+		}
+		if dp.Spec.STS.Region == "" && awsRegion == "" {
+			missingRegion = append(missingRegion, dp.Name)
+		}
+		if dp.Spec.STS.RoleARN == "" && awsSTSRoleARN == "" {
+			missingRole = append(missingRole, dp.Name)
+		}
+	}
+	var problems []string
+	if len(missingRegion) > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"dataplanes %s use spec.sts without spec.sts.region; set --aws-region or set region on each",
+			strings.Join(missingRegion, ", ")))
+	}
+	if len(missingRole) > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"dataplanes %s use spec.sts without spec.sts.roleARN; set --aws-sts-role-arn or set roleARN on each",
+			strings.Join(missingRole, ", ")))
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(problems, "; "))
 }

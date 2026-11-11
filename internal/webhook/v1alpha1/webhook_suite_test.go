@@ -97,17 +97,6 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	// Dataplane fixtures the EtcdCluster references resolve against
-	// (ADR-0027): dp1..dp9 are live; dp-deleting is held by a finalizer
-	// with its deletionTimestamp set.
-	for i := 1; i <= 9; i++ {
-		Expect(k8sClient.Create(ctx, testDataplane(fmt.Sprintf("dp%d", i)))).To(Succeed())
-	}
-	deleting := testDataplane("dp-deleting")
-	deleting.Finalizers = []string{"test.example.com/hold"}
-	Expect(k8sClient.Create(ctx, deleting)).To(Succeed())
-	Expect(k8sClient.Delete(ctx, deleting)).To(Succeed())
-
 	// start webhook server using Manager.
 	webhookInstallOptions := &testEnv.WebhookInstallOptions
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -123,6 +112,9 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	err = SetupEtcdClusterWebhookWithManager(mgr)
+	Expect(err).NotTo(HaveOccurred())
+
+	err = SetupDataplaneWebhookWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
 	// +kubebuilder:scaffold:webhook
@@ -144,6 +136,18 @@ var _ = BeforeSuite(func() {
 
 		return conn.Close()
 	}).Should(Succeed())
+
+	// Dataplane fixtures the EtcdCluster references resolve against
+	// (ADR-0027): dp1..dp9 are live; dp-deleting is held by a finalizer
+	// with its deletionTimestamp set. Created after the webhook server is
+	// ready: the Dataplane webhook validates them like any other object.
+	for i := 1; i <= 9; i++ {
+		Expect(k8sClient.Create(ctx, testDataplane(fmt.Sprintf("dp%d", i)))).To(Succeed())
+	}
+	deleting := testDataplane("dp-deleting")
+	deleting.Finalizers = []string{"test.example.com/hold"}
+	Expect(k8sClient.Create(ctx, deleting)).To(Succeed())
+	Expect(k8sClient.Delete(ctx, deleting)).To(Succeed())
 })
 
 func testDataplane(name string) *etcdclusterv1alpha1.Dataplane {
