@@ -274,6 +274,10 @@ func main() {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "EtcdCluster")
 			os.Exit(1)
 		}
+		if err := webhookv1alpha1.SetupDataplaneWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Dataplane")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

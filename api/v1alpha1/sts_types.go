@@ -52,9 +52,10 @@ type STSAuth struct {
 	Region string `json:"region,omitempty"`
 }
 
-// Configured reports whether the sts block is present. clusterName is
-// required whenever the block is set, so a non-empty clusterName is the
-// presence test: the zero value is omitted from the wire form.
+// Configured reports whether the sts block is set: any non-zero field
+// means it is present. A zero value is omitted from the wire form, and
+// the CRD requires clusterName whenever the block appears, so the only
+// way to reach code with a zero STSAuth is for the block to be absent.
 func (s STSAuth) Configured() bool {
-	return s.ClusterName != ""
+	return s != STSAuth{}
 }
