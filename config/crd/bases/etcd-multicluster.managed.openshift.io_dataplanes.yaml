@@ -17,10 +17,6 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - description: Failure domain of the data plane
-      jsonPath: .spec.failureDomain
-      name: FailureDomain
-      type: string
     - description: Whether the data plane's API answers
       jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
@@ -38,7 +34,8 @@ spec:
       openAPIV3Schema:
         description: |-
           Dataplane registers a member cluster where etcd members can be placed:
-          how to reach its Kubernetes API and which failure domain it sits in.
+          how to reach its Kubernetes API. Its availability zones are observed
+          into status.zones, never declared (#8, ADR-0036).
           EtcdClusters reference Dataplanes by name; deleting a Dataplane drains
           every member off it first (ADR-0027).
         properties:
@@ -63,17 +60,6 @@ spec:
             description: spec defines the desired state of Dataplane
             minProperties: 1
             properties:
-              failureDomain:
-                description: |-
-                  failureDomain declares the failure domain (for example a cloud
-                  availability zone or an on-prem site) of this data plane. Evacuation
-                  prefers a spare data plane outside the failure domains the cluster
-                  already occupies. When omitted, the data plane declares no failure
-                  domain and placement treats it as distinct from every other. It must
-                  be at most 253 characters.
-                maxLength: 253
-                minLength: 1
-                type: string
               kubeconfigSecret:
                 description: |-
                   kubeconfigSecret locates the data plane's kubeconfig Secret on this
@@ -475,6 +461,59 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              zones:
+                description: |-
+                  zones are the availability zones this plane can place members in,
+                  reconciled from the plane's registered subnets (EKS
+                  resourcesVpcConfig.subnetIds resolved through ec2:DescribeSubnets).
+                  id is the physical zone identity (for example use2-az1), stable
+                  across AWS accounts; name is the account-local label form (for
+                  example us-east-2a) used by node selectors. Empty for planes that
+                  cannot report zones (the kubeconfig profile). The list is sorted by
+                  id and must contain at least one and at most 8 entries.
+                items:
+                  description: |-
+                    DataplaneZone is one availability zone a Dataplane can place members
+                    in. The item is a local type, never an external one, so the CRD schema
+                    stays closed.
+                  properties:
+                    id:
+                      description: |-
+                        id is the physical zone identity (for example use2-az1), stable
+                        across AWS accounts. It must not be empty and must be at most 63
+                        characters.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    name:
+                      description: |-
+                        name is the account-local zone name (for example us-east-2a), the
+                        value carried by topology.kubernetes.io/zone labels. It must not be
+                        empty and must be at most 63 characters.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    subnets:
+                      description: |-
+                        subnets are the plane's registered subnets in this zone. The list
+                        must contain at least one and at most 16 entries, each between 1 and
+                        63 characters.
+                      items:
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      maxItems: 16
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                  - id
+                  - name
+                  type: object
+                maxItems: 8
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
             type: object
         required:
         - spec

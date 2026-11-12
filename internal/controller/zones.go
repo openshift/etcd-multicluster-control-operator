@@ -1,0 +1,227 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+)
+
+// Failure domain policy enforcement (#8, ADR-0036). Under clusterZone the
+// control operator assigns every new member a distinct availability zone of
+// its plane (Member.spec.zone, immutable), re-derives it on every
+// replacement, and reports the zones the member pods actually run in.
+
+// zoneLabel is the node label carrying the availability zone name.
+const zoneLabel = corev1.LabelTopologyZone
+
+// Reasons of the PlacementVerified condition and the matching events.
+const (
+	reasonDistinctPlanes = "DistinctPlanes"
+	reasonDistinctZones  = "DistinctZones"
+	reasonPlaneCollision = "PlaneCollision"
+	reasonZoneCollision  = "ZoneCollision"
+	reasonZoneUnknown    = "ZoneUnknown"
+
+	reasonAnchorZoneMismatch = "AnchorZoneMismatch"
+	reasonNoZone             = "NoZoneAvailable"
+)
+
+// noZoneAvailableError reports that a plane cannot take a new member under
+// clusterZone: it offers no zone the cluster's other members have not taken.
+// The member is not projected: the cluster stays degraded rather than violate
+// the policy.
+type noZoneAvailableError struct {
+	plane    string
+	offered  []string // the plane's zones
+	occupied []string // zones held by the cluster's other members
+}
+
+func (e *noZoneAvailableError) Error() string {
+	why := "every zone of the plane is taken by the cluster's other members"
+	if len(e.offered) == 0 {
+		why = "the plane reports no zones"
+	}
+	return fmt.Sprintf("no availability zone available for a member on %s: %s (plane zones: [%s]; occupied: [%s])",
+		e.plane, why, strings.Join(e.offered, " "), strings.Join(e.occupied, " "))
+}
+
+// nodeZone is the availability zone name a node reports, or "".
+func nodeZone(n *corev1.Node) string { return n.Labels[zoneLabel] }
+
+// zoneNames returns the plane's zone names, sorted and de-duplicated.
+func zoneNames(zones []etcdclusterv1alpha1.DataplaneZone) []string {
+	names := make([]string, 0, len(zones))
+	for _, z := range zones {
+		if z.Name != "" {
+			names = append(names, z.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// sortedKeys returns the set's members in order.
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// chooseZone picks the zone of a new member on a plane: the plane's first
+// zone, alphabetically, that no other member of the cluster holds (occupied).
+// Zones are the plane's registered subnets' zones, so a zone with no node is
+// as eligible as one with many: the member pod is created pending in the
+// chosen zone and the plane (Karpenter on Auto Mode) provides the node. The
+// control operator never looks at nodes to decide (ADR-0036 I1). A
+// *noZoneAvailableError names the occupied zones when nothing qualifies.
+func chooseZone(plane string, planeZones []etcdclusterv1alpha1.DataplaneZone, occupied map[string]bool) (string, error) {
+	offered := zoneNames(planeZones)
+	for _, z := range offered {
+		if !occupied[z] {
+			return z, nil
+		}
+	}
+	return "", &noZoneAvailableError{plane: plane, offered: offered, occupied: sortedKeys(occupied)}
+}
+
+// observedMemberZone is the availability zone the member's pod actually
+// runs in: the zone label of the pod's node, read on the member's plane.
+// It is "" while the pod is not scheduled yet, or when the node reports no
+// zone. Errors read as unknown — the observation is advisory and
+// PlacementVerified says so.
+func observedMemberZone(ctx context.Context, remote client.Client, qm *memberv1alpha1.Member) string {
+	if qm.Status.PodName == "" {
+		return ""
+	}
+	var pod corev1.Pod
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: qm.Namespace, Name: qm.Status.PodName}, &pod); err != nil {
+		return ""
+	}
+	if pod.Spec.NodeName == "" {
+		return ""
+	}
+	var node corev1.Node
+	if err := remote.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, &node); err != nil {
+		return ""
+	}
+	return nodeZone(&node)
+}
+
+// observeZones returns the zone of the member's pod and the zone of its
+// advertised node (spec.advertisement.nodeName, whose IP is advertised) when the policy
+// cares (clusterZone), else empty: cluster does not verify zones, so it
+// spends no API calls on them. Either is "" when it cannot be observed. The
+// two are the same node by construction (ADR-0036 I3); comparing them stays
+// as a defensive check.
+func observeZones(ctx context.Context, remote client.Client, qm *memberv1alpha1.Member, policy string) (pod, anchor string) {
+	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
+		return "", ""
+	}
+	if qm.Spec.Advertisement.NodeName != "" {
+		var node corev1.Node
+		if err := remote.Get(ctx, client.ObjectKey{Name: qm.Spec.Advertisement.NodeName}, &node); err == nil {
+			anchor = nodeZone(&node)
+		}
+	}
+	return observedMemberZone(ctx, remote, qm), anchor
+}
+
+// placementVerdict is the PlacementVerified condition's content.
+type placementVerdict struct {
+	status  metav1.ConditionStatus
+	reason  string
+	message string
+}
+
+// evaluatePlacement checks the observed placement against the policy.
+// Under cluster every member must sit on a distinct Dataplane (structural
+// today, reported for symmetry). Under clusterZone additionally every
+// member's observed pod zone must be known and pairwise distinct, and equal
+// to the zone of its anchor node (anchors: member name -> zone of the node
+// whose IP the member advertises): a member advertised through another
+// zone's node is lost with that zone however healthy its own is. Definite
+// violations (collision, mismatch) outrank an unknown zone.
+func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus, anchors map[string]string) placementVerdict {
+	byPlane := map[string][]string{}
+	for _, m := range members {
+		byPlane[m.DataPlane] = append(byPlane[m.DataPlane], m.Name)
+	}
+	for _, plane := range sortedPlanes(byPlane) {
+		if names := byPlane[plane]; len(names) > 1 {
+			return placementVerdict{metav1.ConditionFalse, reasonPlaneCollision,
+				fmt.Sprintf("members %s share Dataplane %s", strings.Join(names, ", "), plane)}
+		}
+	}
+	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
+		return placementVerdict{metav1.ConditionTrue, reasonDistinctPlanes,
+			fmt.Sprintf("%d member(s) on distinct Dataplanes", len(members))}
+	}
+
+	byZone := map[string][]string{}
+	var unknown []string
+	for _, m := range members {
+		if m.Zone == "" {
+			unknown = append(unknown, m.Name)
+			continue
+		}
+		byZone[m.Zone] = append(byZone[m.Zone], m.Name)
+	}
+	for _, zone := range sortedPlanes(byZone) {
+		if names := byZone[zone]; len(names) > 1 {
+			return placementVerdict{metav1.ConditionFalse, reasonZoneCollision,
+				fmt.Sprintf("members %s run in the same zone %s", strings.Join(names, ", "), zone)}
+		}
+	}
+	for _, m := range members {
+		if a := anchors[m.Name]; a != "" && m.Zone != "" && a != m.Zone {
+			return placementVerdict{metav1.ConditionFalse, reasonAnchorZoneMismatch,
+				fmt.Sprintf("member %s runs in zone %s but advertises the address of a node in zone %s", m.Name, m.Zone, a)}
+		}
+		if anchors[m.Name] == "" && m.Zone != "" {
+			unknown = append(unknown, m.Name)
+		}
+	}
+	if len(unknown) > 0 {
+		return placementVerdict{metav1.ConditionFalse, reasonZoneUnknown,
+			fmt.Sprintf("the zone of member(s) %s (pod or advertised node) could not be observed yet", strings.Join(unknown, ", "))}
+	}
+	return placementVerdict{metav1.ConditionTrue, reasonDistinctZones,
+		fmt.Sprintf("%d member(s) in distinct zones on distinct Dataplanes", len(members))}
+}
+
+// sortedPlanes returns a map's keys in order.
+func sortedPlanes(m map[string][]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

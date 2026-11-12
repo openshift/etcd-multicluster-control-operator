@@ -25,6 +25,7 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
@@ -286,6 +287,122 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("dp-missing"))
+		})
+	})
+
+	Context("validating the failure domain policy (#8)", func() {
+		It("defaults to cluster when omitted", func() {
+			q := quorumWithImage("quorum-fd-default", validImage)
+			Expect(q.Spec.FailureDomain).To(BeEmpty())
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			var got etcdclusterv1alpha1.EtcdCluster
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &got)).To(Succeed())
+			Expect(got.Spec.FailureDomain).To(Equal(etcdclusterv1alpha1.FailureDomainCluster),
+				"the CRD defaults the omitted policy")
+		})
+
+		It("admits an explicit cluster policy on zoneless planes", func() {
+			q := quorumWithImage("quorum-fd-cluster", validImage)
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
+			_, err := validator.ValidateCreate(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("rejects an unknown policy at the CRD schema", func() {
+			q := quorumWithImage("quorum-fd-bogus", validImage)
+			q.Spec.FailureDomain = "region"
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failureDomain"))
+		})
+
+		It("rejects clusterZone when a referenced plane has no reconciled zones", func() {
+			q := quorumWithShape("quorum-fd-nozones", 3, "dpz1", "dpz2", "dp1")
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			_, err := validator.ValidateCreate(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.dataplanes[2]"))
+			Expect(err.Error()).To(ContainSubstring("dp1"))
+			Expect(err.Error()).To(ContainSubstring("no reconciled zones"))
+		})
+
+		It("admits clusterZone when every referenced plane has zones", func() {
+			q := quorumWithShape("quorum-fd-zones", 3, "dpz1", "dpz2", "dpz3")
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		})
+
+		It("rejects a clusterZone create through the API server on a zoneless plane", func() {
+			q := quorumWithShape("quorum-fd-api-nozones", 1, "dp1")
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("no reconciled zones"))
+		})
+
+		It("rejects a clusterZone replacement onto a plane without zones", func() {
+			oldObj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", "dpz3")
+			oldObj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			obj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", "dp4")
+			obj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("no reconciled zones"))
+		})
+
+		It("admits a clusterZone replacement onto a zone-hydrated spare", func() {
+			oldObj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", "dpz3")
+			oldObj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			obj = quorumWithShape("quorum-fd-swap", 3, "dpz4", "dpz2", "dpz3")
+			obj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("keeps the zone check off planes already in a clusterZone cluster", func() {
+			// A plane already listed is not re-checked: a Dataplane that
+			// loses its zones later must not wedge unrelated updates.
+			oldObj = quorumWithShape("quorum-fd-keep", 3, "dpz1", "dpz2", "dpz3")
+			oldObj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			obj = oldObj.DeepCopy()
+			obj.Spec.EtcdVersion = "3.6.17"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		DescribeTable("ValidateUpdate immutability",
+			func(oldFD, newFD string, admitted bool) {
+				oldObj.Spec.FailureDomain = oldFD
+				obj.Spec.FailureDomain = newFD
+				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("immutable"))
+				Expect(err.Error()).To(ContainSubstring(oldFD))
+				Expect(err.Error()).To(ContainSubstring(newFD))
+			},
+			Entry("admits cluster to cluster", "cluster", "cluster", true),
+			Entry("admits omitted to the explicit default", "", "cluster", true),
+			Entry("rejects cluster to clusterZone", "cluster", "clusterZone", false),
+			Entry("rejects clusterZone to cluster", "clusterZone", "cluster", false),
+			Entry("rejects omitted (cluster) to clusterZone", "", "clusterZone", false),
+		)
+
+		It("rejects flipping the policy through the API server", func() {
+			q := quorumWithShape("quorum-fd-flip", 3, "dpz1", "dpz2", "dpz3")
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("immutable"))
 		})
 	})
 

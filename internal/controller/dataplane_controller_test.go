@@ -17,6 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -27,12 +31,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 )
 
-func dpWith(name, domain string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
+// fakeZoneResolver stands in for awssts.ResolveZones.
+type fakeZoneResolver struct {
+	zones   []awssts.Zone
+	err     error
+	configs []awssts.Config
+}
+
+func (f *fakeZoneResolver) resolve(_ context.Context, cfg awssts.Config) ([]awssts.Zone, error) {
+	f.configs = append(f.configs, cfg)
+	return f.zones, f.err
+}
+
+func dpWith(name string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
 	dp := etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: domain},
 	}
 	if ready != "" {
 		dp.Status.Conditions = []metav1.Condition{{
@@ -54,57 +70,164 @@ func clusterOn(names ...string) *etcdclusterv1alpha1.EtcdCluster {
 	return c
 }
 
+// withZones sets a Dataplane's observed zone names (ids are synthetic).
+func withZones(dp etcdclusterv1alpha1.Dataplane, names ...string) etcdclusterv1alpha1.Dataplane {
+	for i, n := range names {
+		dp.Status.Zones = append(dp.Status.Zones, etcdclusterv1alpha1.DataplaneZone{
+			ID: fmt.Sprintf("use2-az%d", i+1), Name: n,
+		})
+	}
+	return dp
+}
+
+// byPlane builds a plane -> zone map from alternating arguments.
+func byPlane(kv ...string) map[string]string {
+	m := map[string]string{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		m[kv[i]] = kv[i+1]
+	}
+	return m
+}
+
+// zonedClusterOn is a clusterZone cluster whose members' observed zones are
+// given per plane (plane -> zone name; "" = not observed).
+func zonedClusterOn(zones map[string]string, planes ...string) *etcdclusterv1alpha1.EtcdCluster {
+	c := clusterOn(planes...)
+	c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+	for _, p := range planes {
+		c.Status.MemberStatuses = append(c.Status.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
+			Name: c.Name + "-" + p, DataPlane: p, Zone: zones[p],
+		})
+	}
+	return c
+}
+
 var _ = Describe("Dataplane spare selection", func() {
 	It("skips planes that are deleting, not ready, unprobed or already in the cluster", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp2", "", metav1.ConditionTrue, false),
-			dpWith("dp3", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionFalse, false),
-			dpWith("dp5", "", "", false),
-			dpWith("dp6", "", metav1.ConditionTrue, true),
-			dpWith("dp7", "", metav1.ConditionTrue, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp2", metav1.ConditionTrue, false),
+			dpWith("dp3", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionFalse, false),
+			dpWith("dp5", "", false),
+			dpWith("dp6", metav1.ConditionTrue, true),
+			dpWith("dp7", metav1.ConditionTrue, false),
 		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp7"))
+		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1").name).To(Equal("dp7"))
 	})
 
-	It("returns nothing when no plane qualifies", func() {
+	It("returns nothing, as NoSpareDataplane, when no plane qualifies", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp2", "", metav1.ConditionTrue, false),
-			dpWith("dp3", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionFalse, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp2", metav1.ConditionTrue, false),
+			dpWith("dp3", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionFalse, false),
 		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(BeEmpty())
+		got := pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")
+		Expect(got.name).To(BeEmpty())
+		Expect(got.reason).To(Equal(reasonNoSpare))
+
+		zoned := zonedClusterOn(byPlane("dp1", zoneAName, "dp2", zoneBName, "dp3", zoneCName), "dp1", "dp2", "dp3")
+		got = pickSpare(dps, zoned, "dp1")
+		Expect(got.name).To(BeEmpty())
+		Expect(got.reason).To(Equal(reasonNoSpare), "no ready spare at all is NoSpareDataplane under clusterZone too")
 	})
 
 	It("breaks ties on name", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp9", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionTrue, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp9", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionTrue, false),
 		}
-		Expect(pickSpare(dps, clusterOn("dp1"), "dp1")).To(Equal("dp4"))
+		Expect(pickSpare(dps, clusterOn("dp1"), "dp1").name).To(Equal("dp4"))
 	})
 
-	It("prefers a spare outside the failure domains the cluster keeps", func() {
-		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
-			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
-			dpWith("dp3", "zone-c", metav1.ConditionTrue, false),
-			dpWith("dp4", "zone-b", metav1.ConditionTrue, false), // shares dp2's domain
-			dpWith("dp5", "zone-a", metav1.ConditionTrue, false), // the retiree's own domain is free again
-		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp5"))
+	Context("under cluster", func() {
+		It("ignores zones entirely and ties on name", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				dpWith("dp2", metav1.ConditionTrue, false),
+				withZones(dpWith("dp5", metav1.ConditionTrue, false), zoneAName),
+				dpWith("dp4", metav1.ConditionTrue, false), // no zones: fine under cluster
+			}
+			c := zonedClusterOn(byPlane("dp1", zoneAName, "dp2", zoneAName), "dp1", "dp2")
+			c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
+			got := pickSpare(dps, c, "dp1")
+			Expect(got.name).To(Equal("dp4"))
+			Expect(got.reason).To(BeEmpty())
+		})
 	})
 
-	It("falls back to a conflicting failure domain rather than blocking", func() {
-		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
-			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
-			dpWith("dp4", "zone-b", metav1.ConditionTrue, false),
-		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2"), "dp1")).To(Equal("dp4"))
+	Context("under clusterZone", func() {
+		occupied := byPlane("dp1", zoneAName, "dp2", zoneBName, "dp3", zoneCName)
+
+		It("prefers a spare offering an unused zone over a name-earlier spare that offers none", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				// dp2 and dp3 survive in b and c; dp4 offers only b, c: no free zone.
+				withZones(dpWith("dp4", metav1.ConditionTrue, false), zoneBName, zoneCName),
+				// dp5 offers d, a free zone.
+				withZones(dpWith("dp5", metav1.ConditionTrue, false), "us-east-2d"),
+			}
+			got := pickSpare(dps, zonedClusterOn(occupied, "dp1", "dp2", "dp3"), "dp1")
+			Expect(got.name).To(Equal("dp5"))
+		})
+
+		It("counts the retiring member's zone as free", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				withZones(dpWith("dp4", metav1.ConditionTrue, false), zoneAName), // only the retiree's own zone
+			}
+			Expect(pickSpare(dps, zonedClusterOn(occupied, "dp1", "dp2", "dp3"), "dp1").name).To(Equal("dp4"))
+		})
+
+		It("blocks as NoZoneCompatibleSpare rather than ever picking a conflicting spare", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				withZones(dpWith("dp4", metav1.ConditionTrue, false), zoneBName),
+				withZones(dpWith("dp5", metav1.ConditionTrue, false), zoneBName, zoneCName),
+			}
+			got := pickSpare(dps, zonedClusterOn(occupied, "dp1", "dp2", "dp3"), "dp1")
+			Expect(got.name).To(BeEmpty(), "never a conflicting spare")
+			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
+			Expect(got.detail).To(And(
+				ContainSubstring("dp4 ("+zoneBName+")"),
+				ContainSubstring("dp5 ("+zoneBName+","+zoneCName+")"),
+				ContainSubstring("["+zoneBName+" "+zoneCName+"]"),
+			), "names the occupied zones and the rejected spares with theirs")
+		})
+
+		It("does not admit a spare without reconciled zones", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				dpWith("dp4", metav1.ConditionTrue, false), // no status.zones
+			}
+			got := pickSpare(dps, zonedClusterOn(occupied, "dp1", "dp2", "dp3"), "dp1")
+			Expect(got.name).To(BeEmpty())
+			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
+			Expect(got.detail).To(ContainSubstring("dp4 (no reconciled zones)"))
+		})
+
+		It("blocks while a surviving member's zone is unobserved", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				withZones(dpWith("dp4", metav1.ConditionTrue, false), "us-east-2d"),
+			}
+			unknown := byPlane("dp1", zoneAName, "dp2", zoneBName) // dp3 unobserved
+			got := pickSpare(dps, zonedClusterOn(unknown, "dp1", "dp2", "dp3"), "dp1")
+			Expect(got.name).To(BeEmpty())
+			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
+			Expect(got.detail).To(ContainSubstring("c-dp3"))
+		})
+
+		It("ignores the retiring member's own unobserved zone", func() {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith("dp1", metav1.ConditionTrue, true),
+				withZones(dpWith("dp4", metav1.ConditionTrue, false), zoneAName),
+			}
+			unknown := byPlane("dp2", zoneBName, "dp3", zoneCName) // dp1 (retiring) unobserved
+			Expect(pickSpare(dps, zonedClusterOn(unknown, "dp1", "dp2", "dp3"), "dp1").name).To(Equal("dp4"))
+		})
 	})
 })
 
@@ -236,6 +359,118 @@ var _ = Describe("Dataplane controller", func() {
 		return names
 	}
 
+	Context("zone hydration (#8)", func() {
+		var zones *fakeZoneResolver
+
+		newSTSDP := func() {
+			dp := &etcdclusterv1alpha1.Dataplane{
+				ObjectMeta: metav1.ObjectMeta{Name: zoneDP},
+				Spec: etcdclusterv1alpha1.DataplaneSpec{
+					STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + zoneDP, RoleARN: testRoleARN},
+				},
+			}
+			Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		}
+
+		BeforeEach(func() {
+			zones = &fakeZoneResolver{}
+			r.dataplane = newDataplaneCache("us-east-2", "")
+			r.dataplane.zonesSTS = zones.resolve
+			// The probe must not reach for AWS: the STS client build fails
+			// offline, which is the Unreachable path.
+			r.dataplane.buildSTS = (&fakeSTSBuilder{err: errors.New("offline")}).build
+		})
+
+		hydrated := func(name string) []etcdclusterv1alpha1.DataplaneZone {
+			dp, err := getDP(name)
+			Expect(err).NotTo(HaveOccurred())
+			return dp.Status.Zones
+		}
+
+		It("writes an STS plane's zones, sorted by id, with their subnets", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{
+				{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
+				{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1, subnetA2}},
+				{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+			}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(hydrated(zoneDP)).To(Equal([]etcdclusterv1alpha1.DataplaneZone{
+				{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1, subnetA2}},
+				{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+				{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
+			}))
+			Expect(zones.configs).To(HaveLen(1))
+			Expect(zones.configs[0]).To(Equal(awssts.Config{ClusterName: "eqo-" + zoneDP, RoleARN: testRoleARN, Region: testAWSRegion}))
+		})
+
+		It("keeps the previous zones and the reconcile healthy when the lookup fails", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(HaveLen(1))
+
+			zones.err = errors.New("UnauthorizedOperation: ec2:DescribeSubnets")
+			res, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred(), "a DescribeSubnets outage must not fail the reconcile")
+			Expect(res.RequeueAfter).To(Equal(requeueSteady))
+			Expect(hydrated(zoneDP)).To(Equal([]etcdclusterv1alpha1.DataplaneZone{{ID: zoneAID, Name: zoneAName}}),
+				"stale zones are kept")
+		})
+
+		It("clears the zones when the plane reports no subnets", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			zones.zones = nil
+			_, err = reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(BeEmpty())
+		})
+
+		It("follows a changed zone table", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}, {ID: zoneBID, Name: zoneBName}}
+			_, err = reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(HaveLen(2), "a subnet added in a new zone is picked up")
+		})
+
+		It("leaves a kubeconfig-profile plane without zones and never asks AWS", func() {
+			newDP("zone-kind")
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP("zone-kind")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated("zone-kind")).To(BeEmpty())
+			Expect(zones.configs).To(BeEmpty())
+		})
+
+		It("does not mark a plane NotReady because zones failed", func() {
+			// The probe result and the zone lookup are independent: the
+			// Ready condition reflects the probe alone (Unreachable here,
+			// since the client build is offline).
+			newSTSDP()
+			zones.err = errors.New("throttled")
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			dp, err := getDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Message).To(ContainSubstring("offline"))
+			Expect(ready.Message).NotTo(ContainSubstring("throttled"))
+		})
+	})
+
 	It("registers the evacuation finalizer and reports the clusters placed on a live Dataplane", func() {
 		newDP("evac-dp1")
 		newCluster("evac-c1", true, "evac-dp1")
@@ -353,6 +588,66 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(blocked.Status).To(Equal(metav1.ConditionTrue))
 		Expect(blocked.Reason).To(Equal("NoSpareDataplane"))
 		Expect(blocked.Message).To(ContainSubstring("default/evac-c1"))
+	})
+
+	It("blocks a clusterZone evacuation on NoZoneCompatibleSpare, then proceeds once a compatible zone appears (#8)", func() {
+		const retiring, keptB, keptC, spare = "zevac-dp1", "zevac-dp2", "zevac-dp3", "zevac-dp4"
+		setZones := func(name string, names ...string) {
+			dp, err := getDP(name)
+			Expect(err).NotTo(HaveOccurred())
+			dp.Status.Zones = nil
+			for i, n := range names {
+				dp.Status.Zones = append(dp.Status.Zones, etcdclusterv1alpha1.DataplaneZone{ID: fmt.Sprintf("use2-az%d", i+1), Name: n})
+			}
+			Expect(k8sClient.Status().Update(ctx, dp)).To(Succeed())
+		}
+		for _, n := range []string{retiring, keptB, keptC, spare} {
+			newDP(n)
+			_, err := reconcileDP(n)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		markReady(spare)
+		// The spare offers only a zone the surviving members hold.
+		setZones(spare, zoneBName)
+
+		const clusterName = "zevac-zc"
+		c := newCluster(clusterName, true, retiring, keptB, keptC)
+		c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone // no webhook in this suite
+		Expect(k8sClient.Update(ctx, c)).To(Succeed())
+		c.Status.Conditions[0].ObservedGeneration = c.Generation // the update bumped it; stay settled
+		for plane, zone := range byPlane(retiring, zoneAName, keptB, zoneBName, keptC, zoneCName) {
+			c.Status.MemberStatuses = append(c.Status.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
+				Name: clusterName + "-" + plane, DataPlane: plane, Zone: zone,
+			})
+		}
+		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
+
+		dp, _ := getDP(retiring)
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+		res, err := reconcileDP(retiring)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueEvacuating), "a blocked drain re-evaluates on the evacuation requeue")
+
+		By("leaving the spec alone and holding the finalizer")
+		Expect(clusterPlanes(clusterName)).To(Equal([]string{retiring, keptB, keptC}))
+		dp, err = getDP(retiring)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
+		blocked := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
+		Expect(blocked).NotTo(BeNil())
+		Expect(blocked.Status).To(Equal(metav1.ConditionTrue))
+		Expect(blocked.Reason).To(Equal(reasonNoZoneCompatibleSpare))
+		Expect(blocked.Message).To(And(ContainSubstring("default/"+clusterName), ContainSubstring(spare)))
+
+		By("proceeding on the next reconcile once the spare offers the retiring member's zone")
+		setZones(spare, zoneBName, zoneAName)
+		_, err = reconcileDP(retiring)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clusterPlanes(clusterName)).To(Equal([]string{spare, keptB, keptC}))
+		dp, err = getDP(retiring)
+		Expect(err).NotTo(HaveOccurred())
+		blocked = meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
+		Expect(blocked.Status).To(Equal(metav1.ConditionFalse))
 	})
 
 	It("does not evacuate a spare that is not ready", func() {

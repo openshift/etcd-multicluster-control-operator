@@ -47,6 +47,10 @@ const (
 
 	requeueEvacuating = 10 * time.Second
 	probeTimeout      = 5 * time.Second
+
+	// zoneTimeout bounds one zone hydration: a cold lookup is an
+	// assume-role, DescribeCluster and DescribeSubnets in sequence.
+	zoneTimeout = 20 * time.Second
 )
 
 // DataplaneReconciler keeps a Dataplane's status current and, once the
@@ -118,6 +122,7 @@ func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclust
 
 	before := dp.Status.DeepCopy()
 	dp.Status.ActiveClusters = clusterKeys(placed)
+	r.hydrateZones(ctx, dp)
 	if err := r.probe(ctx, dp); err != nil {
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
@@ -134,6 +139,26 @@ func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclust
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// hydrateZones records the availability zones an STS-profile plane can
+// place members in (#8, ADR-0036). Zones are advisory, observed data: a
+// failed lookup is logged and the previous zones are kept for the next
+// cycle, so an ec2:DescribeSubnets outage never flips a plane NotReady or
+// empties the table clusterZone placement depends on. A plane that cannot
+// report zones (the kubeconfig profile) has none.
+func (r *DataplaneReconciler) hydrateZones(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) {
+	cctx, cancel := context.WithTimeout(ctx, zoneTimeout)
+	defer cancel()
+	zones, supported, err := r.dataplane.dpZones(cctx, dp)
+	switch {
+	case err != nil:
+		logf.FromContext(ctx).Error(err, "Zone hydration failed; keeping the previous zones", "dataplane", dp.Name)
+	case !supported:
+		dp.Status.Zones = nil
+	default:
+		dp.Status.Zones = zones
+	}
 }
 
 // evacuate drains a deleted Dataplane: swap it out of every cluster that
@@ -155,7 +180,7 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 			} else {
 				msg = fmt.Sprintf("members evacuated; projections of %s still on %s", strings.Join(residue, ", "), dp.Name)
 			}
-			r.setEvacuation(dp, metav1.ConditionTrue, "CleaningUp", msg, metav1.ConditionFalse, "NotBlocked", "no cluster needs a spare")
+			r.setEvacuation(dp, metav1.ConditionTrue, "CleaningUp", msg, metav1.ConditionFalse, reasonNotBlocked, "no cluster needs a spare")
 			if uerr := r.updateStatus(ctx, dp, before); uerr != nil {
 				return ctrl.Result{}, uerr
 			}
@@ -175,7 +200,7 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 		return ctrl.Result{}, err
 	}
 
-	var waiting, blocked []string
+	var waiting, blocked, zoneBlocked []string
 	for i := range placed {
 		c := &placed[i]
 		key := clusterKey(c)
@@ -188,11 +213,16 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 			waiting = append(waiting, fmt.Sprintf("%s (%s)", key, why))
 			continue
 		}
-		spare := pickSpare(dps.Items, c, dp.Name)
-		if spare == "" {
-			blocked = append(blocked, key)
+		choice := pickSpare(dps.Items, c, dp.Name)
+		if choice.name == "" {
+			if choice.reason == reasonNoZoneCompatibleSpare {
+				zoneBlocked = append(zoneBlocked, fmt.Sprintf("%s: %s", key, choice.detail))
+			} else {
+				blocked = append(blocked, key)
+			}
 			continue
 		}
+		spare := choice.name
 		if err := r.swapDataplane(ctx, c, dp.Name, spare); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -204,11 +234,22 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 		waiting = append(waiting, fmt.Sprintf("%s (replacement onto %s started)", key, spare))
 	}
 
-	blockedStatus, blockedReason, blockedMsg := metav1.ConditionFalse, "NotBlocked", "every cluster has a spare or is replacing"
-	if len(blocked) > 0 {
-		blockedStatus, blockedReason = metav1.ConditionTrue, "NoSpareDataplane"
-		blockedMsg = fmt.Sprintf("no spare Dataplane (ready, not deleting, not already in the cluster) for %s; the finalizer stays until one exists",
-			strings.Join(blocked, ", "))
+	blockedStatus, blockedReason, blockedMsg := metav1.ConditionFalse, reasonNotBlocked, "every cluster has a spare or is replacing"
+	if len(blocked) > 0 || len(zoneBlocked) > 0 {
+		blockedStatus = metav1.ConditionTrue
+		var parts []string
+		if len(blocked) > 0 {
+			blockedReason = reasonNoSpare
+			parts = append(parts, fmt.Sprintf("no spare Dataplane (ready, not deleting, not already in the cluster) for %s",
+				strings.Join(blocked, ", ")))
+		}
+		if len(zoneBlocked) > 0 {
+			if blockedReason == reasonNotBlocked {
+				blockedReason = reasonNoZoneCompatibleSpare
+			}
+			parts = append(parts, "no zone-compatible spare Dataplane (failureDomain clusterZone) for "+strings.Join(zoneBlocked, "; "))
+		}
+		blockedMsg = strings.Join(parts, "; ") + "; the finalizer stays until one exists"
 	}
 	evacMsg := fmt.Sprintf("draining %s: %d cluster(s) still placed", dp.Name, len(placed))
 	if len(waiting) > 0 {
@@ -248,8 +289,11 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 	}
 }
 
-// probe checks that the Dataplane's kubeconfig resolves and its API
-// answers with a Ready schedulable node — what member placement needs.
+// probe checks that the Dataplane's client resolves and its API answers.
+// It no longer requires a Ready schedulable node: the control operator does
+// not select nodes (ADR-0036), and a plane that scales from zero — Karpenter
+// on Auto Mode launches the node for a pending member pod — is placeable with
+// none.
 func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) error {
 	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	if err != nil {
@@ -258,11 +302,8 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var nodes corev1.NodeList
-	if err := remote.List(cctx, &nodes); err != nil {
+	if err := remote.List(cctx, &nodes, client.Limit(1)); err != nil {
 		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
-	}
-	if _, err := selectNode(nodes.Items, "", dp.Name, nil, 0); err != nil {
-		return fmt.Errorf("%s on %s", err, dp.Name)
 	}
 	return nil
 }
@@ -336,47 +377,100 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	return ""
 }
 
+// Reasons an evacuation can be blocked for a cluster (the
+// EvacuationBlocked condition's reason).
+const (
+	reasonNoSpare               = "NoSpareDataplane"
+	reasonNoZoneCompatibleSpare = "NoZoneCompatibleSpare"
+	reasonNotBlocked            = "NotBlocked"
+)
+
+// spareChoice is pickSpare's verdict: the chosen plane, or why none was.
+type spareChoice struct {
+	// name is the chosen spare; empty when none qualifies.
+	name string
+	// reason distinguishes the two empty outcomes: reasonNoSpare (no ready
+	// spare exists at all) and reasonNoZoneCompatibleSpare (ready spares
+	// exist but none can host the replacement member in a free zone).
+	reason string
+	// detail explains a zone-blocked outcome: the zones the cluster's
+	// surviving members hold and what each rejected spare offers.
+	detail string
+}
+
 // pickSpare chooses the Dataplane to take over from the retiring one:
 // ready, not itself being deleted and not already hosting a member of the
-// cluster. A spare outside the failure domains the cluster keeps is
-// preferred; ties break on name so the choice is deterministic.
-func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdCluster, retiring string) string {
+// cluster; ties break on name so the choice is deterministic.
+//
+// Under failureDomain clusterZone a spare must also be able to place the
+// replacement member in a zone the surviving members do not hold (#8,
+// ADR-0036, strict): one whose status.zones offer at least one such zone.
+// The retiring member's own zone counts as free — it leaves when the
+// replacement is done. A spare with no reconciled zones is not admitted,
+// and neither is any spare while a surviving member's zone is unobserved:
+// the policy cannot be verified, and blocking is safe, guessing is not.
+// When no spare qualifies the choice is empty with the reason that tells
+// "no spare at all" from "no zone-compatible spare"; the caller leaves
+// the spec alone and holds the finalizer. Under cluster zones play no part.
+func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdCluster, retiring string) spareChoice {
 	inCluster := map[string]bool{}
 	for _, d := range c.Spec.Dataplanes {
 		inCluster[d.Name] = true
 	}
-	keptDomains := map[string]bool{}
-	for _, d := range dps {
-		if inCluster[d.Name] && d.Name != retiring && d.Spec.FailureDomain != "" {
-			keptDomains[d.Spec.FailureDomain] = true
-		}
-	}
-
-	type candidate struct {
-		name     string
-		conflict bool
-	}
-	var cands []candidate
-	for _, d := range dps {
+	var ready []*etcdclusterv1alpha1.Dataplane
+	for i := range dps {
+		d := &dps[i]
 		if d.Name == retiring || inCluster[d.Name] || !d.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if ready := meta.FindStatusCondition(d.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady); ready == nil ||
-			ready.Status != metav1.ConditionTrue {
+		if cond := meta.FindStatusCondition(d.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady); cond == nil ||
+			cond.Status != metav1.ConditionTrue {
 			continue
 		}
-		cands = append(cands, candidate{name: d.Name, conflict: d.Spec.FailureDomain != "" && keptDomains[d.Spec.FailureDomain]})
+		ready = append(ready, d)
 	}
-	if len(cands) == 0 {
-		return ""
+	if len(ready) == 0 {
+		return spareChoice{reason: reasonNoSpare}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].conflict != cands[j].conflict {
-			return !cands[i].conflict
+	sort.Slice(ready, func(i, j int) bool { return ready[i].Name < ready[j].Name })
+	if c.Spec.FailureDomainPolicy() != etcdclusterv1alpha1.FailureDomainClusterZone {
+		return spareChoice{name: ready[0].Name}
+	}
+
+	occupied := map[string]bool{}
+	var unobserved []string
+	for _, m := range c.Status.MemberStatuses {
+		if m.DataPlane == retiring {
+			continue
 		}
-		return cands[i].name < cands[j].name
-	})
-	return cands[0].name
+		if m.Zone == "" {
+			unobserved = append(unobserved, m.Name)
+			continue
+		}
+		occupied[m.Zone] = true
+	}
+	if len(unobserved) > 0 {
+		return spareChoice{reason: reasonNoZoneCompatibleSpare,
+			detail: fmt.Sprintf("the zone of surviving member(s) %s has not been observed, so a spare's zone cannot be checked",
+				strings.Join(unobserved, ", "))}
+	}
+	var rejected []string
+	for _, d := range ready {
+		offered := zoneNames(d.Status.Zones)
+		for _, z := range offered {
+			if !occupied[z] {
+				return spareChoice{name: d.Name}
+			}
+		}
+		if len(offered) == 0 {
+			rejected = append(rejected, d.Name+" (no reconciled zones)")
+		} else {
+			rejected = append(rejected, fmt.Sprintf("%s (%s)", d.Name, strings.Join(offered, ",")))
+		}
+	}
+	return spareChoice{reason: reasonNoZoneCompatibleSpare,
+		detail: fmt.Sprintf("the cluster's other members occupy zones [%s]; rejected spares: %s",
+			strings.Join(sortedKeys(occupied), " "), strings.Join(rejected, ", "))}
 }
 
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }

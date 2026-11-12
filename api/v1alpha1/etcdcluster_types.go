@@ -27,6 +27,13 @@ import (
 // quorum whose VIP is down still has a healthy raft group.
 const ConditionEndpointReady = "EndpointReady"
 
+// ConditionPlacementVerified reports whether the members' observed
+// placement satisfies spec.failureDomain: True when every member runs on a
+// distinct Dataplane (cluster) and, under clusterZone, in a distinct
+// availability zone observed from the pod's node. False carries reason
+// ZoneCollision, ZoneUnknown, PlaneCollision or NoZoneAvailable.
+const ConditionPlacementVerified = "PlacementVerified"
+
 // Endpoint providers. External means the VIP is provisioned outside the
 // operator (harness HAProxy, IaC NLB); the operator only declares and
 // health-reports it. AWSNLB means the operator owns the fleet AWS Network
@@ -35,6 +42,25 @@ const (
 	EndpointProviderExternal = "external"
 	EndpointProviderAWSNLB   = "aws-nlb"
 )
+
+// Failure domain policies (EtcdCluster.spec.failureDomain, #8, ADR-0036).
+// Cluster means each member runs on a distinct Dataplane (structural: one
+// member per listed plane). ClusterZone adds that each member runs in a
+// distinct availability zone of its plane.
+const (
+	FailureDomainCluster     = "cluster"
+	FailureDomainClusterZone = "clusterZone"
+)
+
+// FailureDomainPolicy returns the effective failure domain policy of an
+// EtcdCluster spec: an omitted field is cluster, the implicit behavior
+// that predates the field.
+func (s *EtcdClusterSpec) FailureDomainPolicy() string {
+	if s.FailureDomain == "" {
+		return FailureDomainCluster
+	}
+	return s.FailureDomain
+}
 
 // EtcdClusterSpec defines the desired state of EtcdCluster: an etcd quorum
 // spanning data-plane clusters, one member per data plane.
@@ -108,6 +134,28 @@ type EtcdClusterSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	Dataplanes []DataplaneReference `json:"dataplanes,omitempty"`
+
+	// failureDomain is the placement policy the control operator must
+	// satisfy for every member, at launch and at every replacement:
+	//
+	//   - cluster: each member runs on a distinct Dataplane (structural:
+	//     one member per listed plane).
+	//   - clusterZone: cluster, plus each member runs in a distinct
+	//     availability zone of its plane. Every referenced Dataplane must
+	//     have reconciled zones (status.zones) at admission.
+	//
+	// The field is immutable after creation. When omitted, the default is
+	// cluster. Must be cluster or clusterZone.
+	//
+	// + ---
+	//
+	// Zones are observed from the plane's registered subnets, never
+	// declared; see ADR-0036 in the design repository.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=cluster;clusterZone
+	// +default="cluster"
+	FailureDomain string `json:"failureDomain,omitempty"`
 
 	// endpoint declares the single stable VIP that fronts the members.
 	// Consumers (kube-apiservers) use it and never the per-member URLs in
@@ -349,6 +397,18 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	Health string `json:"health,omitempty"`
+
+	// zone is the availability zone the member pod actually runs in,
+	// observed from the zone label of the pod's node (the account-local
+	// zone name, for example us-east-2a). It is empty until the pod is
+	// scheduled onto a node that reports a zone, and always empty on data
+	// planes that cannot report zones. It must not be empty and must be at
+	// most 63 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Zone string `json:"zone,omitempty"`
 }
 
 // KnownMember maps a member identity to its placement.

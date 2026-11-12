@@ -22,6 +22,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -29,6 +30,15 @@ import (
 )
 
 const validRoleARN = "arn:aws:iam::123456789012:role/eqo-dp-admin"
+
+// claimTemplates is a minimal valid volume claim template list: a spec
+// property other than the auth profiles, to prove the webhook (not the
+// CRD's MinProperties rule) arbitrates the exactly-one-auth rule.
+func claimTemplates() []etcdclusterv1alpha1.DataplaneVolumeClaimTemplate {
+	return []etcdclusterv1alpha1.DataplaneVolumeClaimTemplate{{
+		Name: "data", Spec: &corev1.PersistentVolumeClaimSpec{},
+	}}
+}
 
 // dataplaneWithKubeconfig is the kind/dev auth profile: a kubeconfig
 // Secret reference and nothing else.
@@ -61,11 +71,11 @@ var _ = Describe("Dataplane Webhook", func() {
 
 	Context("when creating through the API server", func() {
 		It("rejects a Dataplane with neither kubeconfigSecret nor sts", func() {
-			// A spec whose only field is failureDomain passes the CRD's
-			// MinProperties rule, so the webhook is the arbiter.
+			// A spec whose only field is a volume claim template passes
+			// the CRD's MinProperties rule, so the webhook is the arbiter.
 			dp := &etcdclusterv1alpha1.Dataplane{
 				ObjectMeta: metav1.ObjectMeta{Name: "no-auth"},
-				Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: "az-a"},
+				Spec:       etcdclusterv1alpha1.DataplaneSpec{VolumeClaimTemplates: claimTemplates()},
 			}
 			err := k8sClient.Create(ctx, dp)
 			Expect(err).To(HaveOccurred())
@@ -126,7 +136,7 @@ var _ = Describe("Dataplane Webhook", func() {
 			By("emptying both auth profiles")
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: dp.Name}, &current)).To(Succeed())
 			current.Spec.STS = etcdclusterv1alpha1.STSAuth{}
-			current.Spec.FailureDomain = "az-a"
+			current.Spec.VolumeClaimTemplates = claimTemplates()
 			err := k8sClient.Update(ctx, &current)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exactly one of spec.kubeconfigSecret or spec.sts must be set"))

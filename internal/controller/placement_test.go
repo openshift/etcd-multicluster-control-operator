@@ -22,8 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 func testNode(name string, ready corev1.ConditionStatus, unschedulable bool) corev1.Node {
@@ -36,108 +34,70 @@ func testNode(name string, ready corev1.ConditionStatus, unschedulable bool) cor
 	}
 }
 
-var _ = Describe("member node selection", func() {
-	It("picks an ordinary Ready worker (no control-plane label needed)", func() {
-		n, err := selectNode([]corev1.Node{testNode("ip-10-21-1-5", corev1.ConditionTrue, false)}, "", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("ip-10-21-1-5"))
-	})
-
-	It("skips NotReady and unschedulable nodes for a new member", func() {
-		n, err := selectNode([]corev1.Node{
-			testNode("a", corev1.ConditionFalse, false),
-			testNode("b", corev1.ConditionTrue, true),
-			testNode("c", corev1.ConditionTrue, false),
-		}, "", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("c"))
-	})
-
-	It("keeps the member's current node while it stays Ready", func() {
-		n, err := selectNode([]corev1.Node{
-			testNode("a", corev1.ConditionTrue, false),
-			testNode("z", corev1.ConditionTrue, false),
-		}, "z", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("z"))
-	})
-
-	It("moves off a current node that is no longer Ready or has gone", func() {
-		n, err := selectNode([]corev1.Node{
-			testNode("a", corev1.ConditionTrue, false),
-			testNode("z", corev1.ConditionFalse, false),
-		}, "z", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("a"))
-
-		n, err = selectNode([]corev1.Node{testNode("a", corev1.ConditionTrue, false)}, "gone", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("a"))
-	})
-
-	It("is deterministic across list order", func() {
-		n, err := selectNode([]corev1.Node{
-			testNode("b", corev1.ConditionTrue, false),
-			testNode("a", corev1.ConditionTrue, false),
-		}, "", "dp1", nil, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("a"))
-	})
-
-	It("fails when no node qualifies", func() {
-		_, err := selectNode([]corev1.Node{testNode("a", corev1.ConditionFalse, false)}, "", "dp1", nil, 0)
-		Expect(err).To(HaveOccurred())
-		_, err = selectNode(nil, "", "dp1", nil, 0)
-		Expect(err).To(HaveOccurred())
-	})
-})
-
-var _ = Describe("density-aware node selection", func() {
-	nodes := func(names ...string) []corev1.Node {
-		out := make([]corev1.Node, 0, len(names))
-		for _, n := range names {
-			out = append(out, testNode(n, corev1.ConditionTrue, false))
+var _ = Describe("member placement and adoption (ADR-0036)", func() {
+	const (
+		ipOld, ipNew = "10.8.8.1", "10.8.8.2"
+		plane        = "placement-plane"
+		nodeA        = "placement-node-a"
+		nodeB        = "placement-node-b"
+	)
+	adopted := func(pvc bool) memberPlacement {
+		return memberPlacement{
+			Quorum: "q", DataPlane: plane, NodeName: nodeA, NodeIP: ipOld, PeerNodePort: 30002, ClientNodePort: 30001,
+			ObservedNodeName: nodeA, ObservedNodeIP: ipOld, Exists: true, Bootstrapped: true, PVCBacked: pvc,
 		}
-		return out
 	}
 
-	It("prefers the least-occupied node over the lowest name", func() {
-		n, err := selectNode(nodes("a", "b"),
-			"", "dp1", map[string]int{"a": 2, "b": 0}, 3)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("b"), "lowest name loses to fewer members")
+	It("has no address until adopted and adopts what was observed", func() {
+		p := memberPlacement{Quorum: "q", DataPlane: plane, ClientNodePort: 30001, PeerNodePort: 30002}
+		Expect(p.adopted()).To(BeFalse())
+		Expect(p.observed()).To(BeFalse(), "an unscheduled pod has no node IP to adopt")
+		Expect(memberPeerURL(p)).To(BeEmpty())
+		Expect(p.targetIP()).To(BeEmpty())
+
+		p.ObservedNodeName, p.ObservedNodeIP = nodeA, ipOld
+		Expect(p.observed()).To(BeTrue())
+		Expect(p.targetIP()).To(Equal(ipOld), "the certificate is issued for the observed IP before it is adopted")
+		Expect(p.targetNode()).To(Equal(nodeA))
+
+		p.adopt()
+		Expect(p.adopted()).To(BeTrue())
+		Expect(memberPeerURL(p)).To(Equal("https://" + ipOld + ":30002"))
 	})
 
-	It("breaks ties on the lowest name", func() {
-		n, err := selectNode(nodes("b", "a"),
-			"", "dp1", map[string]int{"a": 1, "b": 1}, 3)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("a"))
+	It("is not observed until the Service has published both NodePorts", func() {
+		p := memberPlacement{ObservedNodeIP: ipOld, PeerNodePort: 30002}
+		Expect(p.observed()).To(BeFalse())
 	})
 
-	It("stickiness wins over density", func() {
-		n, err := selectNode(nodes("a", "z"),
-			"z", "dp1", map[string]int{"a": 0, "z": 5}, 2)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("z"))
+	It("reads a PVC member on another node IP as moved and re-advertises to it", func() {
+		p := adopted(true)
+		Expect(p.moved()).To(BeFalse())
+		p.ObservedNodeName, p.ObservedNodeIP = nodeB, ipNew
+		Expect(p.moved()).To(BeTrue())
+		Expect(p.targetIP()).To(Equal(ipNew))
+		Expect(memberPeerURL(p)).To(Equal("https://"+ipOld+":30002"), "the adopted URL until it is re-adopted")
+		Expect(memberTargetPeerURL(p)).To(Equal("https://" + ipNew + ":30002"))
 	})
 
-	It("refuses a node at the per-node cap", func() {
-		_, err := selectNode(nodes("a"), "", "dp1", map[string]int{"a": 2}, 2)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("all nodes on dp1 at member density cap (2)"))
+	It("re-advertises a hostPath member only when the SAME node came back with a new IP", func() {
+		p := adopted(false)
+		p.ObservedNodeIP = ipNew // same node name
+		Expect(p.moved()).To(BeTrue())
+		Expect(p.targetIP()).To(Equal(ipNew))
 	})
 
-	It("treats a zero cap as uncapped (the kind single-node shape)", func() {
-		n, err := selectNode(nodes("a"), "", "dp1", map[string]int{"a": 3}, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(n.Name).To(Equal("a"))
+	It("does not re-advertise a hostPath member observed on another node: that is the replace case", func() {
+		p := adopted(false)
+		p.ObservedNodeName, p.ObservedNodeIP = nodeB, ipNew
+		Expect(p.moved()).To(BeFalse(), "its data is on node-a; a pod elsewhere has none")
+		Expect(p.targetIP()).To(Equal(ipOld), "no certificate is issued for the other node")
 	})
-})
 
-var _ = Describe("default member data dir", func() {
-	It("lives under /var/lib/kubelet, from the single member-API definition", func() {
-		Expect(memberv1alpha1.DefaultDataDir("cluster1", "cluster1-dp1")).
-			To(Equal("/var/lib/kubelet/etcd-multicluster/cluster1/cluster1-dp1"))
+	It("is not moved while the pod is pending after a node loss", func() {
+		p := adopted(true)
+		p.ObservedNodeName, p.ObservedNodeIP = "", ""
+		Expect(p.moved()).To(BeFalse())
+		Expect(p.targetIP()).To(Equal(ipOld))
 	})
 })

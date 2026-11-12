@@ -156,6 +156,27 @@ spec:
                 x-kubernetes-validations:
                 - message: etcdVersion must be three numeric components (X.Y.Z)
                   rule: self.matches(r'^[0-9]+\.[0-9]+\.[0-9]+$')
+              failureDomain:
+                default: cluster
+                description: |-
+                  failureDomain is the placement policy the control operator must
+                  satisfy for every member, at launch and at every replacement:
+
+                    - cluster: each member runs on a distinct Dataplane (structural:
+                      one member per listed plane).
+                    - clusterZone: cluster, plus each member runs in a distinct
+                      availability zone of its plane. Every referenced Dataplane must
+                      have reconciled zones (status.zones) at admission.
+
+                  The field is immutable after creation. When omitted, the default is
+                  cluster. Must be cluster or clusterZone.
+
+                  Zones are observed from the plane's registered subnets, never
+                  declared; see ADR-0036 in the design repository.
+                enum:
+                - cluster
+                - clusterZone
+                type: string
               image:
                 description: |-
                   image is the operand image reference for every member, pinned by
@@ -447,6 +468,17 @@ spec:
                         health probe. It must not be empty and must be at most 32
                         characters.
                       maxLength: 32
+                      minLength: 1
+                      type: string
+                    zone:
+                      description: |-
+                        zone is the availability zone the member pod actually runs in,
+                        observed from the zone label of the pod's node (the account-local
+                        zone name, for example us-east-2a). It is empty until the pod is
+                        scheduled onto a node that reports a zone, and always empty on data
+                        planes that cannot report zones. It must not be empty and must be at
+                        most 63 characters.
+                      maxLength: 63
                       minLength: 1
                       type: string
                   required:

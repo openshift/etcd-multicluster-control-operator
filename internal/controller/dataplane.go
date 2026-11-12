@@ -37,29 +37,99 @@ import (
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
-// Member placement facts resolved from a data plane (ADR-0013: node-IP
-// addressing; the node is an ordinary Ready worker, see selectNode).
-// ClientNodePort and PeerNodePort are read back from the Member's status:
-// the plane's API server assigns them to the member's Service, and they
-// are the ports in the member's advertised URLs. Both are zero until the
-// member operator has created that Service (ADR-0030).
+// memberPlacement is what the control operator knows about one member's
+// placement, resolved from its data plane (ADR-0036). The control operator
+// chooses the plane and, under clusterZone, the zone — never a node: the pod
+// is scheduled first and the address is adopted from where it landed.
+//
+// NodeName and NodeIP are the ADOPTED node and address (the Member's spec),
+// empty until adoption. ObservedNodeName and ObservedNodeIP are where the pod
+// runs now (the Member's status); they differ from the adopted pair when the
+// member moved. ClientNodePort and PeerNodePort are read back from the
+// Member's status: the plane's API server assigns them to the member's
+// Service, and they are the ports in its advertised URLs (ADR-0030); both are
+// zero until the member operator has created that Service.
 type memberPlacement struct {
-	Quorum         string
-	DataPlane      string
-	NodeName       string
-	NodeIP         string
+	Quorum    string
+	DataPlane string
+
+	NodeName string
+	NodeIP   string
+
+	ObservedNodeName string
+	ObservedNodeIP   string
+
 	ClientNodePort int32
 	PeerNodePort   int32
+
+	// Zone is the availability zone the member is constrained to (#8): the
+	// live Member's spec.zone, or — for a member about to be created under
+	// clusterZone — the zone assigned to it now. Empty under cluster.
+	Zone string
+
+	// Exists reports that the Member CR is present on the plane. Bootstrapped
+	// that its spec already carries the bootstrap member list (founding
+	// adoption or learner join done), State its initialClusterState, and
+	// PVCBacked that it runs on a data claim rather than a host path.
+	Exists       bool
+	Bootstrapped bool
+	State        string
+	PVCBacked    bool
+}
+
+// adopted reports whether the member's address has been adopted.
+func (p memberPlacement) adopted() bool { return p.NodeIP != "" }
+
+// observed reports whether the member pod has been scheduled and the Service
+// has published both NodePorts: everything adoption needs.
+func (p memberPlacement) observed() bool {
+	return p.ObservedNodeIP != "" && p.ClientNodePort != 0 && p.PeerNodePort != 0
+}
+
+// moved reports an adopted member whose pod now runs at a different node IP
+// than the one it advertises and that can be re-advertised. A hostPath member
+// is pinned to its adopted node, so it only re-advertises when the SAME node
+// came back with a new IP; a hostPath member on another node, or whose node
+// is gone, is the replace case, not a move.
+func (p memberPlacement) moved() bool {
+	if !p.adopted() || p.ObservedNodeIP == "" || p.ObservedNodeIP == p.NodeIP {
+		return false
+	}
+	return p.PVCBacked || p.ObservedNodeName == p.NodeName
+}
+
+// targetIP and targetNode are the address and node the member advertises, or
+// is about to: the observed ones for a member awaiting adoption or
+// re-advertise, else the adopted ones. The serving certificate must cover the
+// target before it is adopted.
+func (p memberPlacement) targetIP() string {
+	if (!p.adopted() && p.ObservedNodeIP != "") || p.moved() {
+		return p.ObservedNodeIP
+	}
+	return p.NodeIP
+}
+
+func (p memberPlacement) targetNode() string {
+	if (!p.adopted() && p.ObservedNodeName != "") || p.moved() {
+		return p.ObservedNodeName
+	}
+	return p.NodeName
+}
+
+// adopt sets the adopted pair to the observed one.
+func (p *memberPlacement) adopt() {
+	p.NodeName, p.NodeIP = p.ObservedNodeName, p.ObservedNodeIP
 }
 
 // bootstrapPeerList renders the founding members' initial cluster once
-// every placement has published its peer NodePort. Until then it returns
-// (nil, false) and the control operator withholds spec.initialCluster so
-// no member starts against an incomplete member list (ADR-0030).
+// every placement has an address and has published its peer NodePort. Until
+// then it returns (nil, false) and the control operator withholds
+// spec.initialCluster so no member starts against an incomplete member list
+// (ADR-0030, ADR-0036).
 func bootstrapPeerList(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) ([]memberv1alpha1.MemberPeer, bool) {
 	peers := make([]memberv1alpha1.MemberPeer, 0, len(placements))
 	for _, p := range placements {
-		if p.PeerNodePort == 0 {
+		if p.PeerNodePort == 0 || !p.adopted() {
 			return nil, false
 		}
 		peers = append(peers, memberv1alpha1.MemberPeer{
@@ -107,8 +177,8 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 	known := append([]etcdclusterv1alpha1.KnownMember{}, q.Status.KnownMembers...)
 	changed := false
 	for _, p := range placements {
-		if p.PeerNodePort == 0 {
-			continue // the Service has not published its NodePort yet
+		if p.PeerNodePort == 0 || !p.adopted() {
+			continue // no address adopted yet, or the Service has not published its NodePort
 		}
 		km := etcdclusterv1alpha1.KnownMember{
 			MemberName: memberName(p.Quorum, p.DataPlane),
@@ -189,10 +259,23 @@ func memberPodStatus(qm *memberv1alpha1.Member) string {
 	return "Unknown"
 }
 
-// memberPeerURL is the member's advertised peer URL: the node IP and the
-// peer NodePort the plane's API server assigned to its Service (ADR-0030).
+// memberPeerURL is the member's advertised peer URL: the adopted node IP and
+// the peer NodePort the plane's API server assigned to its Service
+// (ADR-0030). Empty until the address is adopted.
 func memberPeerURL(p memberPlacement) string {
+	if !p.adopted() {
+		return ""
+	}
 	return fmt.Sprintf("https://%s:%d", p.NodeIP, p.PeerNodePort)
+}
+
+// memberTargetPeerURL is the peer URL the member has, or is about to
+// re-advertise to: it differs from memberPeerURL while a move is pending.
+func memberTargetPeerURL(p memberPlacement) string {
+	if p.targetIP() == "" || p.PeerNodePort == 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://%s:%d", p.targetIP(), p.PeerNodePort)
 }
 
 // dataplaneCache caches per-data-plane clients. A kubeconfig-profile
@@ -216,6 +299,10 @@ type dataplaneCache struct {
 	// resolved API endpoint, which is part of the cache key. Tests inject
 	// a fake; nil uses the awssts package.
 	buildSTS stsClientBuilder
+
+	// zonesSTS resolves an STS-auth Dataplane's availability zones (#8).
+	// Tests inject a fake; nil uses awssts.ResolveZones.
+	zonesSTS stsZoneResolver
 }
 
 type cachedClient struct {
@@ -227,6 +314,10 @@ type cachedClient struct {
 // endpoint. The endpoint participates in the cache key so a Dataplane
 // whose endpoint moved gets a fresh client.
 type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Client, string, error)
+
+// stsZoneResolver resolves an STS-auth plane's availability zones from
+// its registered subnets (DescribeCluster + ec2:DescribeSubnets).
+type stsZoneResolver func(ctx context.Context, cfg awssts.Config) ([]awssts.Zone, error)
 
 func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 	return &dataplaneCache{
@@ -330,24 +421,9 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 // cached for 15 minutes in awssts, so a rebuild is a local client
 // construction.
 func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
-	region := dp.Spec.STS.Region
-	if region == "" {
-		region = c.awsRegion
-	}
-	if region == "" {
-		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
-	}
-	roleARN := dp.Spec.STS.RoleARN
-	if roleARN == "" {
-		roleARN = c.awsSTSRoleARN
-	}
-	if roleARN == "" {
-		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
-	}
-	cfg := awssts.Config{
-		ClusterName: dp.Spec.STS.ClusterName,
-		RoleARN:     roleARN,
-		Region:      region,
+	cfg, err := c.stsConfig(dp)
+	if err != nil {
+		return nil, err
 	}
 
 	build := c.buildSTS
@@ -369,6 +445,59 @@ func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.
 	return remote, nil
 }
 
+// stsConfig resolves an STS-profile Dataplane's effective AWS settings:
+// the region (spec.sts.region, else --aws-region) and the role
+// (spec.sts.roleARN, else --aws-sts-role-arn).
+func (c *dataplaneCache) stsConfig(dp *etcdclusterv1alpha1.Dataplane) (awssts.Config, error) {
+	region := dp.Spec.STS.Region
+	if region == "" {
+		region = c.awsRegion
+	}
+	if region == "" {
+		return awssts.Config{}, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
+	}
+	roleARN := dp.Spec.STS.RoleARN
+	if roleARN == "" {
+		roleARN = c.awsSTSRoleARN
+	}
+	if roleARN == "" {
+		return awssts.Config{}, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
+	}
+	return awssts.Config{ClusterName: dp.Spec.STS.ClusterName, RoleARN: roleARN, Region: region}, nil
+}
+
+// dpZones reports the availability zones of an STS-profile Dataplane,
+// resolved from the plane's registered subnets on the same assumed-role
+// credentials as its client (#8, ADR-0036), sorted by zone ID. A
+// kubeconfig-profile plane cannot report zones: it returns (nil, false,
+// nil) and the caller leaves status.zones empty.
+func (c *dataplaneCache) dpZones(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) ([]etcdclusterv1alpha1.DataplaneZone, bool, error) {
+	if !dp.Spec.STS.Configured() {
+		return nil, false, nil
+	}
+	cfg, err := c.stsConfig(dp)
+	if err != nil {
+		return nil, true, err
+	}
+	resolve := c.zonesSTS
+	if resolve == nil {
+		resolve = awssts.ResolveZones
+	}
+	found, err := resolve(ctx, cfg)
+	if err != nil {
+		return nil, true, fmt.Errorf("resolving zones of Dataplane %s: %w", dp.Name, err)
+	}
+	zones := make([]etcdclusterv1alpha1.DataplaneZone, 0, len(found))
+	for _, z := range found {
+		zones = append(zones, etcdclusterv1alpha1.DataplaneZone{ID: z.ID, Name: z.Name, Subnets: z.Subnets})
+	}
+	sort.Slice(zones, func(i, j int) bool { return zones[i].ID < zones[j].ID })
+	if len(zones) == 0 {
+		zones = nil
+	}
+	return zones, true, nil
+}
+
 // stsClientFor is the production STS builder: awssts resolves the
 // endpoint and CA and wraps the transport with short-lived EKS bearer
 // tokens, and the client uses the remoteScheme API surface.
@@ -388,67 +517,24 @@ func (c *dataplaneCache) stsClientFor(ctx context.Context, cfg awssts.Config) (c
 // A Dataplane being deleted still resolves: its finalizer holds until
 // every member and projection has left it (ADR-0027).
 func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string) (client.Client, error) {
+	_, remote, err := r.dataplaneAndClient(ctx, name)
+	return remote, err
+}
+
+// dataplaneAndClient is dataplaneClient that also returns the Dataplane
+// object, for callers that need its spec or observed zones.
+func (r *EtcdClusterReconciler) dataplaneAndClient(ctx context.Context, name string) (
+	*etcdclusterv1alpha1.Dataplane, client.Client, error) {
+
 	var dp etcdclusterv1alpha1.Dataplane
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
-		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
+		return nil, nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
 	}
-	return r.dataplane.dpClient(ctx, r.freshReader(), &dp)
-}
-
-// nodeReady reports whether the node's Ready condition is True and it is
-// not being deleted.
-func nodeReady(n *corev1.Node) bool {
-	if n.DeletionTimestamp != nil {
-		return false
+	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), &dp)
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, c := range n.Status.Conditions {
-		if c.Type == corev1.NodeReady {
-			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
-// selectNode picks the node a member runs on from a data plane's nodes.
-// Placement is sticky: the node IP is the member's peer identity, so the
-// member's current node is kept for as long as it stays Ready (even if
-// cordoned — a cordon does not move a running pod), regardless of
-// density. Otherwise the least-occupied Ready, schedulable node wins
-// (tie-break: lowest name, for determinism); etcd is fsync-sensitive, so
-// spreading members across nodes is a correctness constraint, not just
-// etiquette (ADR-0030). maxPerNode caps members per node (0 = uncapped);
-// a node at the cap is not a candidate.
-func selectNode(nodes []corev1.Node, current, plane string, density map[string]int, maxPerNode int) (*corev1.Node, error) {
-	sorted := append([]corev1.Node{}, nodes...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
-	var pick *corev1.Node
-	schedulable := false
-	for i := range sorted {
-		n := &sorted[i]
-		if !nodeReady(n) {
-			continue
-		}
-		if current != "" && n.Name == current {
-			return n, nil
-		}
-		if n.Spec.Unschedulable {
-			continue
-		}
-		schedulable = true
-		if maxPerNode > 0 && density[n.Name] >= maxPerNode {
-			continue
-		}
-		if pick == nil || density[n.Name] < density[pick.Name] {
-			pick = n
-		}
-	}
-	if pick == nil {
-		if schedulable && maxPerNode > 0 {
-			return nil, fmt.Errorf("all nodes on %s at member density cap (%d)", plane, maxPerNode)
-		}
-		return nil, fmt.Errorf("no Ready schedulable node")
-	}
-	return pick, nil
+	return &dp, remote, nil
 }
 
 // currentMember returns the data plane's Member, or nil when there is
@@ -467,59 +553,81 @@ func currentMember(ctx context.Context, remote client.Client, quorum, member str
 	}
 }
 
-// resolvePlacements builds the client for every data plane and resolves
-// the member's node (name + internal IPv4) — the node the member pod pins
-// to and whose IP is the advertised address (ADR-0016) — plus the
-// NodePorts the member's Service was assigned, read back from its status.
+// planeState is what placement needs to know about one data plane.
+type planeState struct {
+	ref     etcdclusterv1alpha1.DataplaneReference
+	dp      *etcdclusterv1alpha1.Dataplane
+	current *memberv1alpha1.Member
+}
+
+// placementOf reads a live Member into a placement: the adopted node and
+// address from its spec.advertisement, the observed ones and the NodePorts from its status.
+func placementOf(quorum, plane string, m *memberv1alpha1.Member) memberPlacement {
+	return memberPlacement{
+		Quorum: quorum, DataPlane: plane, Zone: m.Spec.Zone,
+		NodeName: m.Spec.Advertisement.NodeName, NodeIP: m.Spec.Advertisement.Address,
+		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP,
+		ClientNodePort: m.Status.ClientNodePort, PeerNodePort: m.Status.PeerNodePort,
+		Exists: true, Bootstrapped: len(m.Spec.InitialCluster) > 0, State: m.Spec.InitialClusterState,
+		PVCBacked: len(m.Spec.VolumeClaimTemplates) > 0,
+	}
+}
+
+// resolvePlacements builds the client for every data plane and reads each
+// plane's Member, if any. It selects no node (ADR-0036 I1): the member pod is
+// scheduled by the plane, and the node it lands on is adopted afterwards from
+// the Member's status.
+//
+// Under failureDomain clusterZone it decides each NEW member's zone (#8): a
+// zone of its plane that no other member of the cluster holds, alphabetically.
+// A zone with no node is eligible — the plane's zones come from its subnets,
+// not from its nodes, and the pending pod makes the node appear. A member that
+// already exists keeps its zone (Member.spec.zone is immutable), so every
+// replacement — the recreated member of a same-plane replace, the member of a
+// swapped-in plane, a grown plane — re-derives its zone from the zones of the
+// members that never left; a retiring member's plane is no longer in spec, so
+// its zone counts free. When no zone qualifies the member is not projected and
+// the error is a *noZoneAvailableError.
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
-	placements := make([]memberPlacement, 0, len(q.Spec.Dataplanes))
-	for _, dp := range q.Spec.Dataplanes {
-		remote, err := r.dataplaneClient(ctx, dp.Name)
+	planes := make([]planeState, 0, len(q.Spec.Dataplanes))
+	for _, ref := range q.Spec.Dataplanes {
+		dp, remote, err := r.dataplaneAndClient(ctx, ref.Name)
 		if err != nil {
 			return nil, err
 		}
-		var nodes corev1.NodeList
-		if err := remote.List(ctx, &nodes); err != nil {
-			return nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
-		}
-		// Occupancy of every node on this plane, across all quorums: the
-		// same allocator serves every hub, so density is a plane-wide
-		// fact, not a per-quorum one (ADR-0030).
-		var members memberv1alpha1.MemberList
-		if err := remote.List(ctx, &members, client.InNamespace(metav1.NamespaceAll)); err != nil {
-			return nil, fmt.Errorf("listing Members on %s: %w", dp.Name, err)
-		}
-		density := map[string]int{}
-		for i := range members.Items {
-			density[members.Items[i].Spec.NodeName]++
-		}
-		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, dp.Name))
+		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, ref.Name))
 		if err != nil {
-			return nil, fmt.Errorf("reading Member on %s: %w", dp.Name, err)
+			return nil, fmt.Errorf("reading Member on %s: %w", ref.Name, err)
 		}
-		nodeName := ""
-		if current != nil {
-			nodeName = current.Spec.NodeName
-		}
-		node, err := selectNode(nodes.Items, nodeName, dp.Name, density, r.MaxMembersPerNode)
-		if err != nil {
-			return nil, fmt.Errorf("placing member on %s: %w", dp.Name, err)
-		}
-		ip := ""
-		for _, a := range node.Status.Addresses {
-			if a.Type == corev1.NodeInternalIP && ip == "" {
-				ip = a.Address
+		planes = append(planes, planeState{ref: ref, dp: dp, current: current})
+	}
+
+	// Zones the cluster's existing members hold: a new member must avoid
+	// them. Existing members are never moved by this path.
+	clusterZone := q.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone
+	occupied := map[string]bool{}
+	if clusterZone {
+		for _, ps := range planes {
+			if ps.current != nil && ps.current.Spec.Zone != "" {
+				occupied[ps.current.Spec.Zone] = true
 			}
 		}
-		if ip == "" {
-			return nil, fmt.Errorf("node %s on %s has no internal IP", node.Name, dp.Name)
+	}
+
+	placements := make([]memberPlacement, 0, len(planes))
+	for _, ps := range planes {
+		if ps.current != nil {
+			placements = append(placements, placementOf(q.Name, ps.ref.Name, ps.current))
+			continue
 		}
-		p := memberPlacement{
-			Quorum: q.Name, DataPlane: dp.Name, NodeName: node.Name, NodeIP: ip,
-		}
-		if current != nil {
-			p.ClientNodePort = current.Status.ClientNodePort
-			p.PeerNodePort = current.Status.PeerNodePort
+		p := memberPlacement{Quorum: q.Name, DataPlane: ps.ref.Name}
+		if clusterZone {
+			zone, err := chooseZone(ps.ref.Name, ps.dp.Status.Zones, occupied)
+			if err != nil {
+				return nil, err
+			}
+			occupied[zone] = true
+			p.Zone = zone
 		}
 		placements = append(placements, p)
 	}

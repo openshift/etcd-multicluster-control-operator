@@ -69,23 +69,40 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
 
-	// nodeName is the node the member pod is pinned to; its IP is the
-	// advertised address. It must not be empty and must be at most 253
-	// characters.
+	// zone is the availability zone (topology.kubernetes.io/zone label value,
+	// e.g. us-east-2a) the member pod is constrained to. It is set once at
+	// member creation by the control operator under the clusterZone failure
+	// domain policy and is immutable for the member's life; zone changes roll
+	// out through member replacement. When omitted the pod is unconstrained
+	// by zone. It must be at most 253 characters.
 	//
-	// +required
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	NodeName string `json:"nodeName,omitempty"`
+	Zone string `json:"zone,omitempty"`
 
-	// advertisedAddress is the node IP the member serves on, in IPv4 or
-	// IPv6 textual form. It must not be empty and must be at most 45
-	// characters (the longest possible IP address representation).
+	// advertisement is the address the member serves on and the node that
+	// address belongs to: the control operator's agreed decision, as opposed to
+	// status.nodeName and status.nodeIP, which are the data-plane operator's
+	// observation of where the member pod was scheduled. When omitted, the
+	// member has not been adopted yet: the pod exists, unpinned, and etcd does
+	// not start. Once set it may be replaced as a whole when the member is
+	// re-advertised, never removed.
 	//
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=45
-	AdvertisedAddress string `json:"advertisedAddress,omitempty"`
+	// + ---
+	//
+	// The control operator writes it only after the serving certificate covers
+	// the address and etcd's member list carries the peer URL (MemberAdd when a
+	// member joins, MemberUpdate when it re-advertises). The spec and the status
+	// differ exactly while a pod is pending adoption or has moved, and that
+	// difference is what holds etcd back: the pod's gate starts etcd only when
+	// advertisement.address equals the IP of the node the pod runs on. The same
+	// split as pod.spec.nodeName (a binding decided by another controller)
+	// against pod.status.hostIP (an observation); ADR-0036 in the design
+	// repository.
+	//
+	// +optional
+	Advertisement MemberAdvertisement `json:"advertisement,omitzero"`
 
 	// clientPort is the etcd client port inside the member pod. When
 	// omitted, the default is 2379, which is part of the API contract.
@@ -150,9 +167,11 @@ type MemberSpec struct {
 	// current voters plus themselves — at most four entries, since a
 	// joiner starts against every voter of a three-member quorum plus
 	// itself. When omitted, the member has not been given its bootstrap
-	// configuration yet and must not start; the control operator withholds
-	// it until every member of the quorum has published its assigned
-	// NodePorts. When present it must contain at least one entry.
+	// configuration yet and must not start; the member pod is created
+	// regardless and waits. The control operator withholds it until every
+	// founding member's address has been adopted, or until a joining
+	// member's learner entry exists. When present it must contain at least
+	// one entry.
 	//
 	// + ---
 	//
@@ -216,6 +235,35 @@ type MemberSpec struct {
 	//
 	// +required
 	TLS MemberTLS `json:"tls,omitzero"`
+}
+
+// MemberAdvertisement is the agreed advertisement of a member: the node IP its
+// etcd peer and client URLs use and the node that IP belongs to.
+type MemberAdvertisement struct {
+	// address is the node IP the member serves on, in IPv4 or IPv6 textual
+	// form. It must equal the IP of the node the member pod runs on: etcd
+	// does not start until it does, and the pod waits for the control operator
+	// to re-adopt a changed address. The serving certificate covers it as an IP
+	// SAN and etcd's member list carries the peer URL built from it. It must
+	// not be empty and must be at most 45 characters (the longest possible IP
+	// address representation).
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
+	Address string `json:"address,omitempty"`
+
+	// nodeName is the node that address belongs to: the node the member pod was
+	// scheduled to when the control operator adopted its address. A hostPath
+	// member's pod is pinned to it (its data lives there) and its stale-data
+	// cleaning runs there; a PVC-backed member only prefers it. It moves only
+	// when the member is re-advertised. It must not be empty and must be at
+	// most 253 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
 }
 
 // MemberVolumeClaimTemplate is one PVC template backing a member's data:
@@ -312,6 +360,28 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	PodName string `json:"podName,omitempty"`
+
+	// nodeName is the node the member pod was last observed scheduled to.
+	// It is retained while the pod is being recreated, so the control
+	// operator can tell a moved member from one that is merely pending.
+	// When omitted, no pod has been scheduled yet. It must not be empty and
+	// must be at most 253 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
+
+	// nodeIP is the IP of the node in nodeName as the pod reports it
+	// (status.hostIP), in IPv4 or IPv6 textual form: the address the
+	// control operator adopts as spec.advertisement.address. When omitted, no
+	// pod has been scheduled yet. It must not be empty and must be at most
+	// 45 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
+	NodeIP string `json:"nodeIP,omitempty"`
 
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.

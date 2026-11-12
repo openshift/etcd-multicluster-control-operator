@@ -14,6 +14,10 @@ spec:
   endpoint:
     host: cluster1-vip.quorum.local
     port: 22379
+  # Placement policy, immutable after creation: cluster (each member on a
+  # distinct Dataplane, the default) or clusterZone (also a distinct
+  # availability zone per member; needs zone-hydrated Dataplanes).
+  failureDomain: cluster
   # Dataplane resources (see etcd-multicluster_v1alpha1_dataplane.yaml),
   # referenced by name. A Dataplane is referenced, never owned.
   dataplanes:

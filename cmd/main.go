@@ -76,7 +76,6 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var requireFIPS bool
-	var maxMembersPerNode int
 	var watchNamespace string
 	var awsRegion, awsSTSRoleARN, awsNLBName, awsNLBVPCID, awsNLBSubnets string
 	var awsNLBAssumeRoleARN, awsNLBExternalID string
@@ -103,8 +102,6 @@ func main() {
 	flag.BoolVar(&requireFIPS, "require-fips", true,
 		"Refuse to start unless Go's FIPS 140-3 mode is active. FIPS is the "+
 			"build baseline (ADR-0033); set false only for a deliberate non-FIPS run.")
-	flag.IntVar(&maxMembersPerNode, "max-members-per-node", 2,
-		"Maximum member pods per node; 0 disables the cap.")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
 		"Restrict the controller cache to one namespace (empty watches all). "+
 			"Multiple hubs on one management cluster use this to own disjoint quorums.")
@@ -268,13 +265,12 @@ func main() {
 	}
 
 	if err := (&controller.EtcdClusterReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		MaxMembersPerNode: maxMembersPerNode,
-		AWSNLB:            awsnlbCfg,
-		NLBClient:         nlbClient,
-		AWSRegion:         awsRegion,
-		AWSSTSRoleARN:     awsSTSRoleARN,
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		AWSNLB:        awsnlbCfg,
+		NLBClient:     nlbClient,
+		AWSRegion:     awsRegion,
+		AWSSTSRoleARN: awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)

@@ -75,12 +75,6 @@ type EtcdClusterReconciler struct {
 	// override (#18, ADR-0035).
 	AWSSTSRoleARN string
 
-	// MaxMembersPerNode caps how many member pods may share one node
-	// (0 = uncapped). etcd is fsync-sensitive, so density is a
-	// correctness constraint in production; the kind harness (one node
-	// per plane) runs uncapped (ADR-0030).
-	MaxMembersPerNode int
-
 	// AWSNLB configures the operator-owned fleet NLB. Nil (or incomplete)
 	// means the aws-nlb endpoint provider is unavailable: quorums that
 	// select it report EndpointReady=False/ProviderNotConfigured and
@@ -206,12 +200,12 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Resolve data-plane clients and each member's node (name + IP).
+	// Resolve data-plane clients and each member's placement: its plane, its
+	// zone under clusterZone, and the node and address it has adopted so far.
+	// No node is selected here (ADR-0036).
 	placements, err := r.resolvePlacements(ctx, &quorum)
 	if err != nil {
-		log.Error(err, "Failed to resolve data-plane placements")
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		return r.placementFailed(ctx, &quorum, err), nil
 	}
 	if err := r.rememberMembers(ctx, &quorum, placements); err != nil {
 		return ctrl.Result{}, err
@@ -233,6 +227,14 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
 		"All member and client certificates are ready")
 
+	// Re-advertise (ADR-0036): a member whose pod moved to another node IP is
+	// re-adopted — certificate (above), peer URL, projected address — before
+	// membership or projection act on stale addresses.
+	if err := r.reconcileAddresses(ctx, &quorum, placements); err != nil {
+		log.Error(err, "Re-advertise failed")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+
 	// Membership reconciliation (ADR-0019): align live membership with
 	// spec before steady-state projection — a joining member's pod must
 	// not start before its learner entry exists. An unreachable quorum
@@ -245,9 +247,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			fmt.Sprintf("aligning membership with spec: %d to add, %d to remove, %d learners to promote",
 				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
 		if err := r.reconcileMembership(ctx, &quorum, placements); err != nil {
-			if errors.Is(err, errAwaitingMemberPorts) {
-				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingNodePorts",
-					"Waiting for a joining member's Service to publish its peer NodePort")
+			if errors.Is(err, errAwaitingScheduling) {
+				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
+					"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
 				return ctrl.Result{RequeueAfter: requeuePKI}, nil
 			}
 			log.Error(err, "Membership change failed")
@@ -259,9 +261,11 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
-	// CR on every data plane (ADR-0014). The bootstrap flags are only
-	// projected once every member has published the NodePorts its
-	// Service was assigned (ADR-0030); until then the members wait.
+	// CR on every data plane (ADR-0014). A new member is projected as a
+	// shell and its pod scheduled; the founding set's addresses are adopted
+	// and the bootstrap flags projected together once every pod has a node
+	// and every Service its NodePorts (ADR-0030, ADR-0036); until then the
+	// members wait.
 	ready, err = r.projectMembers(ctx, &quorum, placements, targetGroupARN)
 	if err != nil {
 		log.Error(err, "Failed to project members to data planes")
@@ -269,8 +273,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingNodePorts",
-			"Waiting for every member's Service to publish its assigned peer NodePort")
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingScheduling",
+			"Waiting for every member pod to be scheduled and its Service to publish its NodePort, so its node address can be adopted")
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 
@@ -281,6 +285,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	status.MemberStatuses = nil
 	status.Endpoints = nil
 	allReady := true
+	policy := quorum.Spec.FailureDomainPolicy()
+	anchors := map[string]string{}
 	for _, p := range placements {
 		m := etcdclusterv1alpha1.MemberStatus{
 			Name:              memberName(quorum.Name, p.DataPlane),
@@ -293,6 +299,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			var qm memberv1alpha1.Member
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
 				m.PodStatus = memberPodStatus(&qm)
+				m.Zone, anchors[m.Name] = observeZones(ctx, remote, &qm, policy)
 				// Compare against the member's OWN spec: during a roll the
 				// fleet is intentionally mixed-version.
 				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
@@ -307,6 +314,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		status.MemberStatuses = append(status.MemberStatuses, m)
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
+
+	// Placement: the observed member placement against spec.failureDomain.
+	r.verifyPlacement(&quorum, &status, policy, anchors)
 
 	// Single stable endpoint: for provider external publish the declared
 	// VIP URL and report its reachability with a TCP probe — the same
@@ -402,6 +412,50 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// placementFailed reports a failure to resolve the plane placements and
+// returns the requeue. A plane with no zone left for a new member is a
+// policy outcome, not an outage: the member is withheld and the cluster
+// stays degraded, visibly, rather than run two members in one zone.
+func (r *EtcdClusterReconciler) placementFailed(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, err error) ctrl.Result {
+	log := logf.FromContext(ctx).WithValues("etcdcluster", client.ObjectKeyFromObject(q))
+	if noZone, ok := errors.AsType[*noZoneAvailableError](err); ok {
+		log.Info("No zone available for a member; withholding it", "plane", noZone.plane, "reason", err.Error())
+		r.setPlacementVerified(ctx, q, placementVerdict{metav1.ConditionFalse, reasonNoZone, err.Error()})
+		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, reasonNoZone, err.Error())
+		return ctrl.Result{RequeueAfter: requeueSteady}
+	}
+	log.Error(err, "Failed to resolve data-plane placements")
+	setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
+	return ctrl.Result{RequeueAfter: requeueSteady}
+}
+
+// verifyPlacement evaluates the observed placement into status's
+// PlacementVerified condition (the caller persists status) and raises a
+// Warning event when the verdict turns False or changes its False reason.
+func (r *EtcdClusterReconciler) verifyPlacement(q *etcdclusterv1alpha1.EtcdCluster,
+	status *etcdclusterv1alpha1.EtcdClusterStatus, policy string, anchors map[string]string) {
+
+	v := evaluatePlacement(policy, status.MemberStatuses, anchors)
+	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: etcdclusterv1alpha1.ConditionPlacementVerified, Status: v.status,
+		Reason: v.reason, Message: v.message, ObservedGeneration: q.Generation,
+	})
+	if v.status == metav1.ConditionFalse && (prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != v.reason) {
+		r.record(q, "Warning", v.reason, v.message)
+	}
+}
+
+// setPlacementVerified persists a PlacementVerified verdict reached before
+// the status build (a member that could not be placed).
+func (r *EtcdClusterReconciler) setPlacementVerified(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, v placementVerdict) {
+	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
+	if v.status == metav1.ConditionFalse && (prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != v.reason) {
+		r.record(q, "Warning", v.reason, v.message)
+	}
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionPlacementVerified, v.status, v.reason, v.message)
 }
 
 // validate enforces the size grammar (ADR-0019): 1 or 3 members, one
