@@ -44,6 +44,8 @@ func DefaultDataDir(clusterName, memberName string) string {
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
 // control and stated here; the data-plane operator adds nothing.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.nodeName) == has(self.advertisedAddress)",message="nodeName and advertisedAddress must be set together"
 type MemberSpec struct {
 	// quorumName is the name of the owning quorum, used for labeling. It
 	// must not be empty and must be at most 63 characters.
@@ -69,11 +71,21 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
 
-	// nodeName is the node the member pod is pinned to; its IP is the
-	// advertised address. It must not be empty and must be at most 253
-	// characters.
+	// nodeName is the node whose IP the member advertises: the node the
+	// member pod was scheduled to when the control operator adopted its
+	// address. Once set, a hostPath member's pod is pinned to it (its data
+	// lives there); a PVC-backed member only prefers it. It is written by the
+	// control operator after the pod is scheduled and moves only when the
+	// member is re-advertised. When omitted, the member's address has not
+	// been adopted yet: the pod is created unpinned and etcd does not start.
+	// It must not be empty and must be at most 253 characters.
 	//
-	// +required
+	// + ---
+	//
+	// The address is adopted from the scheduled pod, never chosen in
+	// advance (ADR-0036 in the design repository).
+	//
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	NodeName string `json:"nodeName,omitempty"`
@@ -91,10 +103,20 @@ type MemberSpec struct {
 	Zone string `json:"zone,omitempty"`
 
 	// advertisedAddress is the node IP the member serves on, in IPv4 or
-	// IPv6 textual form. It must not be empty and must be at most 45
-	// characters (the longest possible IP address representation).
+	// IPv6 textual form. It must equal the IP of the node the member pod
+	// runs on: etcd does not start until it does, and the pod waits for the
+	// control operator to re-adopt a changed address. When omitted, the
+	// member's address has not been adopted yet and etcd does not start. It
+	// must not be empty and must be at most 45 characters (the longest
+	// possible IP address representation).
 	//
-	// +required
+	// + ---
+	//
+	// The control operator adopts the address from status.nodeIP, issues the
+	// serving certificate for it and projects it here (ADR-0036 in the design
+	// repository).
+	//
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=45
 	AdvertisedAddress string `json:"advertisedAddress,omitempty"`
@@ -162,9 +184,11 @@ type MemberSpec struct {
 	// current voters plus themselves — at most four entries, since a
 	// joiner starts against every voter of a three-member quorum plus
 	// itself. When omitted, the member has not been given its bootstrap
-	// configuration yet and must not start; the control operator withholds
-	// it until every member of the quorum has published its assigned
-	// NodePorts. When present it must contain at least one entry.
+	// configuration yet and must not start; the member pod is created
+	// regardless and waits. The control operator withholds it until every
+	// founding member's address has been adopted, or until a joining
+	// member's learner entry exists. When present it must contain at least
+	// one entry.
 	//
 	// + ---
 	//
@@ -324,6 +348,28 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	PodName string `json:"podName,omitempty"`
+
+	// nodeName is the node the member pod was last observed scheduled to.
+	// It is retained while the pod is being recreated, so the control
+	// operator can tell a moved member from one that is merely pending.
+	// When omitted, no pod has been scheduled yet. It must not be empty and
+	// must be at most 253 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
+
+	// nodeIP is the IP of the node in nodeName as the pod reports it
+	// (status.hostIP), in IPv4 or IPv6 textual form: the address the
+	// control operator adopts as spec.advertisedAddress. When omitted, no
+	// pod has been scheduled yet. It must not be empty and must be at most
+	// 45 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
+	NodeIP string `json:"nodeIP,omitempty"`
 
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.
