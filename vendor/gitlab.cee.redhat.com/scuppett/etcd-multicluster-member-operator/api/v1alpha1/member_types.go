@@ -78,6 +78,18 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	NodeName string `json:"nodeName,omitempty"`
 
+	// zone is the availability zone (topology.kubernetes.io/zone label value,
+	// e.g. us-east-2a) the member pod is constrained to. It is set once at
+	// member creation by the control operator under the clusterZone failure
+	// domain policy and is immutable for the member's life; zone changes roll
+	// out through member replacement. When omitted the pod is unconstrained
+	// by zone. It must be at most 253 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Zone string `json:"zone,omitempty"`
+
 	// advertisedAddress is the node IP the member serves on, in IPv4 or
 	// IPv6 textual form. It must not be empty and must be at most 45
 	// characters (the longest possible IP address representation).
