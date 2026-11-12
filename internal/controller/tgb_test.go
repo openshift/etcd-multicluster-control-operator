@@ -144,7 +144,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: "dp1"}
 
 		By("projecting with a known target-group ARN")
-		Expect(r.projectMemberOn(ctx, q, remote, dp, placement, nil, "new", false, "tg-arn", nil)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, remote, dp, placement, nil, clusterStateNew, false, "tg-arn", nil)).To(Succeed())
 		tgb, err := getTGB(ctx, remote, "quorum-a", "quorum-a-dp1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tgb.Object["spec"]).To(HaveKeyWithValue("targetGroupARN", "tg-arn"))
@@ -175,7 +175,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 			})).To(Succeed())
 		}
 		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", DataPlane: "dp1", NodeName: "dp1-node", NodeIP: "10.0.0.2"},
-			nil, "new", false, "", nil)).To(Succeed())
+			nil, clusterStateNew, false, "", nil)).To(Succeed())
 		_, err = getTGB(ctx, remote, "quorum-external", "quorum-external-dp1")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})

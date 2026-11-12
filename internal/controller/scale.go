@@ -39,10 +39,11 @@ const (
 	scaleGateInterval = 5 * time.Second
 )
 
-// errAwaitingMemberPorts means a joining member has been projected but
-// its Service has not published the peer NodePort the learner must
-// advertise yet. The caller requeues instead of treating it as a failure.
-var errAwaitingMemberPorts = errors.New("waiting for the joining member's Service to publish its peer NodePort")
+// errAwaitingScheduling means a joining member has been projected but its pod
+// has not been scheduled, or its Service has not published the peer NodePort,
+// so there is no node address to adopt and register as the learner's peer URL
+// yet. The caller requeues instead of treating it as a failure.
+var errAwaitingScheduling = errors.New("waiting for the joining member's pod to be scheduled and its Service to publish its peer NodePort")
 
 // membershipDrift is the difference between live etcd membership and the
 // expected member set (spec.dataplanes).
@@ -66,7 +67,15 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 	expectedByURL := map[string]memberPlacement{}
 	for _, p := range placements {
 		expectedByName[memberName(p.Quorum, p.DataPlane)] = p
-		expectedByURL[memberPeerURL(p)] = p
+		// A member is known by the peer URL it has AND the one it is about to
+		// have, so a learner registered under either — the adopted address, or
+		// the observed one a re-advertise is moving to — is still recognised
+		// (identity by peer URL survives a move, ADR-0036).
+		for _, u := range []string{memberPeerURL(p), memberTargetPeerURL(p)} {
+			if u != "" {
+				expectedByURL[u] = p
+			}
+		}
 	}
 
 	drift := membershipDrift{toPromote: map[string]uint64{}}
@@ -220,40 +229,36 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	}
 }
 
-// growMember runs the learner flow for one member: register the learner
-// (unless an interrupted run already did), project the joining member
-// (state=existing), then promote once etcd accepts it — etcd itself
-// refuses promotion until the learner has caught up.
+// growMember runs the learner flow for one member: adopt the address of the
+// scheduled pod, register the learner (unless an interrupted run already
+// did), project the joining member (state=existing), then promote once etcd
+// accepts it — etcd itself refuses promotion until the learner has caught up.
 //
-// A new joiner has no Member or Service yet, so its advertised peer URL
-// (node IP + assigned peer NodePort) is not known when the learner would
-// otherwise be registered. The Member is therefore projected first with
-// no bootstrap flags — the member operator creates the Service and
-// publishes the port, but starts no pod — and the caller requeues until
-// the port appears (ADR-0030).
+// A new joiner has no address when it is first seen: its pod does not exist
+// yet. The Member is therefore projected first as a shell — no node, no
+// address, no bootstrap list — and the member operator creates the pod and
+// the Service; the pod is scheduled and waits at its gate. The caller requeues
+// until the pod has a node and the Service has published its NodePort, then
+// the next pass issues the certificate for that node IP (PKI runs before this
+// phase) and this function adopts it: the learner is registered with the
+// adopted peer URL and the Member is re-projected with the real initial
+// cluster, which opens the gate (ADR-0030, ADR-0036).
 func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli *clientv3.Client, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
+	cli clientv3.Cluster, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
 	member := memberName(p.Quorum, p.DataPlane)
+	ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 
-	if p.PeerNodePort == 0 {
-		if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
-			nil, "existing", true, ""); err != nil {
-			return err
+	if !p.adopted() {
+		if !p.observed() {
+			// Shells of a running quorum's joiners are state existing from the
+			// start, so the pod carries the one-shot stale-data wipe.
+			if err := r.projectMember(ctx, q, ref, *p, nil, clusterStateExisting, false, ""); err != nil {
+				return err
+			}
+			return errAwaitingScheduling
 		}
-		remote, err := r.dataplaneClient(ctx, p.DataPlane)
-		if err != nil {
-			return err
-		}
-		live, err := currentMember(ctx, remote, q.Name, member)
-		if err != nil {
-			return fmt.Errorf("reading joining Member %s: %w", member, err)
-		}
-		if live == nil || live.Status.PeerNodePort == 0 {
-			return errAwaitingMemberPorts
-		}
-		p.PeerNodePort = live.Status.PeerNodePort
-		p.ClientNodePort = live.Status.ClientNodePort
+		p.adopt()
 	}
 
 	// Stale data from a previous membership would make the joiner resume
@@ -289,7 +294,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 		Name: member, PeerURL: memberPeerURL(*p),
 	})
 	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
-		initialCluster, "existing", true, ""); err != nil {
+		initialCluster, clusterStateExisting, true, ""); err != nil {
 		return err
 	}
 

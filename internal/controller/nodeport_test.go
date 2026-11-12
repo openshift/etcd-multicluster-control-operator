@@ -183,7 +183,7 @@ var _ = Describe("mergeMemberSpec", func() {
 	peers := []memberv1alpha1.MemberPeer{{Name: "c-dp1", PeerURL: "https://10.0.0.1:32001"}}
 	otherPeers := []memberv1alpha1.MemberPeer{{Name: "c-dp2", PeerURL: "https://10.0.0.2:32002"}}
 	desired := memberv1alpha1.MemberSpec{
-		Image: "new", DataDir: "/desired", InitialCluster: peers, InitialClusterState: "new",
+		Image: "new", DataDir: "/desired", InitialCluster: peers, InitialClusterState: clusterStateNew,
 	}
 	existing := memberv1alpha1.MemberSpec{
 		Image: "live", DataDir: "/live", InitialClusterState: "existing",

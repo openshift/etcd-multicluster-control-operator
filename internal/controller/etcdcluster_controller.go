@@ -75,12 +75,6 @@ type EtcdClusterReconciler struct {
 	// override (#18, ADR-0035).
 	AWSSTSRoleARN string
 
-	// MaxMembersPerNode caps how many member pods may share one node
-	// (0 = uncapped). etcd is fsync-sensitive, so density is a
-	// correctness constraint in production; the kind harness (one node
-	// per plane) runs uncapped (ADR-0030).
-	MaxMembersPerNode int
-
 	// AWSNLB configures the operator-owned fleet NLB. Nil (or incomplete)
 	// means the aws-nlb endpoint provider is unavailable: quorums that
 	// select it report EndpointReady=False/ProviderNotConfigured and
@@ -206,7 +200,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Resolve data-plane clients and each member's node (name + IP).
+	// Resolve data-plane clients and each member's placement: its plane, its
+	// zone under clusterZone, and the node and address it has adopted so far.
+	// No node is selected here (ADR-0036).
 	placements, err := r.resolvePlacements(ctx, &quorum)
 	if err != nil {
 		return r.placementFailed(ctx, &quorum, err), nil
@@ -231,6 +227,14 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	setCondition(ctx, r, &quorum, conditionPKIReady, metav1.ConditionTrue, "Issued",
 		"All member and client certificates are ready")
 
+	// Re-advertise (ADR-0036): a member whose pod moved to another node IP is
+	// re-adopted — certificate (above), peer URL, projected address — before
+	// membership or projection act on stale addresses.
+	if err := r.reconcileAddresses(ctx, &quorum, placements); err != nil {
+		log.Error(err, "Re-advertise failed")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+
 	// Membership reconciliation (ADR-0019): align live membership with
 	// spec before steady-state projection — a joining member's pod must
 	// not start before its learner entry exists. An unreachable quorum
@@ -243,9 +247,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			fmt.Sprintf("aligning membership with spec: %d to add, %d to remove, %d learners to promote",
 				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
 		if err := r.reconcileMembership(ctx, &quorum, placements); err != nil {
-			if errors.Is(err, errAwaitingMemberPorts) {
-				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingNodePorts",
-					"Waiting for a joining member's Service to publish its peer NodePort")
+			if errors.Is(err, errAwaitingScheduling) {
+				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
+					"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
 				return ctrl.Result{RequeueAfter: requeuePKI}, nil
 			}
 			log.Error(err, "Membership change failed")
@@ -257,9 +261,11 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
-	// CR on every data plane (ADR-0014). The bootstrap flags are only
-	// projected once every member has published the NodePorts its
-	// Service was assigned (ADR-0030); until then the members wait.
+	// CR on every data plane (ADR-0014). A new member is projected as a
+	// shell and its pod scheduled; the founding set's addresses are adopted
+	// and the bootstrap flags projected together once every pod has a node
+	// and every Service its NodePorts (ADR-0030, ADR-0036); until then the
+	// members wait.
 	ready, err = r.projectMembers(ctx, &quorum, placements, targetGroupARN)
 	if err != nil {
 		log.Error(err, "Failed to project members to data planes")
@@ -267,8 +273,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingNodePorts",
-			"Waiting for every member's Service to publish its assigned peer NodePort")
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingScheduling",
+			"Waiting for every member pod to be scheduled and its Service to publish its NodePort, so its node address can be adopted")
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 

@@ -51,73 +51,50 @@ func zonedNode(name, zone, ip string) corev1.Node {
 	return n
 }
 
-var _ = Describe("zone and node choice", func() {
-	choose := func(planeZones []string, occupied map[string]bool, nodes ...corev1.Node) (string, *corev1.Node, error) {
-		return chooseZoneNode("plane", zoneList(planeZones...), occupied, nodes, nil, 0)
+var _ = Describe("zone choice", func() {
+	choose := func(planeZones []string, occupied map[string]bool) (string, error) {
+		return chooseZone("plane", zoneList(planeZones...), occupied)
 	}
-	nodeA := zonedNode("n-a", zoneAName, "10.0.0.1")
-	nodeB := zonedNode("n-b", zoneBName, "10.0.0.2")
-	nodeC := zonedNode("n-c", zoneCName, "10.0.0.3")
 
-	It("takes the alphabetically first free zone that has a Ready node, and that zone's node", func() {
-		zone, node, err := choose([]string{zoneCName, zoneBName, zoneAName}, map[string]bool{}, nodeC, nodeB)
+	It("takes the alphabetically first free zone of the plane", func() {
+		zone, err := choose([]string{zoneCName, zoneBName, zoneAName}, map[string]bool{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(zone).To(Equal(zoneBName))
-		Expect(node.Name).To(Equal("n-b"), "the anchor, and so the advertised address, is in the member's zone")
+		Expect(zone).To(Equal(zoneAName))
 	})
 
-	It("never reuses an occupied zone, even one holding the only node", func() {
-		_, _, err := choose([]string{zoneAName, zoneBName}, map[string]bool{zoneAName: true}, nodeA)
-		noZone, ok := errors.AsType[*noZoneAvailableError](err)
-		Expect(ok).To(BeTrue())
-		Expect(noZone.lacking).To(Equal([]string{zoneBName}), "b is free but has no node")
-	})
-
-	It("skips a free zone without a node rather than anchoring the member in another zone", func() {
-		zone, node, err := choose([]string{zoneAName, zoneBName, zoneCName}, map[string]bool{zoneAName: true}, nodeA, nodeC)
+	It("never reuses an occupied zone", func() {
+		zone, err := choose([]string{zoneAName, zoneBName, zoneCName}, map[string]bool{zoneAName: true, zoneBName: true})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(zone).To(Equal(zoneCName))
-		Expect(node.Name).To(Equal("n-c"))
 	})
 
-	It("fails when every zone is occupied", func() {
-		_, _, err := choose([]string{zoneAName}, map[string]bool{zoneAName: true}, nodeA)
+	It("needs no node anywhere: a zone is eligible by its subnets alone", func() {
+		// chooseZone takes no node argument at all (ADR-0036 I1); this is the
+		// guard that the choice cannot grow a node dependency without the
+		// signature changing.
+		zone, err := choose([]string{zoneBName}, map[string]bool{zoneAName: true})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(zone).To(Equal(zoneBName))
+	})
+
+	It("fails, naming the occupied zones, when every zone is occupied", func() {
+		_, err := choose([]string{zoneAName}, map[string]bool{zoneAName: true})
 		noZone, ok := errors.AsType[*noZoneAvailableError](err)
 		Expect(ok).To(BeTrue())
-		Expect(noZone.lacking).To(BeEmpty())
+		Expect(noZone.occupied).To(Equal([]string{zoneAName}))
 		Expect(err.Error()).To(ContainSubstring("taken"))
 	})
 
 	It("fails with no zones at all", func() {
-		_, _, err := choose(nil, map[string]bool{}, nodeA)
-		_, ok := errors.AsType[*noZoneAvailableError](err)
+		_, err := choose(nil, map[string]bool{})
+		noZone, ok := errors.AsType[*noZoneAvailableError](err)
 		Expect(ok).To(BeTrue())
+		Expect(noZone.Error()).To(ContainSubstring("no zones"))
 	})
 
-	It("ignores NotReady and cordoned nodes", func() {
-		down := zonedNode("n-a", zoneAName, "10.0.0.1")
-		down.Status.Conditions[0].Status = corev1.ConditionFalse
-		cordoned := zonedNode("n-b", zoneBName, "10.0.0.2")
-		cordoned.Spec.Unschedulable = true
-		zone, _, err := choose([]string{zoneAName, zoneBName, zoneCName}, map[string]bool{}, down, cordoned, nodeC)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(zone).To(Equal(zoneCName))
-	})
-
-	It("takes the least-occupied node within the chosen zone", func() {
-		busy := zonedNode("a-busy", zoneAName, "10.0.0.4")
-		idle := zonedNode("b-idle", zoneAName, "10.0.0.5")
-		_, node, err := chooseZoneNode("plane", zoneList(zoneAName), map[string]bool{}, []corev1.Node{busy, idle},
-			map[string]int{"a-busy": 1}, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(node.Name).To(Equal("b-idle"))
-	})
-
-	It("describes an exhausted plane and the free zones lacking nodes", func() {
+	It("describes an exhausted plane", func() {
 		err := &noZoneAvailableError{plane: "dp3", offered: []string{zoneAName}, occupied: []string{zoneAName, zoneBName}}
 		Expect(err.Error()).To(And(ContainSubstring("dp3"), ContainSubstring(zoneBName), ContainSubstring("taken")))
-		err.lacking = []string{zoneCName}
-		Expect(err.Error()).To(And(ContainSubstring("[us-east-2c]"), ContainSubstring("no Ready schedulable node")))
 	})
 })
 
@@ -314,14 +291,12 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 	}
 
 	// existing is a Member already projected on a plane.
-	existing := func(plane, zone, node string, pvc bool) memberv1alpha1.Member {
+	existing := func(plane, zone, node string) memberv1alpha1.Member {
 		m := memberv1alpha1.Member{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "zq", Name: memberName("zq", plane)},
 			Spec:       memberv1alpha1.MemberSpec{NodeName: node, Zone: zone},
 		}
-		if pvc {
-			m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{}}}
-		}
+		m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{}}}
 		return m
 	}
 
@@ -334,28 +309,10 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 	}
 	all := []string{zoneAName, zoneBName, zoneCName}
 
-	// everyZone is a plane's anchors as the harness keeps them: a Ready node
-	// in each of the three zones.
-	everyZone := func(prefix, ipPrefix string) []corev1.Node {
-		return []corev1.Node{
-			zonedNode(prefix+"-a", zoneAName, ipPrefix+".1"),
-			zonedNode(prefix+"-b", zoneBName, ipPrefix+".2"),
-			zonedNode(prefix+"-c", zoneCName, ipPrefix+".3"),
-		}
-	}
-	zoneOfNode := func(nodeName string, nodes []corev1.Node) string {
-		for i := range nodes {
-			if nodes[i].Name == nodeName {
-				return nodeZone(&nodes[i])
-			}
-		}
-		return ""
-	}
-
-	It("assigns every new member a distinct zone at launch, anchored in that zone", func() {
+	It("assigns every new member a distinct zone at launch with no node anywhere", func() {
 		planes := map[string]plane{}
 		for _, n := range []string{"za-dp1", "za-dp2", "za-dp3"} {
-			planes[n] = plane{pvc: true, zones: all, nodes: everyZone(n, "10.1.1")}
+			planes[n] = plane{pvc: true, zones: all} // zero nodes on every plane
 		}
 		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "za-dp1", "za-dp2", "za-dp3")
 
@@ -363,70 +320,80 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(zonesOf(got)).To(Equal(map[string]string{"za-dp1": zoneAName, "za-dp2": zoneBName, "za-dp3": zoneCName}))
 		for _, p := range got {
-			Expect(zoneOfNode(p.NodeName, planes[p.DataPlane].nodes)).To(Equal(p.Zone),
-				"the advertised anchor node of %s is in the member's zone", p.DataPlane)
+			Expect(p.NodeName).To(BeEmpty(), "control selects no node (I1)")
+			Expect(p.NodeIP).To(BeEmpty())
+			Expect(p.adopted()).To(BeFalse())
 		}
 	})
 
-	It("holds a PVC-backed member to the same invariant as a hostPath one", func() {
-		for _, pvc := range []bool{true, false} {
-			d1, d2 := "zb-dp1", "zb-dp2"
-			if !pvc {
-				d1, d2 = "zb-hp1", "zb-hp2"
-			}
-			planes := map[string]plane{
-				d1: {pvc: pvc, zones: all, nodes: everyZone(d1, "10.2.1"),
-					members: []memberv1alpha1.Member{existing(d1, zoneAName, d1+"-a", pvc)}},
-				d2: {pvc: pvc, zones: all, nodes: everyZone(d2, "10.2.2")},
-			}
-			q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, d1, d2)
-
-			got, err := r.resolvePlacements(ctx, q)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(got[1].Zone).To(Equal(zoneBName))
-			Expect(got[1].NodeName).To(Equal(d2+"-b"), "pvc=%v: not the lower-named node, the one in the zone", pvc)
-			Expect(got[1].NodeIP).To(Equal("10.2.2.2"))
-		}
-	})
-
-	It("skips a free zone the plane has no node in and takes the next", func() {
+	It("does not look at nodes: planes with nodes in other zones place the same", func() {
 		planes := map[string]plane{
-			"zc-dp1": {pvc: true, zones: all, nodes: everyZone("zc-dp1", "10.3.1"),
-				members: []memberv1alpha1.Member{existing("zc-dp1", zoneAName, "zc-dp1-a", true)}},
-			// dp2 has anchors only in a and c: b is free but unanchored.
-			"zc-dp2": {pvc: true, zones: all, nodes: []corev1.Node{
-				zonedNode("zc-dp2-a", zoneAName, "10.3.2.1"), zonedNode("zc-dp2-c", zoneCName, "10.3.2.3"),
-			}},
+			"zb-dp1": {pvc: true, zones: all, nodes: []corev1.Node{zonedNode("zb-dp1-c", zoneCName, "10.2.1.3")}},
+			"zb-dp2": {pvc: false, zones: all, nodes: []corev1.Node{zonedNode("zb-dp2-c", zoneCName, "10.2.2.3")}},
 		}
-		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zc-dp1", "zc-dp2")
+		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zb-dp1", "zb-dp2")
 
 		got, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(got[1].Zone).To(Equal(zoneCName))
-		Expect(got[1].NodeName).To(Equal("zc-dp2-c"))
+		Expect(zonesOf(got)).To(Equal(map[string]string{"zb-dp1": zoneAName, "zb-dp2": zoneBName}),
+			"a zone with zero nodes is eligible; the only node being in c changes nothing")
+	})
+
+	It("reads an existing member's adopted and observed placement from its Member", func() {
+		m := existing("zc-dp1", zoneAName, "adopted-node")
+		m.Spec.AdvertisedAddress = "10.3.1.1"
+		m.Spec.InitialCluster = []memberv1alpha1.MemberPeer{{Name: "x", PeerURL: "https://10.3.1.1:1"}}
+		m.Spec.InitialClusterState = clusterStateNew
+		m.Status = memberv1alpha1.MemberStatus{
+			NodeName: "other-node", NodeIP: "10.3.1.9", ClientNodePort: 30001, PeerNodePort: 30002,
+		}
+		planes := map[string]plane{"zc-dp1": {pvc: true, zones: all, members: []memberv1alpha1.Member{m}}}
+		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zc-dp1")
+
+		got, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		p := got[0]
+		Expect(p.NodeName).To(Equal("adopted-node"))
+		Expect(p.NodeIP).To(Equal("10.3.1.1"))
+		Expect(p.ObservedNodeName).To(Equal("other-node"))
+		Expect(p.ObservedNodeIP).To(Equal("10.3.1.9"))
+		Expect(p.PeerNodePort).To(Equal(int32(30002)))
+		Expect(p.Bootstrapped).To(BeTrue())
+		Expect(p.PVCBacked).To(BeTrue())
+		Expect(p.moved()).To(BeTrue())
 	})
 
 	It("re-derives a recreated member's zone from the members that never left", func() {
 		planes := map[string]plane{
-			"zd-dp1": {pvc: true, zones: all, nodes: everyZone("zd-dp1", "10.4.1")},
-			"zd-dp2": {pvc: true, zones: all, nodes: everyZone("zd-dp2", "10.4.2"),
-				members: []memberv1alpha1.Member{existing("zd-dp2", zoneBName, "zd-dp2-b", true)}},
-			"zd-dp3": {pvc: true, zones: all, nodes: everyZone("zd-dp3", "10.4.3"),
-				members: []memberv1alpha1.Member{existing("zd-dp3", zoneCName, "zd-dp3-c", true)}},
+			"zd-dp1": {pvc: true, zones: all},
+			"zd-dp2": {pvc: true, zones: all, members: []memberv1alpha1.Member{existing("zd-dp2", zoneBName, "")}},
+			"zd-dp3": {pvc: true, zones: all, members: []memberv1alpha1.Member{existing("zd-dp3", zoneCName, "")}},
 		}
 		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zd-dp1", "zd-dp2", "zd-dp3")
 
 		got, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(zonesOf(got)).To(Equal(map[string]string{"zd-dp1": zoneAName, "zd-dp2": zoneBName, "zd-dp3": zoneCName}))
-		Expect(got[0].NodeName).To(Equal("zd-dp1-a"))
-		Expect(got[1].NodeName).To(Equal("zd-dp2-b"), "an existing member keeps its node while Ready")
+	})
+
+	It("counts the retiring member's zone free: its plane is no longer in spec", func() {
+		// dp1 held zone a and was swapped out for dp4; dp2 and dp3 never left.
+		planes := map[string]plane{
+			"zr-dp4": {pvc: true, zones: all},
+			"zr-dp2": {pvc: true, zones: all, members: []memberv1alpha1.Member{existing("zr-dp2", zoneBName, "")}},
+			"zr-dp3": {pvc: true, zones: all, members: []memberv1alpha1.Member{existing("zr-dp3", zoneCName, "")}},
+		}
+		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zr-dp4", "zr-dp2", "zr-dp3")
+
+		got, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got[0].Zone).To(Equal(zoneAName))
 	})
 
 	It("keeps an existing member's zone even when its plane's zones changed", func() {
 		planes := map[string]plane{
-			"ze-dp1": {pvc: true, zones: []string{zoneBName}, nodes: everyZone("ze-dp1", "10.5.1"),
-				members: []memberv1alpha1.Member{existing("ze-dp1", zoneAName, "ze-dp1-a", true)}},
+			"ze-dp1": {pvc: true, zones: []string{zoneBName},
+				members: []memberv1alpha1.Member{existing("ze-dp1", zoneAName, "")}},
 		}
 		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "ze-dp1")
 
@@ -435,27 +402,11 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		Expect(got[0].Zone).To(Equal(zoneAName), "Member.spec.zone is immutable; zone changes roll through replacement")
 	})
 
-	It("keeps an existing member in its zone when its anchor node goes away, never moving it across zones", func() {
-		down := zonedNode("zf-dp1-a", zoneAName, "10.6.1.1")
-		down.Status.Conditions[0].Status = corev1.ConditionFalse
-		planes := map[string]plane{
-			"zf-dp1": {pvc: true, zones: all, nodes: append(everyZone("zf-dp1", "10.6.1")[1:], down),
-				members: []memberv1alpha1.Member{existing("zf-dp1", zoneAName, "zf-dp1-a", true)}},
-		}
-		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zf-dp1")
-
-		_, err := r.resolvePlacements(ctx, q)
-		Expect(err).To(HaveOccurred(), "no other node in zone a: the member is not re-anchored in b or c")
-		_, isNoZone := errors.AsType[*noZoneAvailableError](err)
-		Expect(isNoZone).To(BeFalse())
-	})
-
 	It("withholds the member with NoZoneAvailable when the plane's zones are exhausted", func() {
 		planes := map[string]plane{
-			"zg-dp1": {pvc: true, zones: all, nodes: everyZone("zg-dp1", "10.7.1"),
-				members: []memberv1alpha1.Member{existing("zg-dp1", zoneAName, "zg-dp1-a", true)}},
+			"zg-dp1": {pvc: true, zones: all, members: []memberv1alpha1.Member{existing("zg-dp1", zoneAName, "")}},
 			// dp2 only reaches the zone dp1 already holds.
-			"zg-dp2": {pvc: true, zones: []string{zoneAName}, nodes: everyZone("zg-dp2", "10.7.2")},
+			"zg-dp2": {pvc: true, zones: []string{zoneAName}},
 		}
 		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zg-dp1", "zg-dp2")
 
@@ -464,32 +415,10 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		Expect(ok).To(BeTrue(), "got %v", err)
 		Expect(noZone.plane).To(Equal("zg-dp2"))
 		Expect(noZone.occupied).To(Equal([]string{zoneAName}))
-		Expect(noZone.lacking).To(BeEmpty())
-	})
-
-	It("withholds the member, naming the free zones, when none of them has a Ready node", func() {
-		for _, pvc := range []bool{true, false} {
-			d1, d2 := "zh-dp1", "zh-dp2"
-			if !pvc {
-				d1, d2 = "zh-hp1", "zh-hp2"
-			}
-			planes := map[string]plane{
-				d1: {pvc: pvc, zones: all, nodes: everyZone(d1, "10.8.1"),
-					members: []memberv1alpha1.Member{existing(d1, zoneAName, d1+"-a", pvc)}},
-				d2: {pvc: pvc, zones: all, nodes: []corev1.Node{zonedNode(d2+"-a", zoneAName, "10.8.2.1")}},
-			}
-			q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, d1, d2)
-
-			_, err := r.resolvePlacements(ctx, q)
-			noZone, ok := errors.AsType[*noZoneAvailableError](err)
-			Expect(ok).To(BeTrue(), "pvc=%v: got %v", pvc, err)
-			Expect(noZone.plane).To(Equal(d2))
-			Expect(noZone.lacking).To(Equal([]string{zoneBName, zoneCName}))
-		}
 	})
 
 	It("withholds a member of a plane that has no reconciled zones", func() {
-		planes := map[string]plane{"zi-dp1": {pvc: true, nodes: everyZone("zi-dp1", "10.9.1")}}
+		planes := map[string]plane{"zi-dp1": {pvc: true}}
 		q := setup(etcdclusterv1alpha1.FailureDomainClusterZone, planes, "zi-dp1")
 
 		_, err := r.resolvePlacements(ctx, q)
@@ -497,12 +426,9 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		Expect(ok).To(BeTrue(), "got %v", err)
 	})
 
-	It("assigns no zone under cluster and leaves the placement as before", func() {
+	It("assigns no zone under cluster", func() {
 		d1, d2 := "zj-dp1", "zj-dp2"
-		planes := map[string]plane{
-			d1: {nodes: []corev1.Node{zonedNode("n1", zoneAName, "10.0.0.1")}},
-			d2: {zones: all, nodes: []corev1.Node{zonedNode("n2", zoneAName, "10.0.0.2")}},
-		}
+		planes := map[string]plane{d1: {}, d2: {zones: all}}
 		q := setup(etcdclusterv1alpha1.FailureDomainCluster, planes, d1, d2)
 		none := map[string]string{d1: "", d2: ""}
 
@@ -523,6 +449,19 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 			"a member born without a zone never gains one in place")
 	})
 
+	It("lets control change the node and address of a live Member but never erase them", func() {
+		const oldIP, newIP = "10.5.5.1", "10.5.5.2"
+		live := memberv1alpha1.MemberSpec{NodeName: "node-old", AdvertisedAddress: oldIP, Image: "image-live", Zone: zoneAName}
+		got := mergeMemberSpec(memberv1alpha1.MemberSpec{NodeName: "node-new", AdvertisedAddress: newIP, Image: "image-other"}, live, false)
+		Expect(got.NodeName).To(Equal("node-new"), "re-adoption writes the new node")
+		Expect(got.AdvertisedAddress).To(Equal(newIP))
+		Expect(got.Image).To(Equal("image-live"), "the image still rolls only through rollUpdate")
+
+		got = mergeMemberSpec(memberv1alpha1.MemberSpec{}, live, false)
+		Expect(got.NodeName).To(Equal("node-old"), "an unadopted placement must not blank an adopted member")
+		Expect(got.AdvertisedAddress).To(Equal(oldIP))
+	})
+
 	It("projects the assigned zone onto the Member at creation", func() {
 		for _, name := range []string{"zq-ca-tls", "zq-zk-dp1-tls"} {
 			Expect(k8sClient.Create(ctx, &corev1.Secret{
@@ -536,17 +475,20 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 			})
 		}
 		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "zq", Namespace: metav1.NamespaceDefault}}
-		p := memberPlacement{Quorum: "zq", DataPlane: "zk-dp1", NodeName: "n1", NodeIP: "10.7.7.7", Zone: zoneBName}
+		p := memberPlacement{Quorum: "zq", DataPlane: "zk-dp1", Zone: zoneBName}
 		plane := tgbPlaneClient()
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 
-		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, "new", false, "", nil)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
 		var m memberv1alpha1.Member
 		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
+		Expect(m.Spec.NodeName).To(BeEmpty(), "projected as a shell: no node, no address")
+		Expect(m.Spec.AdvertisedAddress).To(BeEmpty())
+		Expect(m.Spec.InitialCluster).To(BeEmpty())
 
 		p.Zone = zoneCName // a later reconcile would assign differently; the live value wins
-		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, "new", false, "", nil)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
 		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
 	})

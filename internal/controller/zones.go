@@ -51,22 +51,19 @@ const (
 )
 
 // noZoneAvailableError reports that a plane cannot take a new member under
-// clusterZone: it offers no zone the cluster's other members have not
-// taken, or none of the free zones has a Ready schedulable node to anchor
-// the member (its advertised address is that node's IP, so the node must be
-// in the member's zone). The member is not projected: the cluster stays
-// degraded rather than violate the policy.
+// clusterZone: it offers no zone the cluster's other members have not taken.
+// The member is not projected: the cluster stays degraded rather than violate
+// the policy.
 type noZoneAvailableError struct {
 	plane    string
 	offered  []string // the plane's zones
 	occupied []string // zones held by the cluster's other members
-	lacking  []string // free zones with no Ready schedulable node
 }
 
 func (e *noZoneAvailableError) Error() string {
 	why := "every zone of the plane is taken by the cluster's other members"
-	if len(e.lacking) > 0 {
-		why = fmt.Sprintf("free zone(s) [%s] have no Ready schedulable node to anchor the member", strings.Join(e.lacking, " "))
+	if len(e.offered) == 0 {
+		why = "the plane reports no zones"
 	}
 	return fmt.Sprintf("no availability zone available for a member on %s: %s (plane zones: [%s]; occupied: [%s])",
 		e.plane, why, strings.Join(e.offered, " "), strings.Join(e.occupied, " "))
@@ -97,42 +94,21 @@ func sortedKeys(set map[string]bool) []string {
 	return keys
 }
 
-// chooseZoneNode picks the zone and the node of a new member on a plane.
-// Candidate zones are the plane's zones that no other member of the cluster
-// holds (occupied), taken alphabetically; the first one where the node
-// selection succeeds restricted to that zone wins (density, then name,
-// within the zone). Every backing is held to the same invariant — the
-// member's zone, its anchor node's zone (the advertised address) and its
-// pod's zone are one — so a zone without a Ready schedulable node is not a
-// candidate however the data is stored: losing another zone must never
-// take out a member advertised through it. A *noZoneAvailableError names
-// the free zones lacking nodes when nothing qualifies.
-func chooseZoneNode(plane string, planeZones []etcdclusterv1alpha1.DataplaneZone, occupied map[string]bool,
-	nodes []corev1.Node, density map[string]int, maxPerNode int) (string, *corev1.Node, error) {
-
+// chooseZone picks the zone of a new member on a plane: the plane's first
+// zone, alphabetically, that no other member of the cluster holds (occupied).
+// Zones are the plane's registered subnets' zones, so a zone with no node is
+// as eligible as one with many: the member pod is created pending in the
+// chosen zone and the plane (Karpenter on Auto Mode) provides the node. The
+// control operator never looks at nodes to decide (ADR-0036 I1). A
+// *noZoneAvailableError names the occupied zones when nothing qualifies.
+func chooseZone(plane string, planeZones []etcdclusterv1alpha1.DataplaneZone, occupied map[string]bool) (string, error) {
 	offered := zoneNames(planeZones)
-	var lacking []string
 	for _, z := range offered {
-		if occupied[z] {
-			continue
-		}
-		if node, err := selectNode(nodesInZone(nodes, z), "", plane, density, maxPerNode); err == nil {
-			return z, node, nil
-		}
-		lacking = append(lacking, z)
-	}
-	return "", nil, &noZoneAvailableError{plane: plane, offered: offered, occupied: sortedKeys(occupied), lacking: lacking}
-}
-
-// nodesInZone filters nodes to the zone.
-func nodesInZone(nodes []corev1.Node, zone string) []corev1.Node {
-	var out []corev1.Node
-	for i := range nodes {
-		if nodeZone(&nodes[i]) == zone {
-			out = append(out, nodes[i])
+		if !occupied[z] {
+			return z, nil
 		}
 	}
-	return out
+	return "", &noZoneAvailableError{plane: plane, offered: offered, occupied: sortedKeys(occupied)}
 }
 
 // observedMemberZone is the availability zone the member's pod actually
@@ -159,16 +135,20 @@ func observedMemberZone(ctx context.Context, remote client.Client, qm *memberv1a
 }
 
 // observeZones returns the zone of the member's pod and the zone of its
-// anchor node (spec.nodeName, whose IP is advertised) when the policy cares
-// (clusterZone), else empty: cluster does not verify zones, so it spends no
-// API calls on them. Either is "" when it cannot be observed.
+// advertised node (spec.nodeName, whose IP is advertised) when the policy
+// cares (clusterZone), else empty: cluster does not verify zones, so it
+// spends no API calls on them. Either is "" when it cannot be observed. The
+// two are the same node by construction (ADR-0036 I3); comparing them stays
+// as a defensive check.
 func observeZones(ctx context.Context, remote client.Client, qm *memberv1alpha1.Member, policy string) (pod, anchor string) {
 	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
 		return "", ""
 	}
-	var node corev1.Node
-	if err := remote.Get(ctx, client.ObjectKey{Name: qm.Spec.NodeName}, &node); err == nil {
-		anchor = nodeZone(&node)
+	if qm.Spec.NodeName != "" {
+		var node corev1.Node
+		if err := remote.Get(ctx, client.ObjectKey{Name: qm.Spec.NodeName}, &node); err == nil {
+			anchor = nodeZone(&node)
+		}
 	}
 	return observedMemberZone(ctx, remote, qm), anchor
 }
@@ -222,7 +202,7 @@ func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus
 	for _, m := range members {
 		if a := anchors[m.Name]; a != "" && m.Zone != "" && a != m.Zone {
 			return placementVerdict{metav1.ConditionFalse, reasonAnchorZoneMismatch,
-				fmt.Sprintf("member %s runs in zone %s but is advertised through an anchor node in zone %s", m.Name, m.Zone, a)}
+				fmt.Sprintf("member %s runs in zone %s but advertises the address of a node in zone %s", m.Name, m.Zone, a)}
 		}
 		if anchors[m.Name] == "" && m.Zone != "" {
 			unknown = append(unknown, m.Name)
@@ -230,7 +210,7 @@ func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus
 	}
 	if len(unknown) > 0 {
 		return placementVerdict{metav1.ConditionFalse, reasonZoneUnknown,
-			fmt.Sprintf("the zone of member(s) %s (pod or anchor node) could not be observed yet", strings.Join(unknown, ", "))}
+			fmt.Sprintf("the zone of member(s) %s (pod or advertised node) could not be observed yet", strings.Join(unknown, ", "))}
 	}
 	return placementVerdict{metav1.ConditionTrue, reasonDistinctZones,
 		fmt.Sprintf("%d member(s) in distinct zones on distinct Dataplanes", len(members))}

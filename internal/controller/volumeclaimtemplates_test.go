@@ -140,7 +140,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		templates := []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: claimSpec("8Gi")}}
 
 		Expect(r.projectMemberOn(ctx, q, remote, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane},
-			p, nil, "new", false, "", templates)).To(Succeed())
+			p, nil, clusterStateNew, false, "", templates)).To(Succeed())
 
 		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
 		Expect(m.Spec.DataDir).To(BeEmpty(), "a PVC member has no host path")
@@ -156,8 +156,8 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		changed := []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: claimSpec("20Gi")}}
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 
-		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, "new", false, "", bornWith)).To(Succeed())
-		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, "new", false, "", changed)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "", bornWith)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "", changed)).To(Succeed())
 
 		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
 		Expect(m.Spec.VolumeClaimTemplates).To(HaveLen(1))
@@ -170,8 +170,8 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		r, q, remote, p := newProjection("vct-hostpath")
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 
-		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, "new", false, "", nil)).To(Succeed())
-		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, "new", false, "",
+		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
+		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "",
 			[]memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: claimSpec("8Gi")}})).To(Succeed())
 
 		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
@@ -187,7 +187,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		}
 
 		err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: dpName},
-			memberPlacement{Quorum: q.Name, DataPlane: dpName}, nil, "new", false, "")
+			memberPlacement{Quorum: q.Name, DataPlane: dpName}, nil, clusterStateNew, false, "")
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("#15"))
 
@@ -204,7 +204,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		}
 
 		err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: dpName},
-			memberPlacement{Quorum: q.Name, DataPlane: dpName}, nil, "new", false, "")
+			memberPlacement{Quorum: q.Name, DataPlane: dpName}, nil, clusterStateNew, false, "")
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(`"logs"`))
 		Expect(err.Error()).To(ContainSubstring("data"))

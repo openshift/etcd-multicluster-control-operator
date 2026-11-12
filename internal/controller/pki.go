@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"strings"
@@ -78,8 +80,8 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		return false, err
 	}
 
-	// One serving certificate per member: SANs cover the advertised node
-	// IP (peers and clients connect there — ADR-0013), the node name, and
+	// One serving certificate per member: SANs cover the member's node IP
+	// (peers and clients connect there — ADR-0013), the node name, and
 	// the quorum VIP (clients reaching a member through the endpoint —
 	// ADR-0010/0022). A single cert serves both listeners and the peer
 	// client-auth role. For provider aws-nlb the VIP is the operator-
@@ -91,12 +93,24 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	}
 	for _, p := range placements {
 		member := memberName(q.Name, p.DataPlane)
+		// The node SANs follow the member's TARGET address (ADR-0036): the
+		// observed node of a member awaiting adoption, or the new node of one
+		// that moved, so the certificate is re-issued before the address is
+		// adopted. A member not scheduled yet gets the VIP SANs alone — the pod
+		// mounts the Secret from the start, so it must exist.
+		dnsNames, ipAddresses := append([]string{}, vipSANs.dns...), append([]string{}, vipSANs.ips...)
+		if p.targetNode() != "" {
+			dnsNames = append([]string{p.targetNode()}, dnsNames...)
+		}
+		if p.targetIP() != "" {
+			ipAddresses = append([]string{p.targetIP()}, ipAddresses...)
+		}
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
 			Spec: certmanagerv1.CertificateSpec{
 				CommonName:  member,
-				DNSNames:    append([]string{p.NodeName}, vipSANs.dns...),
-				IPAddresses: append([]string{p.NodeIP}, vipSANs.ips...),
+				DNSNames:    dnsNames,
+				IPAddresses: ipAddresses,
 				Usages: []certmanagerv1.KeyUsage{
 					certmanagerv1.UsageServerAuth,
 					certmanagerv1.UsageClientAuth,
@@ -121,7 +135,11 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		return false, err
 	}
 
-	// Readiness: every certificate must report Ready=True.
+	// Readiness: every certificate must report Ready=True, and every member's
+	// issued certificate must actually cover the member's target IP. cert-manager
+	// keeps reporting Ready while it re-issues for a changed spec, so the issued
+	// Secret is checked directly: a stale certificate must never reach a member
+	// that is about to advertise a new address (ADR-0036).
 	names := []string{q.Name + "-ca", q.Name + "-client"}
 	for _, p := range placements {
 		names = append(names, memberName(q.Name, p.DataPlane))
@@ -135,7 +153,44 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 			return false, nil
 		}
 	}
+	for _, p := range placements {
+		if p.targetIP() == "" {
+			continue
+		}
+		var secret corev1.Secret
+		err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: memberName(q.Name, p.DataPlane) + "-tls"}, &secret)
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !certCoversIP(secret.Data["tls.crt"], p.targetIP()) {
+			return false, nil
+		}
+	}
 	return true, nil
+}
+
+// certCoversIP reports whether the PEM certificate lists ip among its IP SANs.
+func certCoversIP(pemBytes []byte, ip string) bool {
+	want := net.ParseIP(ip)
+	if want == nil {
+		return false
+	}
+	for block, rest := pem.Decode(pemBytes); block != nil; block, rest = pem.Decode(rest) {
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		for _, have := range cert.IPAddresses {
+			if have.Equal(want) {
+				return true
+			}
+		}
+		return false // the leaf is the first certificate in the chain
+	}
+	return false
 }
 
 func certificateReady(cert *certmanagerv1.Certificate) bool {

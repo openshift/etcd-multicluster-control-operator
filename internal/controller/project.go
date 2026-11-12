@@ -37,23 +37,62 @@ import (
 // cert-manager renewals re-propagate on the next reconcile (ADR-0015).
 const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash"
 
+// The Member's initialClusterState: founding members bootstrap a new cluster,
+// joining members join an existing one.
+const (
+	clusterStateNew      = "new"
+	clusterStateExisting = "existing"
+)
+
 // projectMembers creates, on every data plane, the per-quorum namespace,
 // copies of the issued PKI Secrets, and the projected Member CR
 // (ADR-0014). Idempotent: spec drift updates the CR, which the member
 // operator resolves by restart-in-place.
 //
-// The founding member list needs every member's advertised peer NodePort,
-// which only exists once that member's Service has been created. On the
-// first pass the Members are projected with no initialCluster at all (the
-// member operator creates the Services and publishes the ports but starts
-// no pods); the caller requeues, reads the ports back, and the next pass
-// projects the complete list. ready is false until that is possible.
+// A new member is first projected as a shell — no node, no address, no
+// bootstrap list — so the member operator creates its Service and its pod and
+// the plane schedules it (ADR-0036). Once every founding member has been
+// scheduled and has published its NodePorts, the whole founding set is
+// adopted at once: each member's node and address are taken from where its
+// pod landed and every member receives the same static initial cluster
+// (ADR-0017). Joining members of a running quorum are adopted one at a time by
+// growMember. ready is false until every member has an adopted address.
 func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, targetGroupARN string) (ready bool, err error) {
 
-	// The founding member list, identical on every member (ADR-0017):
-	// a fresh quorum bootstraps statically, whatever its size.
-	initialCluster, ready := bootstrapPeerList(q, placements)
+	// A founding quorum is one whose members hold no bootstrap list yet and
+	// whose shells (or absent Members) are in state new; the members of a
+	// running quorum that are being grown are in state existing.
+	anyBootstrapped := false
+	for _, p := range placements {
+		anyBootstrapped = anyBootstrapped || p.Bootstrapped
+	}
+	state := clusterStateNew
+	if anyBootstrapped {
+		state = clusterStateExisting
+	}
+	foundingPending := false
+	for _, p := range placements {
+		if !p.Bootstrapped && ((p.Exists && p.State != clusterStateExisting) || (!p.Exists && !anyBootstrapped)) {
+			foundingPending = true
+		}
+	}
+
+	var initialCluster []memberv1alpha1.MemberPeer
+	if foundingPending {
+		ready := true
+		for _, p := range placements {
+			ready = ready && (p.adopted() || p.observed())
+		}
+		if ready {
+			for i := range placements {
+				if !placements[i].adopted() {
+					placements[i].adopt()
+				}
+			}
+			initialCluster, _ = bootstrapPeerList(q, placements)
+		}
+	}
 
 	for _, dp := range q.Spec.Dataplanes {
 		var placement memberPlacement
@@ -63,11 +102,16 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 				break
 			}
 		}
-		if err := r.projectMember(ctx, q, dp, placement, initialCluster, "new", false, targetGroupARN); err != nil {
-			return ready, err
+		if err := r.projectMember(ctx, q, dp, placement, initialCluster, state, false, targetGroupARN); err != nil {
+			return false, err
 		}
 	}
-	return ready, nil
+	for _, p := range placements {
+		if !p.adopted() {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // projectMember ensures one data plane's namespace, copied PKI Secrets,
@@ -264,13 +308,21 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 // created after it, and a live member is never flipped between hostPath
 // and PVC. The bootstrap flags are preserved only when they were already
 // projected. An empty initialCluster means the Member was projected
-// before its NodePorts were known; the completed list must then be
-// written, or the member would wait forever (ADR-0030).
+// before it was adopted; the completed list must then be written, or the
+// member would wait forever (ADR-0030, ADR-0036).
+//
+// The node and address are NOT immutable: control adopts them after
+// scheduling and re-adopts them when the member moves. They come from the
+// placement, which carries the live values until an adoption changes them; an
+// empty desired address never erases an adopted one.
 func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial bool) memberv1alpha1.MemberSpec {
 	desired.Image = existing.Image
 	if !refreshInitial && len(existing.InitialCluster) > 0 {
 		desired.InitialCluster = existing.InitialCluster
 		desired.InitialClusterState = existing.InitialClusterState
+	}
+	if desired.AdvertisedAddress == "" {
+		desired.NodeName, desired.AdvertisedAddress = existing.NodeName, existing.AdvertisedAddress
 	}
 	desired.DataDir = existing.DataDir
 	desired.VolumeClaimTemplates = existing.VolumeClaimTemplates

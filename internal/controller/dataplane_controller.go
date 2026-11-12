@@ -289,8 +289,11 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 	}
 }
 
-// probe checks that the Dataplane's kubeconfig resolves and its API
-// answers with a Ready schedulable node — what member placement needs.
+// probe checks that the Dataplane's client resolves and its API answers.
+// It no longer requires a Ready schedulable node: the control operator does
+// not select nodes (ADR-0036), and a plane that scales from zero — Karpenter
+// on Auto Mode launches the node for a pending member pod — is placeable with
+// none.
 func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) error {
 	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	if err != nil {
@@ -299,11 +302,8 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var nodes corev1.NodeList
-	if err := remote.List(cctx, &nodes); err != nil {
+	if err := remote.List(cctx, &nodes, client.Limit(1)); err != nil {
 		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
-	}
-	if _, err := selectNode(nodes.Items, "", dp.Name, nil, 0); err != nil {
-		return fmt.Errorf("%s on %s", err, dp.Name)
 	}
 	return nil
 }
