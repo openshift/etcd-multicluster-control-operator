@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -50,6 +51,11 @@ type memberPlacement struct {
 	NodeIP         string
 	ClientNodePort int32
 	PeerNodePort   int32
+	// Zone is the availability zone the member is constrained to (#8):
+	// the live Member's spec.zone, or — for a member about to be created
+	// under clusterZone — the zone assigned to it now. Empty under
+	// cluster.
+	Zone string
 }
 
 // bootstrapPeerList renders the founding members' initial cluster once
@@ -434,11 +440,24 @@ func (c *dataplaneCache) stsClientFor(ctx context.Context, cfg awssts.Config) (c
 // A Dataplane being deleted still resolves: its finalizer holds until
 // every member and projection has left it (ADR-0027).
 func (r *EtcdClusterReconciler) dataplaneClient(ctx context.Context, name string) (client.Client, error) {
+	_, remote, err := r.dataplaneAndClient(ctx, name)
+	return remote, err
+}
+
+// dataplaneAndClient is dataplaneClient that also returns the Dataplane
+// object, for callers that need its spec or observed zones.
+func (r *EtcdClusterReconciler) dataplaneAndClient(ctx context.Context, name string) (
+	*etcdclusterv1alpha1.Dataplane, client.Client, error) {
+
 	var dp etcdclusterv1alpha1.Dataplane
 	if err := r.Get(ctx, client.ObjectKey{Name: name}, &dp); err != nil {
-		return nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
+		return nil, nil, fmt.Errorf("reading Dataplane %s: %w", name, err)
 	}
-	return r.dataplane.dpClient(ctx, r.freshReader(), &dp)
+	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), &dp)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &dp, remote, nil
 }
 
 // nodeReady reports whether the node's Ready condition is True and it is
@@ -513,43 +532,100 @@ func currentMember(ctx context.Context, remote client.Client, quorum, member str
 	}
 }
 
+// planeState is what placement needs to know about one data plane.
+type planeState struct {
+	ref     etcdclusterv1alpha1.DataplaneReference
+	dp      *etcdclusterv1alpha1.Dataplane
+	nodes   []corev1.Node
+	density map[string]int
+	current *memberv1alpha1.Member
+}
+
 // resolvePlacements builds the client for every data plane and resolves
 // the member's node (name + internal IPv4) — the node the member pod pins
 // to and whose IP is the advertised address (ADR-0016) — plus the
 // NodePorts the member's Service was assigned, read back from its status.
+//
+// Under failureDomain clusterZone it also decides each NEW member's zone
+// (#8, ADR-0036): a zone of its plane that no other member of the cluster
+// holds, preferring a zone that already has a Ready node. A member that
+// already exists keeps its zone (Member.spec.zone is immutable), so every
+// replacement — the recreated member of a same-plane replace, the member of
+// a swapped-in plane, a grown plane — re-derives its zone from the zones of
+// the members that never left. When no zone qualifies the member is not
+// projected and the error is a *noZoneAvailableError.
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
-	placements := make([]memberPlacement, 0, len(q.Spec.Dataplanes))
-	for _, dp := range q.Spec.Dataplanes {
-		remote, err := r.dataplaneClient(ctx, dp.Name)
+	planes := make([]planeState, 0, len(q.Spec.Dataplanes))
+	for _, ref := range q.Spec.Dataplanes {
+		dp, remote, err := r.dataplaneAndClient(ctx, ref.Name)
 		if err != nil {
 			return nil, err
 		}
 		var nodes corev1.NodeList
 		if err := remote.List(ctx, &nodes); err != nil {
-			return nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
+			return nil, fmt.Errorf("listing nodes on %s: %w", ref.Name, err)
 		}
 		// Occupancy of every node on this plane, across all quorums: the
 		// same allocator serves every hub, so density is a plane-wide
 		// fact, not a per-quorum one (ADR-0030).
 		var members memberv1alpha1.MemberList
 		if err := remote.List(ctx, &members, client.InNamespace(metav1.NamespaceAll)); err != nil {
-			return nil, fmt.Errorf("listing Members on %s: %w", dp.Name, err)
+			return nil, fmt.Errorf("listing Members on %s: %w", ref.Name, err)
 		}
 		density := map[string]int{}
 		for i := range members.Items {
 			density[members.Items[i].Spec.NodeName]++
 		}
-		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, dp.Name))
+		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, ref.Name))
 		if err != nil {
-			return nil, fmt.Errorf("reading Member on %s: %w", dp.Name, err)
+			return nil, fmt.Errorf("reading Member on %s: %w", ref.Name, err)
 		}
-		nodeName := ""
-		if current != nil {
-			nodeName = current.Spec.NodeName
+		planes = append(planes, planeState{ref: ref, dp: dp, nodes: nodes.Items, density: density, current: current})
+	}
+
+	// Zones the cluster's existing members hold: a new member must avoid
+	// them. Existing members are never moved by this path.
+	clusterZone := q.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone
+	occupied := map[string]bool{}
+	if clusterZone {
+		for _, ps := range planes {
+			if ps.current != nil && ps.current.Spec.Zone != "" {
+				occupied[ps.current.Spec.Zone] = true
+			}
 		}
-		node, err := selectNode(nodes.Items, nodeName, dp.Name, density, r.MaxMembersPerNode)
+	}
+
+	placements := make([]memberPlacement, 0, len(planes))
+	for _, ps := range planes {
+		var node *corev1.Node
+		var err error
+		zone := ""
+		switch {
+		case ps.current != nil:
+			// An existing member keeps its zone and, while Ready, its node;
+			// under clusterZone the node must stay in the member's zone.
+			zone = ps.current.Spec.Zone
+			candidates := ps.nodes
+			if zone != "" {
+				candidates = nodesInZone(ps.nodes, zone)
+			}
+			node, err = selectNode(candidates, ps.current.Spec.NodeName, ps.ref.Name, ps.density, r.MaxMembersPerNode)
+			if err != nil && zone != "" {
+				err = fmt.Errorf("in zone %s: %w", zone, err)
+			}
+		case clusterZone:
+			zone, node, err = chooseZoneNode(ps.ref.Name, ps.dp.Status.Zones, occupied, ps.nodes, ps.density, r.MaxMembersPerNode)
+			if err == nil {
+				occupied[zone] = true
+			}
+			if _, ok := errors.AsType[*noZoneAvailableError](err); ok {
+				return nil, err
+			}
+		default:
+			node, err = selectNode(ps.nodes, "", ps.ref.Name, ps.density, r.MaxMembersPerNode)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("placing member on %s: %w", dp.Name, err)
+			return nil, fmt.Errorf("placing member on %s: %w", ps.ref.Name, err)
 		}
 		ip := ""
 		for _, a := range node.Status.Addresses {
@@ -558,14 +634,14 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 			}
 		}
 		if ip == "" {
-			return nil, fmt.Errorf("node %s on %s has no internal IP", node.Name, dp.Name)
+			return nil, fmt.Errorf("node %s on %s has no internal IP", node.Name, ps.ref.Name)
 		}
 		p := memberPlacement{
-			Quorum: q.Name, DataPlane: dp.Name, NodeName: node.Name, NodeIP: ip,
+			Quorum: q.Name, DataPlane: ps.ref.Name, NodeName: node.Name, NodeIP: ip, Zone: zone,
 		}
-		if current != nil {
-			p.ClientNodePort = current.Status.ClientNodePort
-			p.PeerNodePort = current.Status.PeerNodePort
+		if ps.current != nil {
+			p.ClientNodePort = ps.current.Status.ClientNodePort
+			p.PeerNodePort = ps.current.Status.PeerNodePort
 		}
 		placements = append(placements, p)
 	}

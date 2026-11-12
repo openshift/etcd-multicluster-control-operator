@@ -27,6 +27,13 @@ import (
 // quorum whose VIP is down still has a healthy raft group.
 const ConditionEndpointReady = "EndpointReady"
 
+// ConditionPlacementVerified reports whether the members' observed
+// placement satisfies spec.failureDomain: True when every member runs on a
+// distinct Dataplane (cluster) and, under clusterZone, in a distinct
+// availability zone observed from the pod's node. False carries reason
+// ZoneCollision, ZoneUnknown, PlaneCollision or NoZoneAvailable.
+const ConditionPlacementVerified = "PlacementVerified"
+
 // Endpoint providers. External means the VIP is provisioned outside the
 // operator (harness HAProxy, IaC NLB); the operator only declares and
 // health-reports it. AWSNLB means the operator owns the fleet AWS Network

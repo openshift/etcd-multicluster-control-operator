@@ -209,9 +209,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Resolve data-plane clients and each member's node (name + IP).
 	placements, err := r.resolvePlacements(ctx, &quorum)
 	if err != nil {
-		log.Error(err, "Failed to resolve data-plane placements")
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		return r.placementFailed(ctx, &quorum, err), nil
 	}
 	if err := r.rememberMembers(ctx, &quorum, placements); err != nil {
 		return ctrl.Result{}, err
@@ -281,6 +279,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	status.MemberStatuses = nil
 	status.Endpoints = nil
 	allReady := true
+	policy := quorum.Spec.FailureDomainPolicy()
+	anchors := map[string]string{}
 	for _, p := range placements {
 		m := etcdclusterv1alpha1.MemberStatus{
 			Name:              memberName(quorum.Name, p.DataPlane),
@@ -293,6 +293,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			var qm memberv1alpha1.Member
 			if err := remote.Get(ctx, client.ObjectKey{Namespace: quorum.Name, Name: m.Name}, &qm); err == nil {
 				m.PodStatus = memberPodStatus(&qm)
+				m.Zone, anchors[m.Name] = observeZones(ctx, remote, &qm, policy)
 				// Compare against the member's OWN spec: during a roll the
 				// fleet is intentionally mixed-version.
 				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
@@ -307,6 +308,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		status.MemberStatuses = append(status.MemberStatuses, m)
 		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 	}
+
+	// Placement: the observed member placement against spec.failureDomain.
+	r.verifyPlacement(&quorum, &status, policy, anchors)
 
 	// Single stable endpoint: for provider external publish the declared
 	// VIP URL and report its reachability with a TCP probe — the same
@@ -402,6 +406,50 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// placementFailed reports a failure to resolve the plane placements and
+// returns the requeue. A plane with no zone left for a new member is a
+// policy outcome, not an outage: the member is withheld and the cluster
+// stays degraded, visibly, rather than run two members in one zone.
+func (r *EtcdClusterReconciler) placementFailed(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, err error) ctrl.Result {
+	log := logf.FromContext(ctx).WithValues("etcdcluster", client.ObjectKeyFromObject(q))
+	if noZone, ok := errors.AsType[*noZoneAvailableError](err); ok {
+		log.Info("No zone available for a member; withholding it", "plane", noZone.plane, "reason", err.Error())
+		r.setPlacementVerified(ctx, q, placementVerdict{metav1.ConditionFalse, reasonNoZone, err.Error()})
+		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, reasonNoZone, err.Error())
+		return ctrl.Result{RequeueAfter: requeueSteady}
+	}
+	log.Error(err, "Failed to resolve data-plane placements")
+	setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "DataPlaneUnreachable", err.Error())
+	return ctrl.Result{RequeueAfter: requeueSteady}
+}
+
+// verifyPlacement evaluates the observed placement into status's
+// PlacementVerified condition (the caller persists status) and raises a
+// Warning event when the verdict turns False or changes its False reason.
+func (r *EtcdClusterReconciler) verifyPlacement(q *etcdclusterv1alpha1.EtcdCluster,
+	status *etcdclusterv1alpha1.EtcdClusterStatus, policy string, anchors map[string]string) {
+
+	v := evaluatePlacement(policy, status.MemberStatuses, anchors)
+	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: etcdclusterv1alpha1.ConditionPlacementVerified, Status: v.status,
+		Reason: v.reason, Message: v.message, ObservedGeneration: q.Generation,
+	})
+	if v.status == metav1.ConditionFalse && (prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != v.reason) {
+		r.record(q, "Warning", v.reason, v.message)
+	}
+}
+
+// setPlacementVerified persists a PlacementVerified verdict reached before
+// the status build (a member that could not be placed).
+func (r *EtcdClusterReconciler) setPlacementVerified(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, v placementVerdict) {
+	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
+	if v.status == metav1.ConditionFalse && (prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != v.reason) {
+		r.record(q, "Warning", v.reason, v.message)
+	}
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionPlacementVerified, v.status, v.reason, v.message)
 }
 
 // validate enforces the size grammar (ADR-0019): 1 or 3 members, one

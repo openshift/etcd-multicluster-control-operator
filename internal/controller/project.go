@@ -210,6 +210,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 			MemberName:           member,
 			Image:                q.Spec.Image,
 			NodeName:             placement.NodeName,
+			Zone:                 placement.Zone,
 			AdvertisedAddress:    placement.NodeIP,
 			DataDir:              dataDir,
 			VolumeClaimTemplates: volumeClaimTemplates,
@@ -256,7 +257,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 }
 
 // mergeMemberSpec applies the immutable-after-creation rules to an
-// existing Member: the image, data dir and volume claim templates are
+// existing Member: the image, data dir, zone and volume claim templates are
 // taken from the live object (a blanket image update would restart every
 // member at once; image changes roll via rollUpdate). Storage is
 // immutable for a member's life: a template change affects only members
@@ -273,6 +274,9 @@ func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial
 	}
 	desired.DataDir = existing.DataDir
 	desired.VolumeClaimTemplates = existing.VolumeClaimTemplates
+	// The zone is part of the member's identity under clusterZone (#8):
+	// zone changes roll out through replacement, never in place.
+	desired.Zone = existing.Zone
 	return desired
 }
 
