@@ -135,7 +135,7 @@ func observedMemberZone(ctx context.Context, remote client.Client, qm *memberv1a
 }
 
 // observeZones returns the zone of the member's pod and the zone of its
-// advertised node (spec.nodeName, whose IP is advertised) when the policy
+// advertised node (spec.advertisement.nodeName, whose IP is advertised) when the policy
 // cares (clusterZone), else empty: cluster does not verify zones, so it
 // spends no API calls on them. Either is "" when it cannot be observed. The
 // two are the same node by construction (ADR-0036 I3); comparing them stays
@@ -144,9 +144,9 @@ func observeZones(ctx context.Context, remote client.Client, qm *memberv1alpha1.
 	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
 		return "", ""
 	}
-	if qm.Spec.NodeName != "" {
+	if qm.Spec.Advertisement.NodeName != "" {
 		var node corev1.Node
-		if err := remote.Get(ctx, client.ObjectKey{Name: qm.Spec.NodeName}, &node); err == nil {
+		if err := remote.Get(ctx, client.ObjectKey{Name: qm.Spec.Advertisement.NodeName}, &node); err == nil {
 			anchor = nodeZone(&node)
 		}
 	}

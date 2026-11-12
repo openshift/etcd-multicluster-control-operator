@@ -561,11 +561,11 @@ type planeState struct {
 }
 
 // placementOf reads a live Member into a placement: the adopted node and
-// address from its spec, the observed ones and the NodePorts from its status.
+// address from its spec.advertisement, the observed ones and the NodePorts from its status.
 func placementOf(quorum, plane string, m *memberv1alpha1.Member) memberPlacement {
 	return memberPlacement{
 		Quorum: quorum, DataPlane: plane, Zone: m.Spec.Zone,
-		NodeName: m.Spec.NodeName, NodeIP: m.Spec.AdvertisedAddress,
+		NodeName: m.Spec.Advertisement.NodeName, NodeIP: m.Spec.Advertisement.Address,
 		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP,
 		ClientNodePort: m.Status.ClientNodePort, PeerNodePort: m.Status.PeerNodePort,
 		Exists: true, Bootstrapped: len(m.Spec.InitialCluster) > 0, State: m.Spec.InitialClusterState,

@@ -253,9 +253,8 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 			QuorumName:           q.Name,
 			MemberName:           member,
 			Image:                q.Spec.Image,
-			NodeName:             placement.NodeName,
 			Zone:                 placement.Zone,
-			AdvertisedAddress:    placement.NodeIP,
+			Advertisement:        advertisementOf(placement),
 			DataDir:              dataDir,
 			VolumeClaimTemplates: volumeClaimTemplates,
 			InitialClusterToken:  q.Name,
@@ -300,6 +299,17 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	return nil
 }
 
+// advertisementOf is the Member advertisement a placement agrees on: the
+// adopted node and address together, or the zero value (no advertisement)
+// until the placement has both. The API requires both inside a set
+// advertisement, so a half-adopted placement projects as not adopted.
+func advertisementOf(p memberPlacement) memberv1alpha1.MemberAdvertisement {
+	if p.NodeName == "" || p.NodeIP == "" {
+		return memberv1alpha1.MemberAdvertisement{}
+	}
+	return memberv1alpha1.MemberAdvertisement{Address: p.NodeIP, NodeName: p.NodeName}
+}
+
 // mergeMemberSpec applies the immutable-after-creation rules to an
 // existing Member: the image, data dir, zone and volume claim templates are
 // taken from the live object (a blanket image update would restart every
@@ -311,18 +321,18 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 // before it was adopted; the completed list must then be written, or the
 // member would wait forever (ADR-0030, ADR-0036).
 //
-// The node and address are NOT immutable: control adopts them after
-// scheduling and re-adopts them when the member moves. They come from the
-// placement, which carries the live values until an adoption changes them; an
-// empty desired address never erases an adopted one.
+// The advertisement is NOT immutable: control adopts it after scheduling and
+// replaces it as a whole when the member moves. It comes from the placement,
+// which carries the live values until an adoption changes them; an empty
+// desired advertisement never erases an adopted one.
 func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial bool) memberv1alpha1.MemberSpec {
 	desired.Image = existing.Image
 	if !refreshInitial && len(existing.InitialCluster) > 0 {
 		desired.InitialCluster = existing.InitialCluster
 		desired.InitialClusterState = existing.InitialClusterState
 	}
-	if desired.AdvertisedAddress == "" {
-		desired.NodeName, desired.AdvertisedAddress = existing.NodeName, existing.AdvertisedAddress
+	if desired.Advertisement == (memberv1alpha1.MemberAdvertisement{}) {
+		desired.Advertisement = existing.Advertisement
 	}
 	desired.DataDir = existing.DataDir
 	desired.VolumeClaimTemplates = existing.VolumeClaimTemplates

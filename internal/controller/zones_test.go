@@ -294,7 +294,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 	existing := func(plane, zone, node string) memberv1alpha1.Member {
 		m := memberv1alpha1.Member{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "zq", Name: memberName("zq", plane)},
-			Spec:       memberv1alpha1.MemberSpec{NodeName: node, Zone: zone},
+			Spec:       memberv1alpha1.MemberSpec{Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: node}, Zone: zone},
 		}
 		m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{}}}
 		return m
@@ -341,7 +341,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 
 	It("reads an existing member's adopted and observed placement from its Member", func() {
 		m := existing("zc-dp1", zoneAName, "adopted-node")
-		m.Spec.AdvertisedAddress = "10.3.1.1"
+		m.Spec.Advertisement.Address = "10.3.1.1"
 		m.Spec.InitialCluster = []memberv1alpha1.MemberPeer{{Name: "x", PeerURL: "https://10.3.1.1:1"}}
 		m.Spec.InitialClusterState = clusterStateNew
 		m.Status = memberv1alpha1.MemberStatus{
@@ -449,17 +449,17 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 			"a member born without a zone never gains one in place")
 	})
 
-	It("lets control change the node and address of a live Member but never erase them", func() {
+	It("lets control replace the advertisement of a live Member but never erase it", func() {
 		const oldIP, newIP = "10.5.5.1", "10.5.5.2"
-		live := memberv1alpha1.MemberSpec{NodeName: "node-old", AdvertisedAddress: oldIP, Image: "image-live", Zone: zoneAName}
-		got := mergeMemberSpec(memberv1alpha1.MemberSpec{NodeName: "node-new", AdvertisedAddress: newIP, Image: "image-other"}, live, false)
-		Expect(got.NodeName).To(Equal("node-new"), "re-adoption writes the new node")
-		Expect(got.AdvertisedAddress).To(Equal(newIP))
+		live := memberv1alpha1.MemberSpec{Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: "node-old", Address: oldIP}, Image: "image-live", Zone: zoneAName}
+		got := mergeMemberSpec(memberv1alpha1.MemberSpec{Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: "node-new", Address: newIP}, Image: "image-other"}, live, false)
+		Expect(got.Advertisement.NodeName).To(Equal("node-new"), "re-adoption writes the new node")
+		Expect(got.Advertisement.Address).To(Equal(newIP))
 		Expect(got.Image).To(Equal("image-live"), "the image still rolls only through rollUpdate")
 
 		got = mergeMemberSpec(memberv1alpha1.MemberSpec{}, live, false)
-		Expect(got.NodeName).To(Equal("node-old"), "an unadopted placement must not blank an adopted member")
-		Expect(got.AdvertisedAddress).To(Equal(oldIP))
+		Expect(got.Advertisement.NodeName).To(Equal("node-old"), "an unadopted placement must not blank an adopted member")
+		Expect(got.Advertisement.Address).To(Equal(oldIP))
 	})
 
 	It("projects the assigned zone onto the Member at creation", func() {
@@ -483,8 +483,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		var m memberv1alpha1.Member
 		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
-		Expect(m.Spec.NodeName).To(BeEmpty(), "projected as a shell: no node, no address")
-		Expect(m.Spec.AdvertisedAddress).To(BeEmpty())
+		Expect(m.Spec.Advertisement).To(BeZero(), "projected as a shell: no advertisement")
 		Expect(m.Spec.InitialCluster).To(BeEmpty())
 
 		p.Zone = zoneCName // a later reconcile would assign differently; the live value wins

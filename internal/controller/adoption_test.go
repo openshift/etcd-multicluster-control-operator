@@ -199,8 +199,9 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			ObjectMeta: metav1.ObjectMeta{Namespace: quorum, Name: memberName(quorum, pl)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: quorum, MemberName: memberName(quorum, pl), Image: testMemberImage,
-				NodeName: nodeName, AdvertisedAddress: addr, InitialClusterState: clusterStateNew,
-				InitialCluster: []memberv1alpha1.MemberPeer{{Name: memberName(quorum, pl), PeerURL: peerURL(addr)}},
+				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: nodeName, Address: addr},
+				InitialClusterState: clusterStateNew,
+				InitialCluster:      []memberv1alpha1.MemberPeer{{Name: memberName(quorum, pl), PeerURL: peerURL(addr)}},
 			},
 			Status: memberv1alpha1.MemberStatus{
 				NodeName: nodeName, NodeIP: addr, ClientNodePort: 30001, PeerNodePort: peerPort,
@@ -226,8 +227,8 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			Expect(ready).To(BeFalse())
 			for _, n := range planes {
 				m := member(n)
-				Expect(m.Spec.NodeName).To(BeEmpty(), "control selects no node")
-				Expect(m.Spec.AdvertisedAddress).To(BeEmpty())
+				Expect(m.Spec.Advertisement.NodeName).To(BeEmpty(), "control selects no node")
+				Expect(m.Spec.Advertisement.Address).To(BeEmpty())
 				Expect(m.Spec.InitialCluster).To(BeEmpty(), "etcd must not be given a bootstrap list before its address exists")
 				Expect(m.Spec.InitialClusterState).To(Equal(clusterStateNew))
 			}
@@ -239,7 +240,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ready).To(BeFalse())
 			for _, n := range planes {
-				Expect(member(n).Spec.AdvertisedAddress).To(BeEmpty(), "the founding set is adopted together or not at all")
+				Expect(member(n).Spec.Advertisement.Address).To(BeEmpty(), "the founding set is adopted together or not at all")
 				Expect(member(n).Spec.InitialCluster).To(BeEmpty())
 			}
 		})
@@ -261,8 +262,8 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			}
 			for i, n := range planes {
 				m := member(n)
-				Expect(m.Spec.NodeName).To(Equal(node(i + 1)))
-				Expect(m.Spec.AdvertisedAddress).To(Equal(ip(i + 1)))
+				Expect(m.Spec.Advertisement.NodeName).To(Equal(node(i + 1)))
+				Expect(m.Spec.Advertisement.Address).To(Equal(ip(i + 1)))
 				Expect(m.Spec.InitialCluster).To(Equal(want))
 				Expect(m.Spec.InitialClusterState).To(Equal(clusterStateNew))
 			}
@@ -271,7 +272,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			ready, err = r.projectMembers(ctx, q, placements(), "")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ready).To(BeTrue())
-			Expect(member(plane(2)).Spec.AdvertisedAddress).To(Equal(ip(2)))
+			Expect(member(plane(2)).Spec.Advertisement.Address).To(Equal(ip(2)))
 		})
 	})
 
@@ -307,7 +308,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			Expect(cl.added).To(BeEmpty(), "no peer URL exists to register yet")
 			m := member(plane(4))
 			Expect(m.Spec.InitialClusterState).To(Equal(clusterStateExisting), "the pod must carry the join wipe from its first start")
-			Expect(m.Spec.AdvertisedAddress).To(BeEmpty())
+			Expect(m.Spec.Advertisement.Address).To(BeEmpty())
 			Expect(m.Spec.InitialCluster).To(BeEmpty())
 		})
 
@@ -319,7 +320,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			ps := placements()
 			Expect(joiner(ps).observed()).To(BeTrue())
 			cl.hook = func() {
-				Expect(member(plane(4)).Spec.AdvertisedAddress).To(BeEmpty(),
+				Expect(member(plane(4)).Spec.Advertisement.Address).To(BeEmpty(),
 					"the learner is registered before the member is given its address and bootstrap list")
 			}
 			ml, _ = cl.MemberList(ctx)
@@ -327,8 +328,8 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 			Expect(cl.added).To(Equal([]string{peerURL(ip(4))}))
 			m := member(plane(4))
-			Expect(m.Spec.NodeName).To(Equal(node(4)))
-			Expect(m.Spec.AdvertisedAddress).To(Equal(ip(4)))
+			Expect(m.Spec.Advertisement.NodeName).To(Equal(node(4)))
+			Expect(m.Spec.Advertisement.Address).To(Equal(ip(4)))
 			Expect(m.Spec.InitialClusterState).To(Equal(clusterStateExisting))
 			Expect(m.Spec.InitialCluster).To(ConsistOf(
 				memberv1alpha1.MemberPeer{Name: memberName(quorum, plane(1)), PeerURL: peerURL(ip(1))},
@@ -374,7 +375,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			setup(true)
 			setStatus(plane(2), node(2)+"-new", ip(22))
 			cl.hook = func() {
-				Expect(member(plane(2)).Spec.AdvertisedAddress).To(Equal(ip(2)),
+				Expect(member(plane(2)).Spec.Advertisement.Address).To(Equal(ip(2)),
 					"the quorum learns the new peer URL before the member is told to start on it")
 			}
 
@@ -384,11 +385,11 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 			Expect(cl.updates).To(Equal([]string{"2=https://10.9.0.22:30002"}))
 			m := member(plane(2))
-			Expect(m.Spec.NodeName).To(Equal(node(2) + "-new"))
-			Expect(m.Spec.AdvertisedAddress).To(Equal(ip(22)))
+			Expect(m.Spec.Advertisement.NodeName).To(Equal(node(2) + "-new"))
+			Expect(m.Spec.Advertisement.Address).To(Equal(ip(22)))
 			Expect(m.Spec.InitialCluster).To(HaveLen(1), "the bootstrap list is untouched; etcd ignores it with data")
 			Expect(ps[1].NodeIP).To(Equal(ip(22)), "the in-memory placement follows, so status and projection see the new address")
-			Expect(member(plane(1)).Spec.AdvertisedAddress).To(Equal(ip(1)), "other members are untouched")
+			Expect(member(plane(1)).Spec.Advertisement.Address).To(Equal(ip(1)), "other members are untouched")
 			Expect(events.Events).To(Receive(ContainSubstring("MemberPeerURLUpdated")))
 		})
 
@@ -400,8 +401,8 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			Expect(r.readvertise(ctx, q, cl, ps)).To(Succeed())
 			Expect(cl.updates).To(Equal([]string{"1=https://10.9.0.11:30002"}))
 			m := member(plane(1))
-			Expect(m.Spec.NodeName).To(Equal(node(1)))
-			Expect(m.Spec.AdvertisedAddress).To(Equal(ip(11)))
+			Expect(m.Spec.Advertisement.NodeName).To(Equal(node(1)))
+			Expect(m.Spec.Advertisement.Address).To(Equal(ip(11)))
 		})
 
 		It("does NOT re-advertise a hostPath member observed on another node: its data is not there", func() {
@@ -410,7 +411,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
 			Expect(cl.updates).To(BeEmpty())
-			Expect(member(plane(3)).Spec.AdvertisedAddress).To(Equal(ip(3)), "the replace case, owned by the replace flow")
+			Expect(member(plane(3)).Spec.Advertisement.Address).To(Equal(ip(3)), "the replace case, owned by the replace flow")
 		})
 
 		It("changes nothing for members that did not move", func() {
@@ -426,7 +427,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 			err := r.readvertise(ctx, q, cl, placements())
 			Expect(err).To(MatchError(ContainSubstring("no leader")))
-			Expect(member(plane(2)).Spec.AdvertisedAddress).To(Equal(ip(2)),
+			Expect(member(plane(2)).Spec.Advertisement.Address).To(Equal(ip(2)),
 				"the member must not start on an address the quorum does not know")
 		})
 
@@ -438,7 +439,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
 			Expect(cl.updates).To(BeEmpty(), "one voter has no quorum to commit a change without itself")
-			Expect(member(plane(1)).Spec.AdvertisedAddress).To(Equal(ip(11)), "adopted so the member can start")
+			Expect(member(plane(1)).Spec.Advertisement.Address).To(Equal(ip(11)), "adopted so the member can start")
 
 			By("the member is up on the new address; the lagging peer URL is repaired")
 			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
