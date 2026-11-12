@@ -144,6 +144,22 @@ var _ = BeforeSuite(func() {
 	for i := 1; i <= 9; i++ {
 		Expect(k8sClient.Create(ctx, testDataplane(fmt.Sprintf("dp%d", i)))).To(Succeed())
 	}
+	// dpz1..dpz4 are zone-hydrated planes (status.zones, as the Dataplane
+	// reconciler writes for STS planes, #8): dpz1-dpz3 offer one zone each,
+	// dpz4 is a spare offering the same zone as dpz1. dp1..dp9 stay
+	// zoneless, the kubeconfig profile.
+	zoned := map[string][]etcdclusterv1alpha1.DataplaneZone{
+		"dpz1": {{ID: "use2-az1", Name: "us-east-2a"}},
+		"dpz2": {{ID: "use2-az2", Name: "us-east-2b"}},
+		"dpz3": {{ID: "use2-az3", Name: "us-east-2c"}},
+		"dpz4": {{ID: "use2-az1", Name: "us-east-2a"}},
+	}
+	for name, zones := range zoned {
+		dp := testDataplane(name)
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		dp.Status.Zones = zones
+		Expect(k8sClient.Status().Update(ctx, dp)).To(Succeed())
+	}
 	deleting := testDataplane("dp-deleting")
 	deleting.Finalizers = []string{"test.example.com/hold"}
 	Expect(k8sClient.Create(ctx, deleting)).To(Succeed())

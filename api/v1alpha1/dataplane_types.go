@@ -33,7 +33,9 @@ const (
 
 	// ConditionDataplaneEvacuationBlocked is True when a deleted
 	// Dataplane cannot be drained yet — for example because no spare
-	// Dataplane exists (reason NoSpareDataplane). The finalizer stays in
+	// Dataplane exists (reason NoSpareDataplane) or no spare offers a
+	// zone the evacuating cluster has free (reason NoZoneCompatibleSpare,
+	// #8). The finalizer stays in
 	// place: blocking beats losing a member.
 	ConditionDataplaneEvacuationBlocked = "EvacuationBlocked"
 )
@@ -56,18 +58,6 @@ type DataplaneSpec struct {
 	//
 	// +optional
 	STS STSAuth `json:"sts,omitzero"`
-
-	// failureDomain declares the failure domain (for example a cloud
-	// availability zone or an on-prem site) of this data plane. Evacuation
-	// prefers a spare data plane outside the failure domains the cluster
-	// already occupies. When omitted, the data plane declares no failure
-	// domain and placement treats it as distinct from every other. It must
-	// be at most 253 characters.
-	//
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	FailureDomain string `json:"failureDomain,omitempty"`
 
 	// volumeClaimTemplates are the PVC templates backing the data of
 	// members placed on this data plane. Members created on this data
@@ -177,18 +167,68 @@ type DataplaneStatus struct {
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=317
 	ActiveClusters []string `json:"activeClusters,omitempty"`
+
+	// zones are the availability zones this plane can place members in,
+	// reconciled from the plane's registered subnets (EKS
+	// resourcesVpcConfig.subnetIds resolved through ec2:DescribeSubnets).
+	// id is the physical zone identity (for example use2-az1), stable
+	// across AWS accounts; name is the account-local label form (for
+	// example us-east-2a) used by node selectors. Empty for planes that
+	// cannot report zones (the kubeconfig profile). The list is sorted by
+	// id and must contain at least one and at most 8 entries.
+	//
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	Zones []DataplaneZone `json:"zones,omitempty"`
+}
+
+// DataplaneZone is one availability zone a Dataplane can place members
+// in. The item is a local type, never an external one, so the CRD schema
+// stays closed.
+type DataplaneZone struct {
+	// id is the physical zone identity (for example use2-az1), stable
+	// across AWS accounts. It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id,omitempty"`
+
+	// name is the account-local zone name (for example us-east-2a), the
+	// value carried by topology.kubernetes.io/zone labels. It must not be
+	// empty and must be at most 63 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name,omitempty"`
+
+	// subnets are the plane's registered subnets in this zone. The list
+	// must contain at least one and at most 16 entries, each between 1 and
+	// 63 characters.
+	//
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	Subnets []string `json:"subnets,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=dp
-// +kubebuilder:printcolumn:name="FailureDomain",type=string,JSONPath=`.spec.failureDomain`,description="Failure domain of the data plane"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`,description="Whether the data plane's API answers"
 // +kubebuilder:printcolumn:name="Evacuating",type=string,JSONPath=`.status.conditions[?(@.type=='Evacuating')].status`,description="Whether members are being drained off the data plane"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the data plane was registered"
 
 // Dataplane registers a member cluster where etcd members can be placed:
-// how to reach its Kubernetes API and which failure domain it sits in.
+// how to reach its Kubernetes API. Its availability zones are observed
+// into status.zones, never declared (#8, ADR-0036).
 // EtcdClusters reference Dataplanes by name; deleting a Dataplane drains
 // every member off it first (ADR-0027).
 type Dataplane struct {

@@ -338,25 +338,13 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 
 // pickSpare chooses the Dataplane to take over from the retiring one:
 // ready, not itself being deleted and not already hosting a member of the
-// cluster. A spare outside the failure domains the cluster keeps is
-// preferred; ties break on name so the choice is deterministic.
+// cluster. Ties break on name so the choice is deterministic.
 func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdCluster, retiring string) string {
 	inCluster := map[string]bool{}
 	for _, d := range c.Spec.Dataplanes {
 		inCluster[d.Name] = true
 	}
-	keptDomains := map[string]bool{}
-	for _, d := range dps {
-		if inCluster[d.Name] && d.Name != retiring && d.Spec.FailureDomain != "" {
-			keptDomains[d.Spec.FailureDomain] = true
-		}
-	}
-
-	type candidate struct {
-		name     string
-		conflict bool
-	}
-	var cands []candidate
+	var names []string
 	for _, d := range dps {
 		if d.Name == retiring || inCluster[d.Name] || !d.DeletionTimestamp.IsZero() {
 			continue
@@ -365,18 +353,13 @@ func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdC
 			ready.Status != metav1.ConditionTrue {
 			continue
 		}
-		cands = append(cands, candidate{name: d.Name, conflict: d.Spec.FailureDomain != "" && keptDomains[d.Spec.FailureDomain]})
+		names = append(names, d.Name)
 	}
-	if len(cands) == 0 {
+	if len(names) == 0 {
 		return ""
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].conflict != cands[j].conflict {
-			return !cands[i].conflict
-		}
-		return cands[i].name < cands[j].name
-	})
-	return cands[0].name
+	sort.Strings(names)
+	return names[0]
 }
 
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }

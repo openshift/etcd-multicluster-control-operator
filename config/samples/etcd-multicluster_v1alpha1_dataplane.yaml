@@ -6,7 +6,6 @@ kind: Dataplane
 metadata:
   name: dp1
 spec:
-  failureDomain: zone-a
   kubeconfigSecret:
     name: dp1-kubeconfig
     namespace: etcd-multicluster

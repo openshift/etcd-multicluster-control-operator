@@ -33,6 +33,10 @@ import (
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
 )
 
+// etcdClusterGroupKind names EtcdCluster in the Invalid errors admission
+// returns.
+var etcdClusterGroupKind = schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"}
+
 // nolint:unused
 // log is for logging in this package.
 var etcdclusterlog = logf.Log.WithName("etcdcluster-resource")
@@ -51,7 +55,8 @@ func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
 // move backwards (ADR-0018, amended by ADR-0025: the comparison uses the
 // explicit version field because digest-pinned images carry no parseable
 // tag). Every newly referenced Dataplane must exist and must not be
-// deleting (ADR-0027).
+// deleting (ADR-0027), and under failureDomain clusterZone must have
+// reconciled zones; failureDomain itself is immutable (#8, ADR-0036).
 type EtcdClusterCustomValidator struct {
 	// Client reads Dataplane objects to verify references.
 	Client client.Reader
@@ -79,6 +84,9 @@ func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 	if err := validateShape(newObj); err != nil {
 		return nil, err
 	}
+	if err := validateFailureDomainImmutable(oldObj, newObj); err != nil {
+		return nil, err
+	}
 	if err := validateDataplaneTransition(oldObj, newObj); err != nil {
 		return nil, err
 	}
@@ -99,7 +107,7 @@ func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
 	if newV.Before(oldV) {
 		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
+			etcdClusterGroupKind,
 			newObj.Name, field.ErrorList{
 				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
 					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
@@ -122,7 +130,7 @@ func validateEtcdVersion(obj *etcdclusterv1alpha1.EtcdCluster) error {
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
+		etcdClusterGroupKind,
 		obj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "etcdVersion"), obj.Spec.EtcdVersion,
 				"etcdVersion must be an X.Y.Z version core (for example 3.6.16)"),
@@ -162,7 +170,7 @@ func validateShape(obj *etcdclusterv1alpha1.EtcdCluster) error {
 	if len(errs) == 0 {
 		return nil
 	}
-	return apierrors.NewInvalid(schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"}, obj.Name, errs)
+	return apierrors.NewInvalid(etcdClusterGroupKind, obj.Name, errs)
 }
 
 // maxMemberNameLength bounds clusterName-dataplaneName, which names the
@@ -200,13 +208,38 @@ func (v *EtcdClusterCustomValidator) validateDataplaneReferences(ctx context.Con
 		case !dp.DeletionTimestamp.IsZero():
 			errs = append(errs, field.Invalid(path, ref.Name,
 				"Dataplane is being deleted and cannot take new members; choose another"))
+		case newObj.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone && len(dp.Status.Zones) == 0:
+			// Fail closed (#8, ADR-0036): the control operator cannot
+			// place a member in a distinct zone of a plane whose zones
+			// are unknown. Kubeconfig-profile planes never report zones.
+			errs = append(errs, field.Invalid(field.NewPath("spec", "dataplanes").Index(i), ref.Name,
+				fmt.Sprintf("plane %s has no reconciled zones; clusterZone requires zone-hydrated planes", ref.Name)))
 		}
 	}
 	if len(errs) == 0 {
 		return nil
 	}
-	return apierrors.NewInvalid(schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
+	return apierrors.NewInvalid(etcdClusterGroupKind,
 		newObj.Name, errs)
+}
+
+// validateFailureDomainImmutable rejects any change of the failure domain
+// policy after creation (#8, ADR-0036): flipping cluster to clusterZone on
+// a live quorum has no rollout semantics (current placement may violate it
+// and nothing drives re-placement), so changing policy means delete and
+// recreate. An omitted field is the cluster default, so adding or removing
+// the explicit default is not a change.
+func validateFailureDomainImmutable(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	oldFD, newFD := oldObj.Spec.FailureDomainPolicy(), newObj.Spec.FailureDomainPolicy()
+	if oldFD == newFD {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		etcdClusterGroupKind,
+		newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "failureDomain"), newFD,
+				fmt.Sprintf("failureDomain is immutable: it was %s and cannot become %s; delete and recreate the EtcdCluster to change the policy", oldFD, newFD)),
+		})
 }
 
 // validateDataplaneTransition enforces the transition grammar: growing
@@ -242,7 +275,7 @@ func validateDataplaneTransition(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster
 		return nil
 	}
 	return apierrors.NewInvalid(
-		schema.GroupKind{Group: "etcd-multicluster.managed.openshift.io", Kind: "EtcdCluster"},
+		etcdClusterGroupKind,
 		newObj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "dataplanes"), sortedSet(newSet), msg),
 		})

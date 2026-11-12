@@ -29,10 +29,9 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
-func dpWith(name, domain string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
+func dpWith(name string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
 	dp := etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: domain},
 	}
 	if ready != "" {
 		dp.Status.Conditions = []metav1.Condition{{
@@ -57,54 +56,34 @@ func clusterOn(names ...string) *etcdclusterv1alpha1.EtcdCluster {
 var _ = Describe("Dataplane spare selection", func() {
 	It("skips planes that are deleting, not ready, unprobed or already in the cluster", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp2", "", metav1.ConditionTrue, false),
-			dpWith("dp3", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionFalse, false),
-			dpWith("dp5", "", "", false),
-			dpWith("dp6", "", metav1.ConditionTrue, true),
-			dpWith("dp7", "", metav1.ConditionTrue, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp2", metav1.ConditionTrue, false),
+			dpWith("dp3", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionFalse, false),
+			dpWith("dp5", "", false),
+			dpWith("dp6", metav1.ConditionTrue, true),
+			dpWith("dp7", metav1.ConditionTrue, false),
 		}
 		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp7"))
 	})
 
 	It("returns nothing when no plane qualifies", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp2", "", metav1.ConditionTrue, false),
-			dpWith("dp3", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionFalse, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp2", metav1.ConditionTrue, false),
+			dpWith("dp3", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionFalse, false),
 		}
 		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(BeEmpty())
 	})
 
 	It("breaks ties on name", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "", metav1.ConditionTrue, true),
-			dpWith("dp9", "", metav1.ConditionTrue, false),
-			dpWith("dp4", "", metav1.ConditionTrue, false),
+			dpWith("dp1", metav1.ConditionTrue, true),
+			dpWith("dp9", metav1.ConditionTrue, false),
+			dpWith("dp4", metav1.ConditionTrue, false),
 		}
 		Expect(pickSpare(dps, clusterOn("dp1"), "dp1")).To(Equal("dp4"))
-	})
-
-	It("prefers a spare outside the failure domains the cluster keeps", func() {
-		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
-			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
-			dpWith("dp3", "zone-c", metav1.ConditionTrue, false),
-			dpWith("dp4", "zone-b", metav1.ConditionTrue, false), // shares dp2's domain
-			dpWith("dp5", "zone-a", metav1.ConditionTrue, false), // the retiree's own domain is free again
-		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2", "dp3"), "dp1")).To(Equal("dp5"))
-	})
-
-	It("falls back to a conflicting failure domain rather than blocking", func() {
-		dps := []etcdclusterv1alpha1.Dataplane{
-			dpWith("dp1", "zone-a", metav1.ConditionTrue, true),
-			dpWith("dp2", "zone-b", metav1.ConditionTrue, false),
-			dpWith("dp4", "zone-b", metav1.ConditionTrue, false),
-		}
-		Expect(pickSpare(dps, clusterOn("dp1", "dp2"), "dp1")).To(Equal("dp4"))
 	})
 })
 

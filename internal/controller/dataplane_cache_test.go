@@ -245,7 +245,11 @@ func TestDataplaneCacheRejectsNoAuth(t *testing.T) {
 	cache := newDataplaneCache("", "")
 	dp := &etcdclusterv1alpha1.Dataplane{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-auth-plane"},
-		Spec:       etcdclusterv1alpha1.DataplaneSpec{FailureDomain: "az-a"},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			VolumeClaimTemplates: []etcdclusterv1alpha1.DataplaneVolumeClaimTemplate{{
+				Name: "data", Spec: &corev1.PersistentVolumeClaimSpec{},
+			}},
+		},
 	}
 	_, err := cache.dpClient(context.Background(), nil, dp)
 	if err == nil {
