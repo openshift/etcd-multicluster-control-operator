@@ -216,6 +216,10 @@ type dataplaneCache struct {
 	// resolved API endpoint, which is part of the cache key. Tests inject
 	// a fake; nil uses the awssts package.
 	buildSTS stsClientBuilder
+
+	// zonesSTS resolves an STS-auth Dataplane's availability zones (#8).
+	// Tests inject a fake; nil uses awssts.ResolveZones.
+	zonesSTS stsZoneResolver
 }
 
 type cachedClient struct {
@@ -227,6 +231,10 @@ type cachedClient struct {
 // endpoint. The endpoint participates in the cache key so a Dataplane
 // whose endpoint moved gets a fresh client.
 type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Client, string, error)
+
+// stsZoneResolver resolves an STS-auth plane's availability zones from
+// its registered subnets (DescribeCluster + ec2:DescribeSubnets).
+type stsZoneResolver func(ctx context.Context, cfg awssts.Config) ([]awssts.Zone, error)
 
 func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 	return &dataplaneCache{
@@ -330,24 +338,9 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 // cached for 15 minutes in awssts, so a rebuild is a local client
 // construction.
 func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (client.Client, error) {
-	region := dp.Spec.STS.Region
-	if region == "" {
-		region = c.awsRegion
-	}
-	if region == "" {
-		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
-	}
-	roleARN := dp.Spec.STS.RoleARN
-	if roleARN == "" {
-		roleARN = c.awsSTSRoleARN
-	}
-	if roleARN == "" {
-		return nil, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
-	}
-	cfg := awssts.Config{
-		ClusterName: dp.Spec.STS.ClusterName,
-		RoleARN:     roleARN,
-		Region:      region,
+	cfg, err := c.stsConfig(dp)
+	if err != nil {
+		return nil, err
 	}
 
 	build := c.buildSTS
@@ -367,6 +360,59 @@ func (c *dataplaneCache) stsClient(ctx context.Context, dp *etcdclusterv1alpha1.
 	}
 	c.clients[dp.Name] = cachedClient{rv: key, client: remote}
 	return remote, nil
+}
+
+// stsConfig resolves an STS-profile Dataplane's effective AWS settings:
+// the region (spec.sts.region, else --aws-region) and the role
+// (spec.sts.roleARN, else --aws-sts-role-arn).
+func (c *dataplaneCache) stsConfig(dp *etcdclusterv1alpha1.Dataplane) (awssts.Config, error) {
+	region := dp.Spec.STS.Region
+	if region == "" {
+		region = c.awsRegion
+	}
+	if region == "" {
+		return awssts.Config{}, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.region and the operator has no --aws-region", dp.Name)
+	}
+	roleARN := dp.Spec.STS.RoleARN
+	if roleARN == "" {
+		roleARN = c.awsSTSRoleARN
+	}
+	if roleARN == "" {
+		return awssts.Config{}, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
+	}
+	return awssts.Config{ClusterName: dp.Spec.STS.ClusterName, RoleARN: roleARN, Region: region}, nil
+}
+
+// dpZones reports the availability zones of an STS-profile Dataplane,
+// resolved from the plane's registered subnets on the same assumed-role
+// credentials as its client (#8, ADR-0036), sorted by zone ID. A
+// kubeconfig-profile plane cannot report zones: it returns (nil, false,
+// nil) and the caller leaves status.zones empty.
+func (c *dataplaneCache) dpZones(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) ([]etcdclusterv1alpha1.DataplaneZone, bool, error) {
+	if !dp.Spec.STS.Configured() {
+		return nil, false, nil
+	}
+	cfg, err := c.stsConfig(dp)
+	if err != nil {
+		return nil, true, err
+	}
+	resolve := c.zonesSTS
+	if resolve == nil {
+		resolve = awssts.ResolveZones
+	}
+	found, err := resolve(ctx, cfg)
+	if err != nil {
+		return nil, true, fmt.Errorf("resolving zones of Dataplane %s: %w", dp.Name, err)
+	}
+	zones := make([]etcdclusterv1alpha1.DataplaneZone, 0, len(found))
+	for _, z := range found {
+		zones = append(zones, etcdclusterv1alpha1.DataplaneZone{ID: z.ID, Name: z.Name, Subnets: z.Subnets})
+	}
+	sort.Slice(zones, func(i, j int) bool { return zones[i].ID < zones[j].ID })
+	if len(zones) == 0 {
+		zones = nil
+	}
+	return zones, true, nil
 }
 
 // stsClientFor is the production STS builder: awssts resolves the

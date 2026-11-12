@@ -82,7 +82,7 @@ func TestDataplaneCacheBuildsSTSClient(t *testing.T) {
 	if len(builder.configs) != 1 {
 		t.Fatalf("builder calls = %d, want 1", len(builder.configs))
 	}
-	if want := (awssts.Config{ClusterName: testClusterName, RoleARN: testRoleARN, Region: "us-east-2"}); builder.configs[0] != want {
+	if want := (awssts.Config{ClusterName: testClusterName, RoleARN: testRoleARN, Region: testAWSRegion}); builder.configs[0] != want {
 		t.Errorf("builder config = %+v, want %+v (empty spec.sts.region falls back to --aws-region)", builder.configs[0], want)
 	}
 
@@ -258,4 +258,74 @@ func TestDataplaneCacheRejectsNoAuth(t *testing.T) {
 	if !strings.Contains(err.Error(), "exactly one") {
 		t.Errorf("error = %v, want it to name the webhook's exactly-one-of rule", err)
 	}
+}
+
+func TestDataplaneCacheZonesFromSTSPlane(t *testing.T) {
+	resolver := &fakeZoneResolver{zones: []awssts.Zone{
+		{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+		{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1}},
+	}}
+	cache := newDataplaneCache("us-east-2", "")
+	cache.zonesSTS = resolver.resolve
+
+	zones, supported, err := cache.dpZones(context.Background(), stsDataplane("", testRoleARN))
+	if err != nil || !supported {
+		t.Fatalf("dpZones() = supported %v, err %v; want supported and no error", supported, err)
+	}
+	want := []etcdclusterv1alpha1.DataplaneZone{
+		{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1}},
+		{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+	}
+	if len(zones) != len(want) || zones[0].ID != want[0].ID || zones[1].ID != want[1].ID {
+		t.Errorf("zones = %+v, want %+v (sorted by id)", zones, want)
+	}
+	if want := (awssts.Config{ClusterName: testClusterName, RoleARN: testRoleARN, Region: testAWSRegion}); resolver.configs[0] != want {
+		t.Errorf("resolver config = %+v, want %+v (same region/role resolution as the client)", resolver.configs[0], want)
+	}
+}
+
+func TestDataplaneCacheKubeconfigPlaneHasNoZones(t *testing.T) {
+	resolver := &fakeZoneResolver{zones: []awssts.Zone{{ID: zoneAID, Name: zoneAName}}}
+	cache := newDataplaneCache("us-east-2", testRoleARN)
+	cache.zonesSTS = resolver.resolve
+	dp := &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: "kind-plane"},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{Name: "kind-plane-kubeconfig"},
+		},
+	}
+
+	zones, supported, err := cache.dpZones(context.Background(), dp)
+	if err != nil || supported || zones != nil {
+		t.Fatalf("dpZones() = %v, supported %v, err %v; want none, unsupported, no error", zones, supported, err)
+	}
+	if len(resolver.configs) != 0 {
+		t.Errorf("resolver consulted %d time(s) for a kubeconfig plane", len(resolver.configs))
+	}
+}
+
+func TestDataplaneCacheZonesErrors(t *testing.T) {
+	t.Run("resolver failure", func(t *testing.T) {
+		cache := newDataplaneCache("us-east-2", "")
+		cache.zonesSTS = (&fakeZoneResolver{err: errors.New("throttled")}).resolve
+		_, supported, err := cache.dpZones(context.Background(), stsDataplane("", testRoleARN))
+		if err == nil || !supported || !strings.Contains(err.Error(), "sts-plane") {
+			t.Errorf("dpZones() = supported %v, err %v; want an error naming the plane", supported, err)
+		}
+	})
+	t.Run("no region", func(t *testing.T) {
+		cache := newDataplaneCache("", "")
+		_, _, err := cache.dpZones(context.Background(), stsDataplane("", testRoleARN))
+		if err == nil || !strings.Contains(err.Error(), "--aws-region") {
+			t.Errorf("dpZones() error = %v, want the missing-region message", err)
+		}
+	})
+	t.Run("no zones is nil", func(t *testing.T) {
+		cache := newDataplaneCache("us-east-2", "")
+		cache.zonesSTS = (&fakeZoneResolver{}).resolve
+		zones, supported, err := cache.dpZones(context.Background(), stsDataplane("", testRoleARN))
+		if err != nil || !supported || zones != nil {
+			t.Errorf("dpZones() = %v, %v, %v; want nil, supported, no error", zones, supported, err)
+		}
+	})
 }

@@ -17,6 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -27,7 +30,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 )
+
+// fakeZoneResolver stands in for awssts.ResolveZones.
+type fakeZoneResolver struct {
+	zones   []awssts.Zone
+	err     error
+	configs []awssts.Config
+}
+
+func (f *fakeZoneResolver) resolve(_ context.Context, cfg awssts.Config) ([]awssts.Zone, error) {
+	f.configs = append(f.configs, cfg)
+	return f.zones, f.err
+}
 
 func dpWith(name string, ready metav1.ConditionStatus, deleting bool) etcdclusterv1alpha1.Dataplane {
 	dp := etcdclusterv1alpha1.Dataplane{
@@ -214,6 +230,118 @@ var _ = Describe("Dataplane controller", func() {
 		}
 		return names
 	}
+
+	Context("zone hydration (#8)", func() {
+		var zones *fakeZoneResolver
+
+		newSTSDP := func() {
+			dp := &etcdclusterv1alpha1.Dataplane{
+				ObjectMeta: metav1.ObjectMeta{Name: zoneDP},
+				Spec: etcdclusterv1alpha1.DataplaneSpec{
+					STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + zoneDP, RoleARN: testRoleARN},
+				},
+			}
+			Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		}
+
+		BeforeEach(func() {
+			zones = &fakeZoneResolver{}
+			r.dataplane = newDataplaneCache("us-east-2", "")
+			r.dataplane.zonesSTS = zones.resolve
+			// The probe must not reach for AWS: the STS client build fails
+			// offline, which is the Unreachable path.
+			r.dataplane.buildSTS = (&fakeSTSBuilder{err: errors.New("offline")}).build
+		})
+
+		hydrated := func(name string) []etcdclusterv1alpha1.DataplaneZone {
+			dp, err := getDP(name)
+			Expect(err).NotTo(HaveOccurred())
+			return dp.Status.Zones
+		}
+
+		It("writes an STS plane's zones, sorted by id, with their subnets", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{
+				{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
+				{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1, subnetA2}},
+				{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+			}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(hydrated(zoneDP)).To(Equal([]etcdclusterv1alpha1.DataplaneZone{
+				{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1, subnetA2}},
+				{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+				{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
+			}))
+			Expect(zones.configs).To(HaveLen(1))
+			Expect(zones.configs[0]).To(Equal(awssts.Config{ClusterName: "eqo-" + zoneDP, RoleARN: testRoleARN, Region: testAWSRegion}))
+		})
+
+		It("keeps the previous zones and the reconcile healthy when the lookup fails", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(HaveLen(1))
+
+			zones.err = errors.New("UnauthorizedOperation: ec2:DescribeSubnets")
+			res, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred(), "a DescribeSubnets outage must not fail the reconcile")
+			Expect(res.RequeueAfter).To(Equal(requeueSteady))
+			Expect(hydrated(zoneDP)).To(Equal([]etcdclusterv1alpha1.DataplaneZone{{ID: zoneAID, Name: zoneAName}}),
+				"stale zones are kept")
+		})
+
+		It("clears the zones when the plane reports no subnets", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			zones.zones = nil
+			_, err = reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(BeEmpty())
+		})
+
+		It("follows a changed zone table", func() {
+			newSTSDP()
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}, {ID: zoneBID, Name: zoneBName}}
+			_, err = reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated(zoneDP)).To(HaveLen(2), "a subnet added in a new zone is picked up")
+		})
+
+		It("leaves a kubeconfig-profile plane without zones and never asks AWS", func() {
+			newDP("zone-kind")
+			zones.zones = []awssts.Zone{{ID: zoneAID, Name: zoneAName}}
+			_, err := reconcileDP("zone-kind")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(hydrated("zone-kind")).To(BeEmpty())
+			Expect(zones.configs).To(BeEmpty())
+		})
+
+		It("does not mark a plane NotReady because zones failed", func() {
+			// The probe result and the zone lookup are independent: the
+			// Ready condition reflects the probe alone (Unreachable here,
+			// since the client build is offline).
+			newSTSDP()
+			zones.err = errors.New("throttled")
+			_, err := reconcileDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			dp, err := getDP(zoneDP)
+			Expect(err).NotTo(HaveOccurred())
+			ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
+			Expect(ready).NotTo(BeNil())
+			Expect(ready.Message).To(ContainSubstring("offline"))
+			Expect(ready.Message).NotTo(ContainSubstring("throttled"))
+		})
+	})
 
 	It("registers the evacuation finalizer and reports the clusters placed on a live Dataplane", func() {
 		newDP("evac-dp1")

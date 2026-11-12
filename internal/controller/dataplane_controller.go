@@ -47,6 +47,10 @@ const (
 
 	requeueEvacuating = 10 * time.Second
 	probeTimeout      = 5 * time.Second
+
+	// zoneTimeout bounds one zone hydration: a cold lookup is an
+	// assume-role, DescribeCluster and DescribeSubnets in sequence.
+	zoneTimeout = 20 * time.Second
 )
 
 // DataplaneReconciler keeps a Dataplane's status current and, once the
@@ -118,6 +122,7 @@ func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclust
 
 	before := dp.Status.DeepCopy()
 	dp.Status.ActiveClusters = clusterKeys(placed)
+	r.hydrateZones(ctx, dp)
 	if err := r.probe(ctx, dp); err != nil {
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
@@ -134,6 +139,26 @@ func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclust
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// hydrateZones records the availability zones an STS-profile plane can
+// place members in (#8, ADR-0036). Zones are advisory, observed data: a
+// failed lookup is logged and the previous zones are kept for the next
+// cycle, so an ec2:DescribeSubnets outage never flips a plane NotReady or
+// empties the table clusterZone placement depends on. A plane that cannot
+// report zones (the kubeconfig profile) has none.
+func (r *DataplaneReconciler) hydrateZones(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) {
+	cctx, cancel := context.WithTimeout(ctx, zoneTimeout)
+	defer cancel()
+	zones, supported, err := r.dataplane.dpZones(cctx, dp)
+	switch {
+	case err != nil:
+		logf.FromContext(ctx).Error(err, "Zone hydration failed; keeping the previous zones", "dataplane", dp.Name)
+	case !supported:
+		dp.Status.Zones = nil
+	default:
+		dp.Status.Zones = zones
+	}
 }
 
 // evacuate drains a deleted Dataplane: swap it out of every cluster that
