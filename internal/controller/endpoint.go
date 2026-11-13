@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"time"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
@@ -121,12 +120,12 @@ func newerThan(q, o *etcdclusterv1alpha1.EtcdCluster) bool {
 // probeEndpoint opens a TCP connection to the VIP with a short deadline.
 // A plain connect is the same check an L4 load balancer performs; TLS and
 // client auth are exercised by the consumer, not here.
-func probeEndpoint(ctx context.Context, url string, timeout time.Duration) error {
+func probeEndpoint(ctx context.Context, url string) error {
 	host, port, err := net.SplitHostPort(strings.TrimPrefix(url, "https://"))
 	if err != nil {
 		return err
 	}
-	d := net.Dialer{Timeout: timeout}
+	d := net.Dialer{Timeout: probeTimeout}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return err

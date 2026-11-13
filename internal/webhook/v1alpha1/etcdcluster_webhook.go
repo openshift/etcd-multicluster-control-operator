@@ -19,7 +19,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -254,10 +254,10 @@ func validateDataplaneTransition(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster
 	var msg string
 	switch {
 	case len(newSet) == len(oldSet):
-		switch removed := len(setDiff(oldSet, newSet)); {
-		case removed == 0:
+		switch removed := len(setDiff(oldSet, newSet)); removed {
+		case 0:
 			// unchanged
-		case removed == 1:
+		case 1:
 			// one-for-one member replacement
 		default:
 			msg = "at most one dataplane may be replaced per update: the replacement member joins as a learner and catches up before the retired member is removed"
@@ -291,10 +291,6 @@ func dataplaneNames(q *etcdclusterv1alpha1.EtcdCluster) map[string]bool {
 	return set
 }
 
-func equalSets(a, b map[string]bool) bool {
-	return isSuperset(a, b) && isSuperset(b, a)
-}
-
 // setDiff returns the names present in a but absent from b.
 func setDiff(a, b map[string]bool) map[string]bool {
 	diff := map[string]bool{}
@@ -320,6 +316,6 @@ func sortedSet(set map[string]bool) []string {
 	for name := range set {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }

@@ -45,6 +45,11 @@ import (
 //	Certificate <q>-<dp>          (member serving cert, node-IP and VIP
 //	                              SANs, server auth + client auth, secret <q>-<dp>-tls)
 //	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
+//
+// issuerKind is the cert-manager IssuerRef kind every per-quorum issuer
+// reference carries.
+const issuerKind = "Issuer"
+
 func clientSecretName(quorum string) string { return quorum + "-client-tls" }
 
 func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
@@ -65,7 +70,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 			IsCA:       true,
 			CommonName: q.Name + "-ca",
 			SecretName: q.Name + "-ca-tls",
-			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-selfsigned", Kind: "Issuer"},
+			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-selfsigned", Kind: issuerKind},
 		},
 	}); err != nil {
 		return false, err
@@ -116,7 +121,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 					certmanagerv1.UsageClientAuth,
 				},
 				SecretName: member + "-tls",
-				IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: "Issuer"},
+				IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: issuerKind},
 			},
 		}); err != nil {
 			return false, err
@@ -129,7 +134,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 			CommonName: q.Name + "-client",
 			Usages:     []certmanagerv1.KeyUsage{certmanagerv1.UsageClientAuth},
 			SecretName: clientSecretName(q.Name),
-			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: "Issuer"},
+			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-issuer", Kind: issuerKind},
 		},
 	}); err != nil {
 		return false, err
@@ -244,11 +249,13 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
 	}
-	certs := []client.Object{
+	refs := allDataplaneRefs(q)
+	certs := make([]client.Object, 0, 2+len(refs))
+	certs = append(certs,
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
-	}
-	for _, dp := range allDataplaneRefs(q) {
+	)
+	for _, dp := range refs {
 		certs = append(certs, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
 		})

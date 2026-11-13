@@ -67,7 +67,7 @@ func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdc
 		logf.FromContext(ctx).V(1).Info("Quorum client unavailable; skipping re-advertise", "error", err)
 		return nil
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	return r.readvertise(ctx, q, cli, placements)
 }
 

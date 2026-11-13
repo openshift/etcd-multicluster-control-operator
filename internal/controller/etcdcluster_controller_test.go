@@ -48,13 +48,13 @@ var _ = Describe("EtcdCluster aws-nlb endpoint provider", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: resourceNamespace},
 				Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 					Members:     1,
-					Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-					EtcdVersion: "3.6.16",
+					Image:       fixtureImage,
+					EtcdVersion: fixtureVersion,
 					Endpoint: etcdclusterv1alpha1.EndpointSpec{
 						Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 						Port:     2379,
 					},
-					Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+					Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -112,14 +112,14 @@ var _ = Describe("EtcdCluster Controller", func() {
 					},
 					Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 						Members:     3,
-						Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-						EtcdVersion: "3.6.16",
+						Image:       fixtureImage,
+						EtcdVersion: fixtureVersion,
 						Endpoint: etcdclusterv1alpha1.EndpointSpec{
-							Host: "cluster1-vip.quorum.local",
+							Host: fixtureVIPHost,
 							Port: 22379,
 						},
 						Dataplanes: []etcdclusterv1alpha1.DataplaneReference{
-							{Name: "dp1"}, {Name: "dp2"}, {Name: "dp3"},
+							{Name: fixtureDP1}, {Name: fixtureDP2}, {Name: fixtureDP3},
 						},
 					},
 				}

@@ -1,5 +1,5 @@
-# Builds a custom golangci-lint with kube-api-linter compiled in as a
-# module (see `golangci-lint custom`). The version must match
+# Builds a custom golangci-lint with kube-api-linter and logcheck compiled
+# in as modules (see `golangci-lint custom`). The version must match
 # GOLANGCI_LINT_VERSION in the Makefile.
 version: v2.15.0
 name: golangci-lint-kube-api-linter
@@ -7,3 +7,6 @@ destination: ./bin
 plugins:
 - module: 'sigs.k8s.io/kube-api-linter'
   version: 'v0.0.0-20261030144752-d90122c89087'
+- module: 'sigs.k8s.io/logtools'
+  import: 'sigs.k8s.io/logtools/logcheck/gclplugin'
+  version: 'v0.11.0'

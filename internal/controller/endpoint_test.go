@@ -18,7 +18,6 @@ package controller
 
 import (
 	"net"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -32,9 +31,9 @@ var _ = Describe("Endpoint reporting", func() {
 			Expect(endpointURL(ep)).To(Equal(want))
 		},
 		Entry("defaults the port to 2379",
-			etcdclusterv1alpha1.EndpointSpec{Host: "cluster1-vip.quorum.local"}, "https://cluster1-vip.quorum.local:2379"),
+			etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost}, "https://cluster1-vip.quorum.local:2379"),
 		Entry("keeps an explicit port",
-			etcdclusterv1alpha1.EndpointSpec{Host: "10.0.0.5", Port: 22379}, "https://10.0.0.5:22379"),
+			etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379}, "https://10.0.0.5:22379"),
 	)
 
 	DescribeTable("urlSANs",
@@ -46,7 +45,7 @@ var _ = Describe("Endpoint reporting", func() {
 		Entry("extracts the DNS name from an aws-nlb URL",
 			"https://eqo-vip-0123456789abcdef.elb.us-east-1.amazonaws.com:2379",
 			[]string{"eqo-vip-0123456789abcdef.elb.us-east-1.amazonaws.com"}, nil),
-		Entry("extracts an IP VIP", "https://10.0.0.5:22379", nil, []string{"10.0.0.5"}),
+		Entry("extracts an IP VIP", "https://10.0.0.5:22379", nil, []string{fixtureEndpointIP}),
 		Entry("tolerates an empty endpoint", "", nil, nil),
 	)
 
@@ -54,7 +53,7 @@ var _ = Describe("Endpoint reporting", func() {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { _ = l.Close() })
-		Expect(probeEndpoint(ctx, "https://"+l.Addr().String(), 2*time.Second)).To(Succeed())
+		Expect(probeEndpoint(ctx, "https://"+l.Addr().String())).To(Succeed())
 	})
 
 	It("fails to probe a closed port", func() {
@@ -62,10 +61,10 @@ var _ = Describe("Endpoint reporting", func() {
 		Expect(err).NotTo(HaveOccurred())
 		addr := l.Addr().String()
 		Expect(l.Close()).To(Succeed())
-		Expect(probeEndpoint(ctx, "https://"+addr, 2*time.Second)).NotTo(Succeed())
+		Expect(probeEndpoint(ctx, "https://"+addr)).NotTo(Succeed())
 	})
 
 	It("fails to probe a URL without a port", func() {
-		Expect(probeEndpoint(ctx, "https://cluster1-vip.quorum.local", 2*time.Second)).NotTo(Succeed())
+		Expect(probeEndpoint(ctx, "https://cluster1-vip.quorum.local")).NotTo(Succeed())
 	})
 })

@@ -23,19 +23,19 @@ import (
 )
 
 func TestConfig(t *testing.T) {
-	complete := Config{Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-1", SubnetIDs: []string{"subnet-a"}}
+	complete := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
 	if !complete.Configured() {
 		t.Fatal("a complete config must report configured")
 	}
-	if got := complete.Fleet(); got != "eqo" {
+	if got := complete.Fleet(); got != testFleet {
 		t.Fatalf("Fleet() = %q, want eqo", got)
 	}
 
 	for name, cfg := range map[string]Config{
-		"no region": {LoadBalancerName: "eqo-vip", VPCID: "vpc-1", SubnetIDs: []string{"subnet-a"}},
-		"no name":   {Region: "us-east-1", VPCID: "vpc-1", SubnetIDs: []string{"subnet-a"}},
-		"no vpc":    {Region: "us-east-1", LoadBalancerName: "eqo-vip", SubnetIDs: []string{"subnet-a"}},
-		"no subnet": {Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-1"},
+		"no region": {LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}},
+		"no name":   {Region: testRegion, VPCID: testVPC, SubnetIDs: []string{testSubnetA}},
+		"no vpc":    {Region: testRegion, LoadBalancerName: testLBName, SubnetIDs: []string{testSubnetA}},
+		"no subnet": {Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC},
 	} {
 		if cfg.Configured() {
 			t.Errorf("%s: incomplete config must not report configured", name)
@@ -82,7 +82,7 @@ func TestHealthAllHealthy(t *testing.T) {
 
 func TestFakeClientLifecycle(t *testing.T) {
 	ctx := context.Background()
-	cfg := Config{Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-1", SubnetIDs: []string{"subnet-a"}}
+	cfg := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
 	f := NewFakeClient()
 
 	first, err := f.EnsureLoadBalancer(ctx, cfg)
@@ -100,19 +100,19 @@ func TestFakeClientLifecycle(t *testing.T) {
 		t.Fatalf("EnsureLoadBalancer returned an incomplete load balancer: %+v", first)
 	}
 
-	tg1, err := f.EnsureTargetGroup(ctx, cfg, "quorum-a", 2379)
+	tg1, err := f.EnsureTargetGroup(ctx, cfg, testQuorum, 2379)
 	if err != nil {
 		t.Fatalf("EnsureTargetGroup: %v", err)
 	}
-	tg2, err := f.EnsureTargetGroup(ctx, cfg, "quorum-a", 2379)
+	tg2, err := f.EnsureTargetGroup(ctx, cfg, testQuorum, 2379)
 	if err != nil || tg1 != tg2 {
 		t.Fatalf("EnsureTargetGroup is not idempotent: %q vs %q (err %v)", tg1, tg2, err)
 	}
 
-	if err := f.EnsureListener(ctx, cfg, first.ARN, "quorum-a", 2379, tg1); err != nil {
+	if err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1); err != nil {
 		t.Fatalf("EnsureListener: %v", err)
 	}
-	if err := f.EnsureListener(ctx, cfg, first.ARN, "quorum-a", 2379, tg1); err != nil {
+	if err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1); err != nil {
 		t.Fatalf("EnsureListener again: %v", err)
 	}
 	if got := len(f.Listeners); got != 1 {
@@ -129,13 +129,13 @@ func TestFakeClientLifecycle(t *testing.T) {
 		t.Fatalf("DeleteLoadBalancerIfEmpty with a listener = %v, want ErrLoadBalancerNotEmpty", err)
 	}
 
-	if err := f.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
+	if err := f.DeleteQuorum(ctx, cfg, testQuorum); err != nil {
 		t.Fatalf("DeleteQuorum: %v", err)
 	}
 	if len(f.Listeners) != 0 || len(f.TargetGroups) != 0 {
 		t.Fatalf("DeleteQuorum left state behind: listeners=%v targetGroups=%v", f.Listeners, f.TargetGroups)
 	}
-	if err := f.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
+	if err := f.DeleteQuorum(ctx, cfg, testQuorum); err != nil {
 		t.Fatalf("DeleteQuorum is not idempotent: %v", err)
 	}
 
@@ -152,12 +152,12 @@ func TestFakeClientLifecycle(t *testing.T) {
 
 func TestFakeClientListenerConflict(t *testing.T) {
 	ctx := context.Background()
-	cfg := Config{Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-1", SubnetIDs: []string{"subnet-a"}}
+	cfg := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
 	f := NewFakeClient()
 
-	tgA, _ := f.EnsureTargetGroup(ctx, cfg, "quorum-a", 2379)
+	tgA, _ := f.EnsureTargetGroup(ctx, cfg, testQuorum, 2379)
 	tgB, _ := f.EnsureTargetGroup(ctx, cfg, "quorum-b", 2379)
-	if err := f.EnsureListener(ctx, cfg, "lb", "quorum-a", 2379, tgA); err != nil {
+	if err := f.EnsureListener(ctx, cfg, "lb", testQuorum, 2379, tgA); err != nil {
 		t.Fatalf("EnsureListener(quorum-a): %v", err)
 	}
 	if err := f.EnsureListener(ctx, cfg, "lb", "quorum-b", 2379, tgB); !errors.Is(err, ErrListenerConflict) {

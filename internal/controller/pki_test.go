@@ -31,21 +31,21 @@ import (
 
 var _ = Describe("Member serving certificates", func() {
 	placements := []memberPlacement{{
-		Quorum: "cluster1", DataPlane: "dp1", NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
+		Quorum: "cluster1", DataPlane: fixtureDP1, NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
 	}}
 
 	quorumWithVIP := func(host string) *etcdclusterv1alpha1.EtcdCluster {
 		return &etcdclusterv1alpha1.EtcdCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:     1,
-				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-				EtcdVersion: "3.6.16",
+				Image:       fixtureImage,
+				EtcdVersion: fixtureVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Host: host,
 					Port: 22379,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}
@@ -64,7 +64,7 @@ var _ = Describe("Member serving certificates", func() {
 
 			By("reading back the member serving certificate")
 			cert := &certmanagerv1.Certificate{}
-			err = fakeClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "cluster1-dp1"}, cert)
+			err = fakeClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: "cluster1-dp1"}, cert)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cert.Spec.DNSNames).To(ConsistOf(append([]string{"dp1-control-plane"}, wantDNS...)))
 			Expect(cert.Spec.IPAddresses).To(ConsistOf(append([]string{"172.18.0.2"}, wantIPs...)))
@@ -72,6 +72,6 @@ var _ = Describe("Member serving certificates", func() {
 		Entry("a DNS-name VIP lands in DNSNames",
 			"cluster1-vip.quorum.local", []string{"cluster1-vip.quorum.local"}, nil),
 		Entry("an IP-literal VIP lands in IPAddresses",
-			"10.0.0.5", nil, []string{"10.0.0.5"}),
+			fixtureEndpointIP, nil, []string{fixtureEndpointIP}),
 	)
 })

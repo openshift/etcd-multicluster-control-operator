@@ -50,13 +50,13 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:     1,
-				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-				EtcdVersion: "3.6.16",
+				Image:       fixtureImage,
+				EtcdVersion: fixtureVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     port,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}
@@ -179,14 +179,14 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "nlb-external-regression", Namespace: namespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:     1,
-				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-				EtcdVersion: "3.6.16",
+				Image:       fixtureImage,
+				EtcdVersion: fixtureVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderExternal,
 					Host:     "external-vip.example.test",
 					Port:     22384,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())

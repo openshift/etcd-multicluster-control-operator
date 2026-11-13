@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,7 +99,7 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 			continue
 		}
 		if m.IsLearner {
-			drift.toPromote[memberName(p.Quorum, p.DataPlane)] = uint64(m.ID)
+			drift.toPromote[memberName(p.Quorum, p.DataPlane)] = m.ID
 			drift.learnerCount++
 		} else {
 			covered[p.DataPlane] = true
@@ -125,7 +126,7 @@ func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclus
 	if err != nil {
 		return membershipDrift{}, err
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
@@ -166,7 +167,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	if err != nil {
 		return err
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	// Dead-retiree exception to join-first ordering: etcd refuses to add
 	// members ("etcdserver: unhealthy cluster") while a voting member is
@@ -277,12 +278,12 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 			// A crash between add and classify surfaces as a duplicate
 			// peer URL: adopt the existing learner instead of failing.
 			if existing := findLearnerByPeerURL(ml.Members, memberPeerURL(*p)); existing != nil {
-				learnerID = uint64(existing.ID)
+				learnerID = existing.ID
 			} else {
 				return fmt.Errorf("adding learner %s: %w", member, err)
 			}
 		} else {
-			learnerID = uint64(resp.Member.ID)
+			learnerID = resp.Member.ID
 		}
 		r.record(q, "Normal", "MemberJoining", fmt.Sprintf("Member %s registered as learner", member))
 	}
@@ -343,7 +344,7 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	}
 
 	if leaderID, err := currentLeader(ctx, cli, placementEndpoints(placements)); err == nil && leaderID == m.ID {
-		if err := r.moveLeadership(ctx, q, cli, placements, m.ID); err != nil {
+		if err := r.moveLeadership(ctx, cli, placements, m.ID); err != nil {
 			return fmt.Errorf("moving leadership off %s: %w", name, err)
 		}
 	}
@@ -402,7 +403,7 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 
 // moveLeadership transfers leadership to a surviving voter. MoveLeader
 // must reach the current leader, so it runs on a one-endpoint client.
-func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context,
 	cli *clientv3.Client, placements []memberPlacement, leaderID uint64) error {
 
 	cctx, cancel := etcdCallCtx(ctx)
@@ -418,7 +419,7 @@ func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context, q *etcdclust
 		}
 		for _, p := range placements {
 			if m.Name == memberName(p.Quorum, p.DataPlane) {
-				transferee = uint64(m.ID)
+				transferee = m.ID
 			}
 		}
 	}
@@ -459,7 +460,7 @@ func currentLeader(ctx context.Context, cli *clientv3.Client, endpoints []string
 
 func findMemberByID(members []*etcdserverpb.Member, id uint64) *etcdserverpb.Member {
 	for _, m := range members {
-		if uint64(m.ID) == id {
+		if m.ID == id {
 			return m
 		}
 	}
@@ -471,10 +472,8 @@ func findLearnerByPeerURL(members []*etcdserverpb.Member, peerURL string) *etcds
 		if !m.IsLearner {
 			continue
 		}
-		for _, u := range m.PeerURLs {
-			if u == peerURL {
-				return m
-			}
+		if slices.Contains(m.PeerURLs, peerURL) {
+			return m
 		}
 	}
 	return nil

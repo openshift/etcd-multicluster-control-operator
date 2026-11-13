@@ -327,7 +327,7 @@ func awsnlbConfig(region, name, vpcID, subnets, assumeRoleARN, externalID string
 		return nil
 	}
 	var ids []string
-	for _, s := range strings.Split(subnets, ",") {
+	for s := range strings.SplitSeq(subnets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			ids = append(ids, s)
 		}

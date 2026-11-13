@@ -20,7 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -212,10 +212,8 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 // its data plane via the remembered peer URLs.
 func knownMemberByPeerURLs(q *etcdclusterv1alpha1.EtcdCluster, peerURLs []string) *etcdclusterv1alpha1.KnownMember {
 	for i := range q.Status.KnownMembers {
-		for _, u := range peerURLs {
-			if q.Status.KnownMembers[i].PeerURL == u {
-				return &q.Status.KnownMembers[i]
-			}
+		if slices.Contains(peerURLs, q.Status.KnownMembers[i].PeerURL) {
+			return &q.Status.KnownMembers[i]
 		}
 	}
 	return nil
@@ -491,7 +489,7 @@ func (c *dataplaneCache) dpZones(ctx context.Context, dp *etcdclusterv1alpha1.Da
 	for _, z := range found {
 		zones = append(zones, etcdclusterv1alpha1.DataplaneZone{ID: z.ID, Name: z.Name, Subnets: z.Subnets})
 	}
-	sort.Slice(zones, func(i, j int) bool { return zones[i].ID < zones[j].ID })
+	slices.SortFunc(zones, func(a, b etcdclusterv1alpha1.DataplaneZone) int { return strings.Compare(a.ID, b.ID) })
 	if len(zones) == 0 {
 		zones = nil
 	}

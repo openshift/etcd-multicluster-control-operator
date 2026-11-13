@@ -30,6 +30,27 @@ import (
 	elbv2types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
 )
 
+// Fixture identifiers for the SDK-client tests: the fleet NLB and the
+// resources the mocked AWS hands back. Names, not values, are what the
+// assertions are about.
+const (
+	testLBName  = "eqo-vip"
+	testFleet   = "eqo"
+	testLBARN   = "lb-arn"
+	testTGARN   = "tg-arn"
+	testQuorum  = "quorum-a"
+	testRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+	testSubnetA = "subnet-a"
+	testRegion  = "us-east-1"
+	testVPC     = "vpc-1"
+	testVPCAlt  = "vpc-123"
+	// testTagCluster is the quorum tag key the provider stamps and reads.
+	testTagCluster = "etcdcluster"
+	// testTGExisting and testListenerID are ids the mocked API hands back.
+	testTGExisting = "tg-existing"
+	testListenerID = "listener-quorum-a"
+)
+
 // mockELB records the request construction of the SDK client without any
 // network. Every operation returns an empty success unless a test sets it.
 type mockELB struct {
@@ -156,7 +177,7 @@ func tagMap(tags []elbv2types.Tag) map[string]string {
 }
 
 func testConfig() Config {
-	return Config{Region: "us-east-1", LoadBalancerName: "eqo-vip", VPCID: "vpc-123", SubnetIDs: []string{"subnet-a", "subnet-b"}}
+	return Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPCAlt, SubnetIDs: []string{testSubnetA, "subnet-b"}}
 }
 
 func TestCredentialsFor(t *testing.T) {
@@ -171,7 +192,7 @@ func TestCredentialsFor(t *testing.T) {
 
 	t.Run("assume-role ARN wraps the default chain", func(t *testing.T) {
 		cfg := testConfig()
-		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		cfg.AssumeRoleARN = testRoleARN
 		if _, ok := credentialsFor(awsCfg, cfg).(*aws.CredentialsCache); !ok {
 			t.Fatalf("credentialsFor = %T, want *aws.CredentialsCache", credentialsFor(awsCfg, cfg))
 		}
@@ -179,7 +200,7 @@ func TestCredentialsFor(t *testing.T) {
 
 	t.Run("external ID is passed to the assume-role provider", func(t *testing.T) {
 		cfg := testConfig()
-		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		cfg.AssumeRoleARN = testRoleARN
 		cfg.ExternalID = "eqo-42"
 		var opts stscreds.AssumeRoleOptions
 		assumeRoleOptions(cfg)(&opts)
@@ -193,7 +214,7 @@ func TestCredentialsFor(t *testing.T) {
 
 	t.Run("no external ID leaves it unset", func(t *testing.T) {
 		cfg := testConfig()
-		cfg.AssumeRoleARN = "arn:aws:iam::123456789012:role/eqo-nlb"
+		cfg.AssumeRoleARN = testRoleARN
 		var opts stscreds.AssumeRoleOptions
 		assumeRoleOptions(cfg)(&opts)
 		if opts.ExternalID != nil {
@@ -213,7 +234,7 @@ func TestSDKEnsureLoadBalancerCreatesInternalNetworkLB(t *testing.T) {
 	mock.createLoadBalancerFn = func(in *elbv2.CreateLoadBalancerInput) (*elbv2.CreateLoadBalancerOutput, error) {
 		created = in
 		return &elbv2.CreateLoadBalancerOutput{LoadBalancers: []elbv2types.LoadBalancer{{
-			LoadBalancerArn: aws.String("lb-arn"),
+			LoadBalancerArn: aws.String(testLBARN),
 			DNSName:         aws.String("eqo-vip.elb.amazonaws.com"),
 		}}}, nil
 	}
@@ -226,20 +247,20 @@ func TestSDKEnsureLoadBalancerCreatesInternalNetworkLB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureLoadBalancer: %v", err)
 	}
-	if lb.ARN != "lb-arn" || lb.DNSName != "eqo-vip.elb.amazonaws.com" {
+	if lb.ARN != testLBARN || lb.DNSName != "eqo-vip.elb.amazonaws.com" {
 		t.Fatalf("EnsureLoadBalancer = %+v", lb)
 	}
 	if created == nil {
 		t.Fatal("CreateLoadBalancer was not called")
 	}
-	if aws.ToString(created.Name) != "eqo-vip" || created.Type != elbv2types.LoadBalancerTypeEnumNetwork ||
+	if aws.ToString(created.Name) != testLBName || created.Type != elbv2types.LoadBalancerTypeEnumNetwork ||
 		created.Scheme != elbv2types.LoadBalancerSchemeEnumInternal {
 		t.Fatalf("CreateLoadBalancer input = %+v, want internal network LB named eqo-vip", created)
 	}
-	if len(created.Subnets) != 2 || created.Subnets[0] != "subnet-a" {
+	if len(created.Subnets) != 2 || created.Subnets[0] != testSubnetA {
 		t.Fatalf("CreateLoadBalancer subnets = %v", created.Subnets)
 	}
-	if got := tagMap(created.Tags); got["fleet"] != "eqo" {
+	if got := tagMap(created.Tags); got["fleet"] != testFleet {
 		t.Fatalf("CreateLoadBalancer tags = %v, want fleet=eqo", got)
 	}
 	if attributes == nil || len(attributes.Attributes) != 1 ||
@@ -257,7 +278,7 @@ func TestSDKEnsureTargetGroupCreatesWithExactContract(t *testing.T) {
 	mock.createTargetGroupFn = func(in *elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error) {
 		created = in
 		return &elbv2.CreateTargetGroupOutput{TargetGroups: []elbv2types.TargetGroup{{
-			TargetGroupArn: aws.String("tg-arn"),
+			TargetGroupArn: aws.String(testTGARN),
 		}}}, nil
 	}
 	mock.modifyTargetGroupAttributesFn = func(in *elbv2.ModifyTargetGroupAttributesInput) (*elbv2.ModifyTargetGroupAttributesOutput, error) {
@@ -265,11 +286,11 @@ func TestSDKEnsureTargetGroupCreatesWithExactContract(t *testing.T) {
 		return &elbv2.ModifyTargetGroupAttributesOutput{}, nil
 	}
 
-	arn, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), "quorum-a", 2379)
+	arn, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379)
 	if err != nil {
 		t.Fatalf("EnsureTargetGroup: %v", err)
 	}
-	if arn != "tg-arn" {
+	if arn != testTGARN {
 		t.Fatalf("EnsureTargetGroup ARN = %q", arn)
 	}
 	if created == nil {
@@ -281,7 +302,7 @@ func TestSDKEnsureTargetGroupCreatesWithExactContract(t *testing.T) {
 	if created.Protocol != elbv2types.ProtocolEnumTcp || aws.ToInt32(created.Port) != 2379 {
 		t.Errorf("protocol/port = %v/%d, want TCP/2379", created.Protocol, aws.ToInt32(created.Port))
 	}
-	if created.TargetType != elbv2types.TargetTypeEnumIp || aws.ToString(created.VpcId) != "vpc-123" {
+	if created.TargetType != elbv2types.TargetTypeEnumIp || aws.ToString(created.VpcId) != testVPCAlt {
 		t.Errorf("target type/vpc = %v/%q, want ip/vpc-123", created.TargetType, aws.ToString(created.VpcId))
 	}
 	if created.HealthCheckProtocol != elbv2types.ProtocolEnumTcp ||
@@ -292,7 +313,7 @@ func TestSDKEnsureTargetGroupCreatesWithExactContract(t *testing.T) {
 		aws.ToInt32(created.UnhealthyThresholdCount) != 2 {
 		t.Errorf("health check contract not preserved: %+v", created)
 	}
-	if got := tagMap(created.Tags); got["fleet"] != "eqo" || got["etcdcluster"] != "quorum-a" {
+	if got := tagMap(created.Tags); got["fleet"] != testFleet || got[testTagCluster] != testQuorum {
 		t.Errorf("target group tags = %v, want fleet=eqo etcdcluster=quorum-a", got)
 	}
 	if attributes == nil {
@@ -314,8 +335,8 @@ func TestSDKEnsureTargetGroupConvergesExisting(t *testing.T) {
 	var modify *elbv2.ModifyTargetGroupInput
 	mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
 		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
-			TargetGroupArn: aws.String("tg-existing"),
-			VpcId:          aws.String("vpc-123"),
+			TargetGroupArn: aws.String(testTGExisting),
+			VpcId:          aws.String(testVPCAlt),
 		}}}, nil
 	}
 	mock.createTargetGroupFn = func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error) {
@@ -327,14 +348,14 @@ func TestSDKEnsureTargetGroupConvergesExisting(t *testing.T) {
 		return &elbv2.ModifyTargetGroupOutput{}, nil
 	}
 
-	arn, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), "quorum-a", 2379)
+	arn, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379)
 	if err != nil {
 		t.Fatalf("EnsureTargetGroup: %v", err)
 	}
-	if arn != "tg-existing" {
+	if arn != testTGExisting {
 		t.Fatalf("EnsureTargetGroup ARN = %q", arn)
 	}
-	if modify == nil || aws.ToString(modify.TargetGroupArn) != "tg-existing" ||
+	if modify == nil || aws.ToString(modify.TargetGroupArn) != testTGExisting ||
 		aws.ToString(modify.HealthCheckPort) != "traffic-port" ||
 		aws.ToInt32(modify.HealthCheckIntervalSeconds) != 5 {
 		t.Fatalf("ModifyTargetGroup input = %+v", modify)
@@ -359,11 +380,11 @@ func TestSDKEnsureTargetGroupRejectsForeignVPC(t *testing.T) {
 		return nil, nil
 	}
 
-	_, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), "quorum-a", 2379)
+	_, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379)
 	if err == nil {
 		t.Fatal("EnsureTargetGroup must reject a same-named target group in a foreign VPC")
 	}
-	if !strings.Contains(err.Error(), "vpc-other") || !strings.Contains(err.Error(), "vpc-123") {
+	if !strings.Contains(err.Error(), "vpc-other") || !strings.Contains(err.Error(), testVPCAlt) {
 		t.Fatalf("error should name both VPCs for the operator, got: %v", err)
 	}
 }
@@ -379,22 +400,22 @@ func TestSDKEnsureListener(t *testing.T) {
 			created = in
 			return &elbv2.CreateListenerOutput{}, nil
 		}
-		if err := newSDKClient(mock).EnsureListener(ctx, cfg, "lb-arn", "quorum-a", 2379, "tg-arn"); err != nil {
+		if err := newSDKClient(mock).EnsureListener(ctx, cfg, testLBARN, testQuorum, 2379, testTGARN); err != nil {
 			t.Fatalf("EnsureListener: %v", err)
 		}
 		if created == nil {
 			t.Fatal("CreateListener was not called")
 		}
-		if aws.ToString(created.LoadBalancerArn) != "lb-arn" || created.Protocol != elbv2types.ProtocolEnumTcp ||
+		if aws.ToString(created.LoadBalancerArn) != testLBARN || created.Protocol != elbv2types.ProtocolEnumTcp ||
 			aws.ToInt32(created.Port) != 2379 {
 			t.Errorf("CreateListener input = %+v", created)
 		}
 		if len(created.DefaultActions) != 1 ||
 			created.DefaultActions[0].Type != elbv2types.ActionTypeEnumForward ||
-			aws.ToString(created.DefaultActions[0].TargetGroupArn) != "tg-arn" {
+			aws.ToString(created.DefaultActions[0].TargetGroupArn) != testTGARN {
 			t.Errorf("default action = %+v", created.DefaultActions)
 		}
-		if got := tagMap(created.Tags); got["etcdcluster"] != "quorum-a" {
+		if got := tagMap(created.Tags); got[testTagCluster] != testQuorum {
 			t.Errorf("listener tags = %v", got)
 		}
 	})
@@ -405,7 +426,7 @@ func TestSDKEnsureListener(t *testing.T) {
 			return &elbv2.DescribeListenersOutput{Listeners: []elbv2types.Listener{{
 				Port: aws.Int32(2379),
 				DefaultActions: []elbv2types.Action{{
-					Type: elbv2types.ActionTypeEnumForward, TargetGroupArn: aws.String("tg-arn"),
+					Type: elbv2types.ActionTypeEnumForward, TargetGroupArn: aws.String(testTGARN),
 				}},
 			}}}, nil
 		}
@@ -413,7 +434,7 @@ func TestSDKEnsureListener(t *testing.T) {
 			t.Fatal("CreateListener must not be called when the listener already matches")
 			return nil, nil
 		}
-		if err := newSDKClient(mock).EnsureListener(ctx, cfg, "lb-arn", "quorum-a", 2379, "tg-arn"); err != nil {
+		if err := newSDKClient(mock).EnsureListener(ctx, cfg, testLBARN, testQuorum, 2379, testTGARN); err != nil {
 			t.Fatalf("EnsureListener: %v", err)
 		}
 	})
@@ -428,7 +449,7 @@ func TestSDKEnsureListener(t *testing.T) {
 				}},
 			}}}, nil
 		}
-		err := newSDKClient(mock).EnsureListener(ctx, cfg, "lb-arn", "quorum-a", 2379, "tg-arn")
+		err := newSDKClient(mock).EnsureListener(ctx, cfg, testLBARN, testQuorum, 2379, testTGARN)
 		if !errors.Is(err, ErrListenerConflict) {
 			t.Fatalf("EnsureListener = %v, want ErrListenerConflict", err)
 		}
@@ -444,23 +465,23 @@ func TestSDKDeleteQuorum(t *testing.T) {
 	var deleteCalls int
 	mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
 		return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
-			LoadBalancerArn: aws.String("lb-arn"),
+			LoadBalancerArn: aws.String(testLBARN),
 		}}}, nil
 	}
 	mock.describeListenersFn = func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error) {
 		return &elbv2.DescribeListenersOutput{Listeners: []elbv2types.Listener{
-			{ListenerArn: aws.String("listener-quorum-a"), Port: aws.Int32(2379)},
+			{ListenerArn: aws.String(testListenerID), Port: aws.Int32(2379)},
 			{ListenerArn: aws.String("listener-other"), Port: aws.Int32(2380)},
 		}}, nil
 	}
 	mock.describeTagsFn = func(in *elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error) {
 		quorum := "other"
-		if in.ResourceArns[0] == "listener-quorum-a" {
-			quorum = "quorum-a"
+		if in.ResourceArns[0] == testListenerID {
+			quorum = testQuorum
 		}
 		return &elbv2.DescribeTagsOutput{TagDescriptions: []elbv2types.TagDescription{{
 			ResourceArn: aws.String(in.ResourceArns[0]),
-			Tags:        []elbv2types.Tag{{Key: aws.String("etcdcluster"), Value: aws.String(quorum)}},
+			Tags:        []elbv2types.Tag{{Key: aws.String(testTagCluster), Value: aws.String(quorum)}},
 		}}}, nil
 	}
 	mock.deleteListenerFn = func(in *elbv2.DeleteListenerInput) (*elbv2.DeleteListenerOutput, error) {
@@ -472,12 +493,12 @@ func TestSDKDeleteQuorum(t *testing.T) {
 			t.Fatalf("DescribeTargetGroups names = %v, want [quorum-a-tg]", in.Names)
 		}
 		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
-			TargetGroupArn: aws.String("tg-arn"),
+			TargetGroupArn: aws.String(testTGARN),
 		}}}, nil
 	}
 	mock.deleteTargetGroupFn = func(in *elbv2.DeleteTargetGroupInput) (*elbv2.DeleteTargetGroupOutput, error) {
 		deleteCalls++
-		if aws.ToString(in.TargetGroupArn) != "tg-arn" {
+		if aws.ToString(in.TargetGroupArn) != testTGARN {
 			t.Fatalf("DeleteTargetGroup ARN = %q", aws.ToString(in.TargetGroupArn))
 		}
 		if deleteCalls == 1 {
@@ -489,10 +510,10 @@ func TestSDKDeleteQuorum(t *testing.T) {
 	client := newSDKClient(mock)
 	client.retries = 3
 	client.retryInterval = 0
-	if err := client.DeleteQuorum(ctx, cfg, "quorum-a"); err != nil {
+	if err := client.DeleteQuorum(ctx, cfg, testQuorum); err != nil {
 		t.Fatalf("DeleteQuorum: %v", err)
 	}
-	if len(deletedListeners) != 1 || deletedListeners[0] != "listener-quorum-a" {
+	if len(deletedListeners) != 1 || deletedListeners[0] != testListenerID {
 		t.Fatalf("deleted listeners = %v, want only listener-quorum-a", deletedListeners)
 	}
 	if deleteCalls != 2 {
@@ -505,7 +526,7 @@ func TestSDKDeleteTargetGroupRetryExhausted(t *testing.T) {
 	mock := &mockELB{}
 	mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
 		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
-			TargetGroupArn: aws.String("tg-arn"),
+			TargetGroupArn: aws.String(testTGARN),
 		}}}, nil
 	}
 	mock.deleteTargetGroupFn = func(*elbv2.DeleteTargetGroupInput) (*elbv2.DeleteTargetGroupOutput, error) {
@@ -514,7 +535,7 @@ func TestSDKDeleteTargetGroupRetryExhausted(t *testing.T) {
 	client := newSDKClient(mock)
 	client.retries = 2
 	client.retryInterval = 0
-	if err := client.DeleteQuorum(ctx, testConfig(), "quorum-a"); err == nil {
+	if err := client.DeleteQuorum(ctx, testConfig(), testQuorum); err == nil {
 		t.Fatal("DeleteQuorum must fail when the target group never becomes deletable")
 	}
 }
@@ -529,7 +550,7 @@ func TestSDKTargetHealth(t *testing.T) {
 			{TargetHealth: &elbv2types.TargetHealth{State: elbv2types.TargetHealthStateEnumHealthy}},
 		}}, nil
 	}
-	health, err := newSDKClient(mock).TargetHealth(ctx, "tg-arn")
+	health, err := newSDKClient(mock).TargetHealth(ctx, testTGARN)
 	if err != nil {
 		t.Fatalf("TargetHealth: %v", err)
 	}
@@ -546,7 +567,7 @@ func TestSDKDeleteLoadBalancerIfEmpty(t *testing.T) {
 		mock := &mockELB{}
 		mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
 			return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
-				LoadBalancerArn: aws.String("lb-arn"),
+				LoadBalancerArn: aws.String(testLBARN),
 			}}}, nil
 		}
 		mock.describeListenersFn = func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error) {
@@ -566,7 +587,7 @@ func TestSDKDeleteLoadBalancerIfEmpty(t *testing.T) {
 		var deleted string
 		mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
 			return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
-				LoadBalancerArn: aws.String("lb-arn"),
+				LoadBalancerArn: aws.String(testLBARN),
 			}}}, nil
 		}
 		mock.deleteLoadBalancerFn = func(in *elbv2.DeleteLoadBalancerInput) (*elbv2.DeleteLoadBalancerOutput, error) {
@@ -576,7 +597,7 @@ func TestSDKDeleteLoadBalancerIfEmpty(t *testing.T) {
 		if err := newSDKClient(mock).DeleteLoadBalancerIfEmpty(ctx, cfg); err != nil {
 			t.Fatalf("DeleteLoadBalancerIfEmpty: %v", err)
 		}
-		if deleted != "lb-arn" {
+		if deleted != testLBARN {
 			t.Fatalf("deleted load balancer = %q", deleted)
 		}
 	})
