@@ -46,7 +46,7 @@ var _ = Describe("member read-back ports", func() {
 	q.Name = "c"
 
 	It("renders peer, client and placement URLs from the assigned NodePorts", func() {
-		p := placement("dp2", "10.0.0.2", 31234, 31876)
+		p := placement(fixtureDP2, "10.0.0.2", 31234, 31876)
 		Expect(memberPeerURL(p)).To(Equal("https://10.0.0.2:31876"))
 		Expect(memberEndpoint(p)).To(Equal("https://10.0.0.2:31234"))
 		Expect(placementEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
@@ -54,17 +54,17 @@ var _ = Describe("member read-back ports", func() {
 
 	It("withholds the founding initialCluster until every peer NodePort is published", func() {
 		partial := []memberPlacement{
-			placement("dp1", "10.0.0.1", 31001, 32001),
-			placement("dp2", "10.0.0.2", 0, 0), // not projected/reconciled yet
+			placement(fixtureDP1, "10.0.0.1", 31001, 32001),
+			placement(fixtureDP2, "10.0.0.2", 0, 0), // not projected/reconciled yet
 		}
 		peers, ready := bootstrapPeerList(q, partial)
 		Expect(ready).To(BeFalse())
 		Expect(peers).To(BeNil(), "no member may start against an incomplete member list")
 
 		full := []memberPlacement{
-			placement("dp1", "10.0.0.1", 31001, 32001),
-			placement("dp2", "10.0.0.2", 31002, 32002),
-			placement("dp3", "10.0.0.3", 31003, 32003),
+			placement(fixtureDP1, "10.0.0.1", 31001, 32001),
+			placement(fixtureDP2, "10.0.0.2", 31002, 32002),
+			placement(fixtureDP3, "10.0.0.3", 31003, 32003),
 		}
 		peers, ready = bootstrapPeerList(q, full)
 		Expect(ready).To(BeTrue())
@@ -75,8 +75,8 @@ var _ = Describe("member read-back ports", func() {
 
 	It("attributes a nameless learner by its read-back peer URL", func() {
 		placements := []memberPlacement{
-			placement("dp1", "10.0.0.1", 31001, 32001),
-			placement("dp2", "10.0.0.2", 31002, 32002),
+			placement(fixtureDP1, "10.0.0.1", 31001, 32001),
+			placement(fixtureDP2, "10.0.0.2", 31002, 32002),
 		}
 		learner := &etcdserverpb.Member{ID: 7, IsLearner: true, PeerURLs: []string{"https://10.0.0.2:32002"}}
 		voter := &etcdserverpb.Member{ID: 1, Name: "c-dp1", PeerURLs: []string{"https://10.0.0.1:32001"}}
@@ -91,13 +91,13 @@ var _ = Describe("Endpoint port uniqueness", func() {
 
 	newQuorum := func(name, host string, port int32) *etcdclusterv1alpha1.EtcdCluster {
 		return &etcdclusterv1alpha1.EtcdCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:     1,
-				Image:       "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5",
-				EtcdVersion: "3.6.16",
+				Image:       fixtureImage,
+				EtcdVersion: fixtureVersion,
 				Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
-				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: "dp1"}},
+				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}
@@ -163,7 +163,7 @@ var _ = Describe("Endpoint port uniqueness", func() {
 var _ = Describe("newerThan", func() {
 	at := func(seconds int64, name string) *etcdclusterv1alpha1.EtcdCluster {
 		return &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: "default",
+			Name: name, Namespace: fixtureNamespace,
 			CreationTimestamp: metav1.NewTime(time.Unix(seconds, 0)),
 		}}
 	}

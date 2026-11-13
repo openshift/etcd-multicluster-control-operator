@@ -19,7 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -432,7 +432,7 @@ func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdC
 	if len(ready) == 0 {
 		return spareChoice{reason: reasonNoSpare}
 	}
-	sort.Slice(ready, func(i, j int) bool { return ready[i].Name < ready[j].Name })
+	slices.SortFunc(ready, func(a, b *etcdclusterv1alpha1.Dataplane) int { return strings.Compare(a.Name, b.Name) })
 	if c.Spec.FailureDomainPolicy() != etcdclusterv1alpha1.FailureDomainClusterZone {
 		return spareChoice{name: ready[0].Name}
 	}
@@ -476,11 +476,11 @@ func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdC
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }
 
 func clusterKeys(cs []etcdclusterv1alpha1.EtcdCluster) []string {
-	var keys []string
+	keys := make([]string, 0, len(cs))
 	for i := range cs {
 		keys = append(keys, clusterKey(&cs[i]))
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 
@@ -545,7 +545,10 @@ func (r *DataplaneReconciler) freshReader() client.Reader {
 // SetupWithManager sets up the controller with the Manager.
 func (r *DataplaneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorderFor("dataplane-controller")
+		// core/v1 Events on purpose: the harness asserts records with
+		// `kubectl get events`, which reads core/v1 only. The events.k8s.io/v1
+		// migration changes that surface and is tracked on #30.
+		r.Recorder = mgr.GetEventRecorderFor("dataplane-controller") //nolint:staticcheck // EventRecorder v1 migration is #30.
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()

@@ -99,7 +99,7 @@ func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv
 	if err != nil {
 		return nil, err
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
 

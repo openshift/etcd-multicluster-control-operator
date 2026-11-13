@@ -1,0 +1,34 @@
+// Shared fixture values for the control-operator controller suite.
+//
+// These are the literals the fixtures repeat: the pinned origin-etcd image
+// digest, the etcd version that goes with it, the standard data-plane names,
+// the VIP the quorums are fronted by, and the evacuation-plane name the
+// drain suites use. Naming them once keeps a fixture edit to a single line
+// and keeps the linter's repeated-string check meaningful.
+package controller
+
+const (
+	// fixtureImage is the pinned origin-etcd digest the fixtures carry. Its
+	// value is irrelevant to reconcile assertions; its presence is not.
+	fixtureImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// fixtureVersion is the etcd version asserted in fixtures and status.
+	fixtureVersion = "3.6.16"
+	// fixtureDP1..fixtureDP4 are the data planes the fixtures place quorums
+	// on, named so a list of them reads as placement rather than strings.
+	fixtureDP1 = "dp1"
+	fixtureDP2 = "dp2"
+	fixtureDP3 = "dp3"
+	fixtureDP4 = "dp4"
+	// fixtureEvacDP1 and fixtureEvacDP2 are the planes the evacuation
+	// suites drain.
+	fixtureEvacDP1 = "evac-dp1"
+	fixtureEvacDP2 = "evac-dp2"
+	fixtureEvacDP3 = "evac-dp3"
+	fixtureEvacDP4 = "evac-dp4"
+	// fixtureVIPHost is the declared consumer VIP host.
+	fixtureVIPHost = "cluster1-vip.quorum.local"
+	// fixtureEndpointIP is the literal IP endpoint the URL tests use.
+	fixtureEndpointIP = "10.0.0.5"
+	// fixtureNamespace is the namespace the fixtures live in.
+	fixtureNamespace = "default"
+)

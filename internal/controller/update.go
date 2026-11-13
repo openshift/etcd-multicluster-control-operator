@@ -18,11 +18,12 @@ package controller
 
 import (
 	"context"
+	"slices"
 
 	"fmt"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sort"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,7 +48,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 	if err != nil {
 		return err
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	// Invariance baseline: the member set must be identical before,
 	// during, and after the roll.
@@ -57,10 +58,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 	}
 
 	// Leader last.
-	leaderEp, err := leaderEndpoint(ctx, cli, q.Status.Endpoints)
-	if err != nil {
-		return fmt.Errorf("finding leader: %w", err)
-	}
+	leaderEp := leaderEndpoint(ctx, cli, q.Status.Endpoints)
 	order := make([]memberPlacement, 0, len(placements))
 	for _, p := range placements {
 		if memberEndpoint(p) != leaderEp {
@@ -144,15 +142,17 @@ func memberIDs(ctx context.Context, cli *clientv3.Client) ([]uint64, error) {
 	}
 	ids := make([]uint64, 0, len(ml.Members))
 	for _, m := range ml.Members {
-		ids = append(ids, uint64(m.ID))
+		ids = append(ids, m.ID)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	return ids, nil
 }
 
 // leaderEndpoint returns the current leader's first client URL ("" when
-// no leader is found — the roll then proceeds in placement order).
-func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []string) (string, error) {
+// no leader is found — the roll then proceeds in placement order). An
+// unreachable endpoint is skipped, never an error: the roll is safe in
+// placement order.
+func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []string) string {
 	for _, ep := range endpoints {
 		cctx, cancel := etcdCallCtx(ctx)
 		st, err := cli.Status(cctx, ep)
@@ -168,11 +168,11 @@ func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []strin
 		}
 		for _, m := range ml.Members {
 			if m.ID == st.Leader && len(m.ClientURLs) > 0 {
-				return m.ClientURLs[0], nil
+				return m.ClientURLs[0]
 			}
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // memberEndpoint is the member's advertised client URL: the node IP and

@@ -28,16 +28,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+const (
+	validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	// fixtureVersion is the etcd version the accepted quorums carry.
+	fixtureVersion = "3.6.16"
+	// fixtureVIPHost is the declared consumer VIP host.
+	fixtureVIPHost = "cluster1-vip.quorum.local"
+	// fixtureDP1 and fixtureDP4 are data-plane names the transitions use.
+	fixtureDP1 = "dp1"
+	fixtureDP2 = "dp2"
+	fixtureDP3 = "dp3"
+	fixtureDP4 = "dp4"
+	fixtureDP5 = "dp5"
+)
 
-func quorumWithImage(name, image string) *etcdclusterv1alpha1.EtcdCluster {
-	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
-	q.Spec.Image = image
-	return q
+// quorumWithImage builds a quorum that carries the image the webhook accepts.
+func quorumWithImage(name string) *etcdclusterv1alpha1.EtcdCluster {
+	return quorumWithShape(name, 3, fixtureDP1, fixtureDP2, fixtureDP3)
 }
 
 func quorumWithVersion(name, etcdVersion string) *etcdclusterv1alpha1.EtcdCluster {
-	q := quorumWithShape(name, 3, "dp1", "dp2", "dp3")
+	q := quorumWithShape(name, 3, fixtureDP1, fixtureDP2, fixtureDP3)
 	q.Spec.EtcdVersion = etcdVersion
 	return q
 }
@@ -55,9 +66,9 @@ func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1al
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 			Members:     members,
 			Image:       validImage,
-			EtcdVersion: "3.6.16",
+			EtcdVersion: fixtureVersion,
 			Dataplanes:  refs,
-			Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: "cluster1-vip.quorum.local", Port: 22379},
+			Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
 		},
 	}
 }
@@ -66,19 +77,19 @@ func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1al
 // endpoint verbatim: values the typed API cannot express (an explicit
 // port 0 is dropped by omitempty before the schema ever sees it) must
 // reach the CRD schema as written.
-func rawQuorumWithEndpoint(name string, endpoint map[string]interface{}) *unstructured.Unstructured {
-	dps := make([]interface{}, 0, 3)
-	for _, dp := range []string{"dp1", "dp2", "dp3"} {
-		dps = append(dps, map[string]interface{}{"name": dp})
+func rawQuorumWithEndpoint(name string, endpoint map[string]any) *unstructured.Unstructured {
+	dps := make([]any, 0, 3)
+	for _, dp := range []string{fixtureDP1, fixtureDP2, fixtureDP3} {
+		dps = append(dps, map[string]any{"name": dp})
 	}
-	return &unstructured.Unstructured{Object: map[string]interface{}{
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",
 		"kind":       "EtcdCluster",
-		"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
-		"spec": map[string]interface{}{
+		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"spec": map[string]any{
 			"members":     int64(3),
 			"image":       validImage,
-			"etcdVersion": "3.6.16",
+			"etcdVersion": fixtureVersion,
 			"dataplanes":  dps,
 			"endpoint":    endpoint,
 		},
@@ -93,8 +104,8 @@ var _ = Describe("EtcdCluster Webhook", func() {
 	)
 
 	BeforeEach(func() {
-		obj = quorumWithImage("quorum-unit", validImage)
-		oldObj = quorumWithImage("quorum-unit", validImage)
+		obj = quorumWithImage("quorum-unit")
+		oldObj = quorumWithImage("quorum-unit")
 		validator = EtcdClusterCustomValidator{Client: k8sClient}
 	})
 
@@ -109,7 +120,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("admits a core version", "3.6.16", true),
+			Entry("admits a core version", fixtureVersion, true),
 			Entry("admits a v-prefixed core", "v3.6.16", true),
 			Entry("rejects an OCP-style tag", "5.1", false),
 			Entry("rejects :latest-style text", "latest", false),
@@ -127,12 +138,12 @@ var _ = Describe("EtcdCluster Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("admits an upgrade", "3.5.35", "3.6.16", true),
-			Entry("admits the same version", "3.6.16", "3.6.16", true),
-			Entry("admits a patch bump", "3.6.16", "3.6.17", true),
-			Entry("admits when the old object predates the field", "", "3.6.16", true),
+			Entry("admits an upgrade", "3.5.35", fixtureVersion, true),
+			Entry("admits the same version", fixtureVersion, fixtureVersion, true),
+			Entry("admits a patch bump", fixtureVersion, "3.6.17", true),
+			Entry("admits when the old object predates the field", "", fixtureVersion, true),
 			Entry("rejects a patch downgrade", "3.5.35", "3.5.34", false),
-			Entry("rejects a minor downgrade with the same major", "3.6.16", "3.5.35", false),
+			Entry("rejects a minor downgrade with the same major", fixtureVersion, "3.5.35", false),
 			Entry("rejects a major downgrade", "4.1.2", "3.9.9", false),
 			Entry("rejects an unparseable new version", "3.5.35", "latest", false),
 		)
@@ -143,14 +154,14 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			// as an image-only change (ADR-0025).
 			oldObj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
 			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6"
-			oldObj.Spec.EtcdVersion = "3.6.16"
-			obj.Spec.EtcdVersion = "3.6.16"
+			oldObj.Spec.EtcdVersion = fixtureVersion
+			obj.Spec.EtcdVersion = fixtureVersion
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("names both versions in the downgrade message", func() {
-			oldObj.Spec.EtcdVersion = "3.6.16"
+			oldObj.Spec.EtcdVersion = fixtureVersion
 			obj.Spec.EtcdVersion = "3.5.35"
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
@@ -177,12 +188,12 @@ var _ = Describe("EtcdCluster Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("single member", int32(1), []string{"dp1"}, true),
-			Entry("three members", int32(3), []string{"dp1", "dp2", "dp3"}, true),
-			Entry("two members rejected", int32(2), []string{"dp1", "dp2"}, false),
-			Entry("five members rejected", int32(5), []string{"dp1", "dp2", "dp3", "dp4", "dp5"}, false),
-			Entry("count mismatch rejected", int32(3), []string{"dp1"}, false),
-			Entry("duplicate dataplanes rejected", int32(3), []string{"dp1", "dp1", "dp2"}, false),
+			Entry("single member", int32(1), []string{fixtureDP1}, true),
+			Entry("three members", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, true),
+			Entry("two members rejected", int32(2), []string{fixtureDP1, fixtureDP2}, false),
+			Entry("five members rejected", int32(5), []string{fixtureDP1, fixtureDP2, fixtureDP3, fixtureDP4, fixtureDP5}, false),
+			Entry("count mismatch rejected", int32(3), []string{fixtureDP1}, false),
+			Entry("duplicate dataplanes rejected", int32(3), []string{fixtureDP1, fixtureDP1, fixtureDP2}, false),
 		)
 
 		DescribeTable("ValidateUpdate transitions",
@@ -196,20 +207,20 @@ var _ = Describe("EtcdCluster Webhook", func() {
 					Expect(err).To(HaveOccurred())
 				}
 			},
-			Entry("grow 1->3 keeping the founder", int32(1), []string{"dp1"}, int32(3), []string{"dp1", "dp2", "dp3"}, true),
-			Entry("grow losing the founder rejected", int32(1), []string{"dp1"}, int32(3), []string{"dp2", "dp3", "dp4"}, false),
-			Entry("shrink 3->1 keeping a member", int32(3), []string{"dp1", "dp2", "dp3"}, int32(1), []string{"dp2"}, true),
-			Entry("shrink keeping a foreign data plane rejected", int32(3), []string{"dp1", "dp2", "dp3"}, int32(1), []string{"dp4"}, false),
-			Entry("one-for-one swap admitted", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp1", "dp2", "dp4"}, true),
-			Entry("same size unchanged", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp1", "dp2", "dp3"}, true),
-			Entry("double swap rejected", int32(3), []string{"dp1", "dp2", "dp3"}, int32(3), []string{"dp4", "dp5", "dp3"}, false),
-			Entry("swap at size 1 admitted", int32(1), []string{"dp1"}, int32(1), []string{"dp2"}, true),
-			Entry("two members rejected on update", int32(3), []string{"dp1", "dp2", "dp3"}, int32(2), []string{"dp1", "dp2"}, false),
+			Entry("grow 1->3 keeping the founder", int32(1), []string{fixtureDP1}, int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, true),
+			Entry("grow losing the founder rejected", int32(1), []string{fixtureDP1}, int32(3), []string{fixtureDP2, fixtureDP3, fixtureDP4}, false),
+			Entry("shrink 3->1 keeping a member", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(1), []string{fixtureDP2}, true),
+			Entry("shrink keeping a foreign data plane rejected", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(1), []string{fixtureDP4}, false),
+			Entry("one-for-one swap admitted", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP4}, true),
+			Entry("same size unchanged", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, true),
+			Entry("double swap rejected", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(3), []string{fixtureDP4, fixtureDP5, fixtureDP3}, false),
+			Entry("swap at size 1 admitted", int32(1), []string{fixtureDP1}, int32(1), []string{fixtureDP2}, true),
+			Entry("two members rejected on update", int32(3), []string{fixtureDP1, fixtureDP2, fixtureDP3}, int32(2), []string{fixtureDP1, fixtureDP2}, false),
 		)
 
 		It("explains the superset rule when growth drops a member", func() {
-			oldObj = quorumWithShape("quorum-scale", 1, "dp1")
-			obj = quorumWithShape("quorum-scale", 3, "dp2", "dp3", "dp4")
+			oldObj = quorumWithShape("quorum-scale", 1, fixtureDP1)
+			obj = quorumWithShape("quorum-scale", 3, fixtureDP2, fixtureDP3, fixtureDP4)
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("superset"))
@@ -233,16 +244,16 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("rejects a replacement onto a Dataplane that is being deleted", func() {
-			oldObj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp3")
-			obj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp-deleting")
+			oldObj = quorumWithShape("quorum-ref-swap", 3, fixtureDP1, fixtureDP2, fixtureDP3)
+			obj = quorumWithShape("quorum-ref-swap", 3, fixtureDP1, fixtureDP2, "dp-deleting")
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("being deleted"))
 		})
 
 		It("rejects a replacement onto a Dataplane that does not exist", func() {
-			oldObj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp3")
-			obj = quorumWithShape("quorum-ref-swap", 3, "dp1", "dp2", "dp-missing")
+			oldObj = quorumWithShape("quorum-ref-swap", 3, fixtureDP1, fixtureDP2, fixtureDP3)
+			obj = quorumWithShape("quorum-ref-swap", 3, fixtureDP1, fixtureDP2, "dp-missing")
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("dp-missing"))
@@ -251,16 +262,16 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		It("admits an update that keeps a Dataplane already in the cluster, even while it is being deleted", func() {
 			// A cluster mid-evacuation still lists the retiring Dataplane;
 			// unrelated updates (image rolls, finalizer changes) must pass.
-			oldObj = quorumWithShape("quorum-ref-keep", 3, "dp1", "dp2", "dp-deleting")
-			obj = quorumWithShape("quorum-ref-keep", 3, "dp1", "dp2", "dp-deleting")
+			oldObj = quorumWithShape("quorum-ref-keep", 3, fixtureDP1, fixtureDP2, "dp-deleting")
+			obj = quorumWithShape("quorum-ref-keep", 3, fixtureDP1, fixtureDP2, "dp-deleting")
 			obj.Spec.EtcdVersion = "3.6.17"
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("admits the evacuation swap: the retiring Dataplane out, a spare in", func() {
-			oldObj = quorumWithShape("quorum-ref-evac", 3, "dp1", "dp2", "dp-deleting")
-			obj = quorumWithShape("quorum-ref-evac", 3, "dp1", "dp2", "dp4")
+			oldObj = quorumWithShape("quorum-ref-evac", 3, fixtureDP1, fixtureDP2, "dp-deleting")
+			obj = quorumWithShape("quorum-ref-evac", 3, fixtureDP1, fixtureDP2, fixtureDP4)
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
@@ -292,7 +303,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 	Context("validating the failure domain policy (#8)", func() {
 		It("defaults to cluster when omitted", func() {
-			q := quorumWithImage("quorum-fd-default", validImage)
+			q := quorumWithImage("quorum-fd-default")
 			Expect(q.Spec.FailureDomain).To(BeEmpty())
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
@@ -304,14 +315,14 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("admits an explicit cluster policy on zoneless planes", func() {
-			q := quorumWithImage("quorum-fd-cluster", validImage)
+			q := quorumWithImage("quorum-fd-cluster")
 			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
 			_, err := validator.ValidateCreate(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("rejects an unknown policy at the CRD schema", func() {
-			q := quorumWithImage("quorum-fd-bogus", validImage)
+			q := quorumWithImage("quorum-fd-bogus")
 			q.Spec.FailureDomain = "region"
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
@@ -319,12 +330,12 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("rejects clusterZone when a referenced plane has no reconciled zones", func() {
-			q := quorumWithShape("quorum-fd-nozones", 3, "dpz1", "dpz2", "dp1")
+			q := quorumWithShape("quorum-fd-nozones", 3, "dpz1", "dpz2", fixtureDP1)
 			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
 			_, err := validator.ValidateCreate(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.dataplanes[2]"))
-			Expect(err.Error()).To(ContainSubstring("dp1"))
+			Expect(err.Error()).To(ContainSubstring(fixtureDP1))
 			Expect(err.Error()).To(ContainSubstring("no reconciled zones"))
 		})
 
@@ -336,7 +347,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("rejects a clusterZone create through the API server on a zoneless plane", func() {
-			q := quorumWithShape("quorum-fd-api-nozones", 1, "dp1")
+			q := quorumWithShape("quorum-fd-api-nozones", 1, fixtureDP1)
 			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
@@ -346,7 +357,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		It("rejects a clusterZone replacement onto a plane without zones", func() {
 			oldObj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", "dpz3")
 			oldObj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
-			obj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", "dp4")
+			obj = quorumWithShape("quorum-fd-swap", 3, "dpz1", "dpz2", fixtureDP4)
 			obj.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
@@ -409,7 +420,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 	Context("admission through the API server", func() {
 		It("admits a create with a versioned field", func() {
 			By("creating an EtcdCluster via the API server")
-			q := quorumWithImage("quorum-admit-create", validImage)
+			q := quorumWithImage("quorum-admit-create")
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, q)).To(Succeed())
 		})
@@ -423,7 +434,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 		It("rejects a downgrade update", func() {
 			By("creating on 3.6.16, then attempting to update to 3.5.35")
-			q := quorumWithVersion("quorum-reject-update", "3.6.16")
+			q := quorumWithVersion("quorum-reject-update", fixtureVersion)
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
@@ -438,24 +449,24 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
-			q.Spec.EtcdVersion = "3.6.16"
+			q.Spec.EtcdVersion = fixtureVersion
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 
 		It("admits the scale lifecycle: create at 1, grow to 3, shrink to 1", func() {
 			By("creating a single-member quorum")
-			q := quorumWithShape("quorum-scale-lifecycle", 1, "dp1")
+			q := quorumWithShape("quorum-scale-lifecycle", 1, fixtureDP1)
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
 			By("growing to three members, keeping the founder")
-			grow := quorumWithShape("quorum-scale-lifecycle", 3, "dp1", "dp2", "dp3")
+			grow := quorumWithShape("quorum-scale-lifecycle", 3, fixtureDP1, fixtureDP2, fixtureDP3)
 			grow.ResourceVersion = q.ResourceVersion
 			Expect(k8sClient.Update(ctx, grow)).To(Succeed())
 			q = grow
 
 			By("shrinking back to one member, keeping a current member")
-			shrink := quorumWithShape("quorum-scale-lifecycle", 1, "dp2")
+			shrink := quorumWithShape("quorum-scale-lifecycle", 1, fixtureDP2)
 			shrink.ResourceVersion = q.ResourceVersion
 			Expect(k8sClient.Update(ctx, shrink)).To(Succeed())
 			q = shrink
@@ -467,12 +478,12 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("rejects growing through the API server when the founder is dropped", func() {
-			q := quorumWithShape("quorum-scale-reject", 1, "dp1")
+			q := quorumWithShape("quorum-scale-reject", 1, fixtureDP1)
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
 			q.Spec.Members = 3
-			q.Spec.Dataplanes = quorumWithShape("x", 3, "dp2", "dp3", "dp4").Spec.Dataplanes
+			q.Spec.Dataplanes = quorumWithShape("x", 3, fixtureDP2, fixtureDP3, fixtureDP4).Spec.Dataplanes
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("superset"))
@@ -481,7 +492,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 	Context("endpoint validation (CRD schema)", func() {
 		It("rejects a create with an empty endpoint host", func() {
-			q := quorumWithImage("quorum-host-empty", validImage)
+			q := quorumWithImage("quorum-host-empty")
 			q.Spec.Endpoint.Host = ""
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
@@ -490,7 +501,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 		It("rejects a create with endpoint port 0", func() {
 			q := rawQuorumWithEndpoint("quorum-port-zero",
-				map[string]interface{}{"host": "cluster1-vip.quorum.local", "port": int64(0)})
+				map[string]any{"host": fixtureVIPHost, "port": int64(0)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
@@ -498,14 +509,14 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 		It("rejects a create with endpoint port 65536", func() {
 			q := rawQuorumWithEndpoint("quorum-port-high",
-				map[string]interface{}{"host": "cluster1-vip.quorum.local", "port": int64(65536)})
+				map[string]any{"host": fixtureVIPHost, "port": int64(65536)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
 		})
 
 		It("rejects a create with an unknown endpoint provider", func() {
-			q := quorumWithImage("quorum-provider-unknown", validImage)
+			q := quorumWithImage("quorum-provider-unknown")
 			q.Spec.Endpoint.Provider = "gcp-lb"
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
@@ -513,7 +524,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 		})
 
 		It("admits changing the endpoint on an existing quorum", func() {
-			q := quorumWithImage("quorum-endpoint-change", validImage)
+			q := quorumWithImage("quorum-endpoint-change")
 			Expect(k8sClient.Create(ctx, q)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
