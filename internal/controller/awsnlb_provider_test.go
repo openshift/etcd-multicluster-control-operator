@@ -57,7 +57,6 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     port,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}
@@ -188,7 +187,6 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 					Host:     "external-vip.example.test",
 					Port:     22384,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())

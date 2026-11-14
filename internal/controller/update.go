@@ -258,7 +258,10 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 
 	versionBaseline := ""
 	for _, p := range order {
-		member := memberName(q.Name, p.DataPlane)
+		if p.Retiring {
+			continue // a member on its way out is never rolled
+		}
+		member := p.Member
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
 			return err
@@ -411,7 +414,7 @@ func awaitMemberGone(ctx context.Context, remote client.Client, key client.Objec
 func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement, baseline []uint64) error {
 
-	member := memberName(q.Name, p.DataPlane)
+	member := p.Member
 	from := q.Status.AppliedImage
 	if from == "" {
 		return fmt.Errorf("cannot roll member %s back: no applied image is recorded", member)
@@ -441,7 +444,7 @@ func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1
 	cli quorumProbe, remote client.Client, p memberPlacement,
 	baseline []uint64, targetImage string, versionBaseline *string) error {
 
-	member := memberName(q.Name, p.DataPlane)
+	member := p.Member
 	timeout, interval := r.gateCadence()
 	deadline := time.Now().Add(timeout)
 

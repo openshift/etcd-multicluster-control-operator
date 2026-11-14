@@ -31,7 +31,7 @@ import (
 
 var _ = Describe("Member serving certificates", func() {
 	placements := []memberPlacement{{
-		Quorum: "cluster1", DataPlane: fixtureDP1, NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
+		Quorum: "cluster1", Member: "cluster1-dp1", DataPlane: fixtureDP1, NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
 	}}
 
 	quorumWithVIP := func(host string) *etcdclusterv1alpha1.EtcdCluster {
@@ -46,7 +46,6 @@ var _ = Describe("Member serving certificates", func() {
 					Host: host,
 					Port: 22379,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}

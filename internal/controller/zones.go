@@ -45,6 +45,12 @@ const (
 	reasonPlaneCollision = "PlaneCollision"
 	reasonZoneCollision  = "ZoneCollision"
 	reasonZoneUnknown    = "ZoneUnknown"
+	// reasonReplacing reports the legitimate overlap of a replacement:
+	// the retiring member and its successor share a plane — and, under
+	// clusterZone, a zone — for the duration of the learner catch-up
+	// (#42, ND8/ND11). The overlap is the mechanic working, not a
+	// policy violation.
+	reasonReplacing = "Replacing"
 
 	reasonAnchorZoneMismatch = "AnchorZoneMismatch"
 	reasonNoZone             = "NoZoneAvailable"
@@ -161,16 +167,31 @@ type placementVerdict struct {
 }
 
 // evaluatePlacement checks the observed placement against the policy.
-// Under cluster every member must sit on a distinct Dataplane (structural
-// today, reported for symmetry). Under clusterZone additionally every
-// member's observed pod zone must be known and pairwise distinct, and equal
-// to the zone of its anchor node (anchors: member name -> zone of the node
-// whose IP the member advertises): a member advertised through another
-// zone's node is lost with that zone however healthy its own is. Definite
-// violations (collision, mismatch) outrank an unknown zone.
-func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus, anchors map[string]string) placementVerdict {
-	byPlane := map[string][]string{}
+// Under cluster every member must sit on a distinct Dataplane. Under
+// clusterZone additionally every member's observed pod zone must be known
+// and pairwise distinct, and equal to the zone of its anchor node
+// (anchors: member name -> zone of the node whose IP the member
+// advertises): a member advertised through another zone's node is lost
+// with that zone however healthy its own is. Definite violations
+// (collision, mismatch) outrank an unknown zone.
+//
+// A member being retired (retiring) is excluded from the strict checks:
+// during a replacement the successor and its predecessor legitimately
+// share a plane — and, under clusterZone, a zone — for the duration of
+// the learner catch-up. That overlap is reported as Replacing, naming
+// the pair; any other duplicate plane or zone still fails (#42, ND8).
+func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus,
+	anchors map[string]string, retiring map[string]bool) placementVerdict {
+
+	var active []etcdclusterv1alpha1.MemberStatus
 	for _, m := range members {
+		if !retiring[m.Name] {
+			active = append(active, m)
+		}
+	}
+
+	byPlane := map[string][]string{}
+	for _, m := range active {
 		byPlane[m.DataPlane] = append(byPlane[m.DataPlane], m.Name)
 	}
 	for _, plane := range sortedPlanes(byPlane) {
@@ -179,14 +200,34 @@ func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus
 				fmt.Sprintf("members %s share Dataplane %s", strings.Join(names, ", "), plane)}
 		}
 	}
+
+	// The replacement overlap: a retiring member sharing a plane — or,
+	// under clusterZone, a zone — with the member replacing it.
+	var pairs []string
+	for _, m := range members {
+		if !retiring[m.Name] {
+			continue
+		}
+		for _, a := range active {
+			sharesPlane := a.DataPlane == m.DataPlane
+			sharesZone := policy == etcdclusterv1alpha1.FailureDomainClusterZone && a.Zone != "" && a.Zone == m.Zone
+			if sharesPlane || sharesZone {
+				pairs = append(pairs, fmt.Sprintf("%s is being replaced by %s", m.Name, a.Name))
+			}
+		}
+	}
+
 	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
+		if len(pairs) > 0 {
+			return placementVerdict{metav1.ConditionTrue, reasonReplacing, strings.Join(pairs, ", ")}
+		}
 		return placementVerdict{metav1.ConditionTrue, reasonDistinctPlanes,
-			fmt.Sprintf("%d member(s) on distinct Dataplanes", len(members))}
+			fmt.Sprintf("%d member(s) on distinct Dataplanes", len(active))}
 	}
 
 	byZone := map[string][]string{}
 	var unknown []string
-	for _, m := range members {
+	for _, m := range active {
 		if m.Zone == "" {
 			unknown = append(unknown, m.Name)
 			continue
@@ -199,7 +240,7 @@ func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus
 				fmt.Sprintf("members %s run in the same zone %s", strings.Join(names, ", "), zone)}
 		}
 	}
-	for _, m := range members {
+	for _, m := range active {
 		if a := anchors[m.Name]; a != "" && m.Zone != "" && a != m.Zone {
 			return placementVerdict{metav1.ConditionFalse, reasonAnchorZoneMismatch,
 				fmt.Sprintf("member %s runs in zone %s but advertises the address of a node in zone %s", m.Name, m.Zone, a)}
@@ -208,12 +249,15 @@ func evaluatePlacement(policy string, members []etcdclusterv1alpha1.MemberStatus
 			unknown = append(unknown, m.Name)
 		}
 	}
+	if len(pairs) > 0 {
+		return placementVerdict{metav1.ConditionTrue, reasonReplacing, strings.Join(pairs, ", ")}
+	}
 	if len(unknown) > 0 {
 		return placementVerdict{metav1.ConditionFalse, reasonZoneUnknown,
 			fmt.Sprintf("the zone of member(s) %s (pod or advertised node) could not be observed yet", strings.Join(unknown, ", "))}
 	}
 	return placementVerdict{metav1.ConditionTrue, reasonDistinctZones,
-		fmt.Sprintf("%d member(s) in distinct zones on distinct Dataplanes", len(members))}
+		fmt.Sprintf("%d member(s) in distinct zones on distinct Dataplanes", len(active))}
 }
 
 // sortedPlanes returns a map's keys in order.

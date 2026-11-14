@@ -117,7 +117,6 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     2379,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
@@ -141,7 +140,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 			AWSNLB: testAWSNLBConfig(),
 		}
 		remote := tgbPlaneClient()
-		placement := memberPlacement{Quorum: "quorum-a", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.1"}
+		placement := memberPlacement{Quorum: "quorum-a", Member: "quorum-a-dp1", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.1"}
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: fixtureDP1}
 
 		By("projecting with a known target-group ARN")

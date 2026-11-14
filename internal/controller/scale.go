@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -47,7 +46,7 @@ const (
 var errAwaitingScheduling = errors.New("waiting for the joining member's pod to be scheduled and its Service to publish its peer NodePort")
 
 // membershipDrift is the difference between live etcd membership and the
-// expected member set (spec.dataplanes).
+// expected member set (the target placement).
 type membershipDrift struct {
 	toAdd        []memberPlacement      // expected members that are neither voters nor in-flight learners
 	toPromote    map[string]uint64      // memberName -> learner ID (interrupted growth to resume)
@@ -67,7 +66,7 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 	expectedByName := map[string]memberPlacement{}
 	expectedByURL := map[string]memberPlacement{}
 	for _, p := range placements {
-		expectedByName[memberName(p.Quorum, p.DataPlane)] = p
+		expectedByName[p.Member] = p
 		// A member is known by the peer URL it has AND the one it is about to
 		// have, so a learner registered under either — the adopted address, or
 		// the observed one a re-advertise is moving to — is still recognised
@@ -99,16 +98,16 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 			continue
 		}
 		if m.IsLearner {
-			drift.toPromote[memberName(p.Quorum, p.DataPlane)] = m.ID
+			drift.toPromote[p.Member] = m.ID
 			drift.learnerCount++
 		} else {
-			covered[p.DataPlane] = true
+			covered[p.Member] = true
 			drift.voterCount++
 		}
 	}
 	for _, p := range placements {
-		if !covered[p.DataPlane] {
-			if _, inFlight := drift.toPromote[memberName(p.Quorum, p.DataPlane)]; !inFlight {
+		if !covered[p.Member] {
+			if _, inFlight := drift.toPromote[p.Member]; !inFlight {
 				drift.toAdd = append(drift.toAdd, p)
 			}
 		}
@@ -137,7 +136,7 @@ func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclus
 	return classifyMembership(ml.Members, placements), nil
 }
 
-// reconcileMembership aligns live membership with spec.dataplanes
+// reconcileMembership aligns live membership with the target placement
 // (ADR-0019): growth adds members one at a time through the learner flow
 // (add -> join -> catch up -> promote; ADR-0005's safe ordering), shrink
 // removes members one at a time with leader safety and a health gate
@@ -156,9 +155,9 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	}
 	logf.FromContext(ctx).Info("membership phase",
 		"snapshotGeneration", q.Generation, "snapshotMembers", q.Spec.Members,
-		"snapshotDataPlanes", len(q.Spec.Dataplanes),
+		"snapshotPlacementCurrent", len(q.Status.Placement.Current),
 		"liveGeneration", live.Generation, "liveMembers", live.Spec.Members,
-		"liveDataPlanes", len(live.Spec.Dataplanes), "placements", len(placements))
+		"livePlacementTarget", len(live.Status.Placement.Target), "placements", len(placements))
 	if live.Generation != q.Generation {
 		return nil
 	}
@@ -201,7 +200,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 			return fmt.Errorf("listing members: %w", err)
 		}
 		drift := classifyMembership(ml.Members, placements)
-		if id, inFlight := drift.toPromote[memberName(p.Quorum, p.DataPlane)]; inFlight {
+		if id, inFlight := drift.toPromote[p.Member]; inFlight {
 			if err := r.growMember(ctx, q, cli, p, id, ml); err != nil {
 				return err
 			}
@@ -247,7 +246,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli clientv3.Cluster, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
-	member := memberName(p.Quorum, p.DataPlane)
+	member := p.Member
 	ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 
 	if !p.adopted() {
@@ -356,18 +355,25 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	}
 	r.record(q, "Normal", "MemberRemoved", fmt.Sprintf("Member %s removed from the quorum", name))
 
-	// Delete the data plane's projection. Started members identify their
-	// plane by name; unstarted learners (mid-growth flip-backs) are
-	// nameless and attribute via the remembered peer URLs (ADR-0019).
-	// The plane is already gone from spec, but its Dataplane object
-	// still resolves: the finalizer holds until this cleanup is done.
+	// Delete the data plane's projection. A member's name is not its
+	// plane (ND11: the -a/-b suffix), so the plane is looked up through
+	// the placement and the remembered history; unstarted learners
+	// (mid-growth flip-backs) are nameless and attribute via the
+	// remembered peer URLs (ADR-0019). The plane is already gone from
+	// the target placement, but its Dataplane object still resolves: the
+	// finalizer holds until this cleanup is done — unless the plane also
+	// hosts the member's same-plane successor, whose projection is not
+	// ours to delete (#42, ND8).
 	dpName := ""
 	if m.Name != "" {
-		dpName = strings.TrimPrefix(m.Name, q.Name+"-")
-	} else if km := knownMemberByPeerURLs(q, m.PeerURLs); km != nil {
-		dpName = km.DataPlane
+		dpName = planeOfMember(q, m.Name)
 	}
-	if dpName != "" {
+	if dpName == "" {
+		if km := knownMemberByPeerURLs(q, m.PeerURLs); km != nil {
+			dpName = km.DataPlane
+		}
+	}
+	if dpName != "" && !planeInTarget(q, dpName) {
 		if remote, err := r.dataplaneClient(ctx, dpName); err == nil {
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
 			if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
@@ -418,7 +424,7 @@ func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context,
 			continue
 		}
 		for _, p := range placements {
-			if m.Name == memberName(p.Quorum, p.DataPlane) {
+			if m.Name == p.Member {
 				transferee = m.ID
 			}
 		}
@@ -501,6 +507,10 @@ func placementEndpoints(placements []memberPlacement) []string {
 	return eps
 }
 
+// containsPlacement reports whether the drift's to-add set holds a
+// placement of the plane: a plane hosts at most one member of a quorum
+// except during a replacement, and the grow loop must not re-add the
+// successor it has already classified.
 func containsPlacement(placements []memberPlacement, dataPlane string) bool {
 	for _, p := range placements {
 		if p.DataPlane == dataPlane {

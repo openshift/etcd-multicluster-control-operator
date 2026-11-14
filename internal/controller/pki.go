@@ -97,7 +97,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		vipSANs = urlSANs(q.Status.Endpoint)
 	}
 	for _, p := range placements {
-		member := memberName(q.Name, p.DataPlane)
+		member := p.Member
 		// The node SANs follow the member's TARGET address (ADR-0036): the
 		// observed node of a member awaiting adoption, or the new node of one
 		// that moved, so the certificate is re-issued before the address is
@@ -147,7 +147,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	// that is about to advertise a new address (ADR-0036).
 	names := []string{q.Name + "-ca", q.Name + "-client"}
 	for _, p := range placements {
-		names = append(names, memberName(q.Name, p.DataPlane))
+		names = append(names, p.Member)
 	}
 	for _, name := range names {
 		var cert certmanagerv1.Certificate
@@ -163,7 +163,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 			continue
 		}
 		var secret corev1.Secret
-		err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: memberName(q.Name, p.DataPlane) + "-tls"}, &secret)
+		err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: p.Member + "-tls"}, &secret)
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
@@ -175,6 +175,32 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		}
 	}
 	return true, nil
+}
+
+// placementMemberNames returns every member name the quorum has ever
+// placed — current, target and remembered history — deduplicated: PKI
+// teardown must clean the certificates and secrets of retired members
+// too, and a member's name (not its plane) names them (ND11).
+func placementMemberNames(q *etcdclusterv1alpha1.EtcdCluster) []string {
+	seen := map[string]bool{}
+	var names []string
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	for _, pm := range q.Status.Placement.Current {
+		add(pm.Member)
+	}
+	for _, pm := range q.Status.Placement.Target {
+		add(pm.Member)
+	}
+	for _, km := range q.Status.KnownMembers {
+		add(km.MemberName)
+	}
+	return names
 }
 
 // certCoversIP reports whether the PEM certificate lists ip among its IP SANs.
@@ -249,15 +275,15 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
 	}
-	refs := allDataplaneRefs(q)
-	certs := make([]client.Object, 0, 2+len(refs))
+	members := placementMemberNames(q)
+	certs := make([]client.Object, 0, 2+len(members))
 	certs = append(certs,
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
 	)
-	for _, dp := range refs {
+	for _, member := range members {
 		certs = append(certs, &certmanagerv1.Certificate{
-			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
 		})
 	}
 	for _, obj := range append(issuers, certs...) {
@@ -286,12 +312,12 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		}
 	}
 
-	// Member secrets for every plane the quorum has EVER used: a stale
-	// secret from a shrunk-away plane makes cert-manager serve the old
+	// Member secrets for every member the quorum has EVER placed: a
+	// stale secret from a retired member makes cert-manager serve the old
 	// (dead-CA) certificate to the next generation instead of re-issuing.
 	secrets := []string{q.Name + "-ca-tls", clientSecretName(q.Name)}
-	for _, dp := range allDataplaneRefs(q) {
-		secrets = append(secrets, memberName(q.Name, dp.Name)+"-tls")
+	for _, member := range placementMemberNames(q) {
+		secrets = append(secrets, member+"-tls")
 	}
 	for _, name := range secrets {
 		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace}}

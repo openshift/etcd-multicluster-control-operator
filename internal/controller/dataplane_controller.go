@@ -384,6 +384,11 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	return ""
 }
 
+// reasonNotBlocked is the EvacuationBlocked condition's healthy value;
+// the blocking reasons (NoSpareDataplane, NoZoneCompatibleSpare) live
+// with the placement selector in placement.go.
+const reasonNotBlocked = "NotBlocked"
+
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }
 
 func clusterKeys(cs []etcdclusterv1alpha1.EtcdCluster) []string {

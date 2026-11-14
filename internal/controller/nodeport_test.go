@@ -36,7 +36,7 @@ import (
 
 func placement(dp, ip string, clientPort, peerPort int32) memberPlacement {
 	return memberPlacement{
-		Quorum: "c", DataPlane: dp, NodeName: dp + "-node", NodeIP: ip,
+		Quorum: "c", Member: "c-" + dp, DataPlane: dp, NodeName: dp + "-node", NodeIP: ip,
 		ClientNodePort: clientPort, PeerNodePort: peerPort,
 	}
 }
@@ -98,7 +98,6 @@ var _ = Describe("Endpoint port uniqueness", func() {
 				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
-				Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}

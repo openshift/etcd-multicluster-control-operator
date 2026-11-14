@@ -52,7 +52,6 @@ var _ = Describe("EtcdCluster status persistence", func() {
 				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
-				Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 			Status: etcdclusterv1alpha1.EtcdClusterStatus{
 				Conditions: []metav1.Condition{{
@@ -138,17 +137,17 @@ var _ = Describe("EtcdCluster status persistence", func() {
 		var q etcdclusterv1alpha1.EtcdCluster
 		Expect(r.Get(ctx, key, &q)).To(Succeed())
 
-		By("the Dataplane controller swapping a plane while this reconcile holds a stale copy")
+		By("another writer changing the spec while this reconcile holds a stale copy")
 		var other etcdclusterv1alpha1.EtcdCluster
 		Expect(server.Get(ctx, key, &other)).To(Succeed())
-		other.Spec.Dataplanes = []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP4}}
+		other.Spec.Image = fixtureImage + "-repinned"
 		Expect(server.Update(ctx, &other)).To(Succeed())
 
 		setCondition(ctx, r, &q, conditionUpdating, metav1.ConditionFalse, "Completed", "done")
 
 		var live etcdclusterv1alpha1.EtcdCluster
 		Expect(server.Get(ctx, key, &live)).To(Succeed())
-		Expect(live.Spec.Dataplanes).To(Equal([]etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP4}}),
+		Expect(live.Spec.Image).To(Equal(fixtureImage + "-repinned"),
 			"the status retry must not revert the spec")
 		Expect(meta.FindStatusCondition(live.Status.Conditions, conditionUpdating).Status).
 			To(Equal(metav1.ConditionFalse))

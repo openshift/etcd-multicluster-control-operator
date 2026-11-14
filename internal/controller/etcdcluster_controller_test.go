@@ -55,7 +55,6 @@ var _ = Describe("EtcdCluster aws-nlb endpoint provider", func() {
 						Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 						Port:     2379,
 					},
-					Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
@@ -119,9 +118,6 @@ var _ = Describe("EtcdCluster Controller", func() {
 						Endpoint: etcdclusterv1alpha1.EndpointSpec{
 							Host: fixtureVIPHost,
 							Port: 22379,
-						},
-						Dataplanes: []etcdclusterv1alpha1.DataplaneReference{
-							{Name: fixtureDP1}, {Name: fixtureDP2}, {Name: fixtureDP3},
 						},
 					},
 				}

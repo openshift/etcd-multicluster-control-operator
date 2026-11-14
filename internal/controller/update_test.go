@@ -452,7 +452,9 @@ var _ = Describe("in-place update engine (#42)", func() {
 		}
 		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
-		q.Spec.Dataplanes = append(q.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: plane(i)})
+		q.Status.Placement.Target = append(q.Status.Placement.Target, etcdclusterv1alpha1.PlacementMember{
+			Name: plane(i), Member: member(i),
+		})
 		builder := fake.NewClientBuilder().WithScheme(remoteScheme())
 		if m != nil {
 			builder = builder.WithObjects(m)

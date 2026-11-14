@@ -73,6 +73,9 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 	}
 	foundingPending := false
 	for _, p := range placements {
+		if p.Retiring {
+			continue // a retiring member is never a founder and never blocks one
+		}
 		if !p.Bootstrapped && ((p.Exists && p.State != clusterStateExisting) || (!p.Exists && !anyBootstrapped)) {
 			foundingPending = true
 		}
@@ -82,32 +85,32 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 	if foundingPending {
 		ready := true
 		for _, p := range placements {
+			if p.Retiring {
+				continue
+			}
 			ready = ready && (p.adopted() || p.observed())
 		}
 		if ready {
 			for i := range placements {
-				if !placements[i].adopted() {
+				if !placements[i].Retiring && !placements[i].adopted() {
 					placements[i].adopt()
 				}
 			}
-			initialCluster, _ = bootstrapPeerList(q, placements)
+			initialCluster, _ = bootstrapPeerList(q, activePlacements(placements))
 		}
 	}
 
-	for _, dp := range q.Spec.Dataplanes {
-		var placement memberPlacement
-		for _, p := range placements {
-			if p.DataPlane == dp.Name {
-				placement = p
-				break
-			}
+	for _, p := range placements {
+		if p.Retiring {
+			continue // its projection is deleted with its member, not re-ensured
 		}
-		if err := r.projectMember(ctx, q, dp, placement, initialCluster, state, false, targetGroupARN); err != nil {
+		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
+		if err := r.projectMember(ctx, q, dp, p, initialCluster, state, false, targetGroupARN); err != nil {
 			return false, err
 		}
 	}
 	for _, p := range placements {
-		if !p.adopted() {
+		if !p.Retiring && !p.adopted() {
 			return false, nil
 		}
 	}
@@ -229,7 +232,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	if err := copySecret(ctx, remote, caSecret, q.Name, q.Name+"-ca", []string{"ca.crt"}); err != nil {
 		return fmt.Errorf("copying CA secret to %s: %w", dp.Name, err)
 	}
-	member := memberName(q.Name, dp.Name)
+	member := placement.Member
 	memberSecret := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: member + "-tls"}, memberSecret); err != nil {
 		return fmt.Errorf("reading member secret %s: %w", member+"-tls", err)
@@ -435,23 +438,20 @@ func (r *EtcdClusterReconciler) cleanupDataplanes(ctx context.Context, q *etcdcl
 }
 
 // cleanupRetiredPlanes deletes the quorum's namespace on known data
-// planes that the live spec no longer includes (ADR-0021). Member
+// planes that the live placement no longer includes (ADR-0021). Member
 // removal skips namespace deletion when a plane is unreachable, and a
-// same-size replacement retires a plane mid-flight — this steady-state
-// pass cleans the residue once the plane is reachable again. The live
-// spec is re-read through the uncached API reader so a concurrent
-// re-add cannot race the deletion.
+// replacement retires a plane mid-flight — this steady-state pass cleans
+// the residue once the plane is reachable again. The live placement is
+// re-read through the uncached API reader so a concurrent re-selection
+// cannot race the deletion.
 func (r *EtcdClusterReconciler) cleanupRetiredPlanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
 	var live etcdclusterv1alpha1.EtcdCluster
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 		return
 	}
-	specPlanes := map[string]bool{}
-	for _, dp := range live.Spec.Dataplanes {
-		specPlanes[dp.Name] = true
-	}
+	placed := placementPlanes(&live)
 	for _, dp := range q.Status.KnownDataplanes {
-		if specPlanes[dp.Name] {
+		if placed[dp.Name] {
 			continue
 		}
 		remote, err := r.dataplaneClient(ctx, dp.Name)

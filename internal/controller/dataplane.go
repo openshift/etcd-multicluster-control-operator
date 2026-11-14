@@ -42,6 +42,12 @@ import (
 // chooses the plane and, under clusterZone, the zone — never a node: the pod
 // is scheduled first and the address is adopted from where it landed.
 //
+// Member is the member's name (ND11): <quorum>-<plane> with the -a/-b
+// suffix, read from status.placement — never derived from the plane here,
+// because a successor can coexist with the member it replaces on the same
+// plane. It drives the projected Member, its Certificate, its data dir and
+// its claim name.
+//
 // NodeName and NodeIP are the ADOPTED node and address (the Member's spec),
 // empty until adoption. ObservedNodeName and ObservedNodeIP are where the pod
 // runs now (the Member's status); they differ from the adopted pair when the
@@ -51,6 +57,7 @@ import (
 // zero until the member operator has created that Service.
 type memberPlacement struct {
 	Quorum    string
+	Member    string
 	DataPlane string
 
 	NodeName string
@@ -67,6 +74,12 @@ type memberPlacement struct {
 	// clusterZone — the zone assigned to it now. Empty under cluster.
 	Zone string
 
+	// Retiring marks a member of status.placement.current that target no
+	// longer carries: its raft entry is a removal target for the
+	// membership engine once its replacement has joined, and it is
+	// excluded from the statuses and projections the quorum converges on.
+	Retiring bool
+
 	// Exists reports that the Member CR is present on the plane. Bootstrapped
 	// that its spec already carries the bootstrap member list (founding
 	// adoption or learner join done), State its initialClusterState, and
@@ -79,6 +92,18 @@ type memberPlacement struct {
 
 // adopted reports whether the member's address has been adopted.
 func (p memberPlacement) adopted() bool { return p.NodeIP != "" }
+
+// activePlacements returns the placements the quorum is converging on:
+// every placement except the members being retired.
+func activePlacements(placements []memberPlacement) []memberPlacement {
+	active := make([]memberPlacement, 0, len(placements))
+	for _, p := range placements {
+		if !p.Retiring {
+			active = append(active, p)
+		}
+	}
+	return active
+}
 
 // observed reports whether the member pod has been scheduled and the Service
 // has published both NodePorts: everything adoption needs.
@@ -133,7 +158,7 @@ func bootstrapPeerList(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPl
 			return nil, false
 		}
 		peers = append(peers, memberv1alpha1.MemberPeer{
-			Name:    memberName(q.Name, p.DataPlane),
+			Name:    p.Member,
 			PeerURL: memberPeerURL(p),
 		})
 	}
@@ -141,23 +166,23 @@ func bootstrapPeerList(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPl
 }
 
 // rememberDataplanes persists every data plane the quorum has used:
-// shrunk-away planes leave spec, but their cleanup (member removal,
+// retired planes leave the placement, but their cleanup (member removal,
 // finalizer) still needs to resolve them (ADR-0019). Their Dataplane
 // objects stay resolvable until that cleanup is done: the Dataplane
 // finalizer holds on the residue (ADR-0027).
 func (r *EtcdClusterReconciler) rememberDataplanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	known := append([]etcdclusterv1alpha1.DataplaneReference{}, q.Status.KnownDataplanes...)
 	changed := false
-	for _, dp := range q.Spec.Dataplanes {
+	for plane := range placementPlanes(q) {
 		found := false
 		for _, k := range known {
-			if k.Name == dp.Name {
+			if k.Name == plane {
 				found = true
 				break
 			}
 		}
 		if !found {
-			known = append(known, dp)
+			known = append(known, etcdclusterv1alpha1.DataplaneReference{Name: plane})
 			changed = true
 		}
 	}
@@ -181,7 +206,7 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 			continue // no address adopted yet, or the Service has not published its NodePort
 		}
 		km := etcdclusterv1alpha1.KnownMember{
-			MemberName: memberName(p.Quorum, p.DataPlane),
+			MemberName: p.Member,
 			DataPlane:  p.DataPlane,
 			PeerURL:    memberPeerURL(p),
 		}
@@ -220,22 +245,61 @@ func knownMemberByPeerURLs(q *etcdclusterv1alpha1.EtcdCluster, peerURLs []string
 }
 
 // allDataplaneRefs returns every data plane the quorum has used — current
-// spec plus known history (ADR-0019): teardown paths must clean up
-// shrunk-away planes too.
+// and target placement plus known history (ADR-0019): teardown paths must
+// clean up retired planes too.
 func allDataplaneRefs(q *etcdclusterv1alpha1.EtcdCluster) []etcdclusterv1alpha1.DataplaneReference {
 	seen := map[string]bool{}
 	var refs []etcdclusterv1alpha1.DataplaneReference
-	for _, dp := range append(append([]etcdclusterv1alpha1.DataplaneReference{}, q.Spec.Dataplanes...), q.Status.KnownDataplanes...) {
-		if seen[dp.Name] {
-			continue
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
 		}
-		seen[dp.Name] = true
-		refs = append(refs, dp)
+		seen[name] = true
+		refs = append(refs, etcdclusterv1alpha1.DataplaneReference{Name: name})
+	}
+	for plane := range placementPlanes(q) {
+		add(plane)
+	}
+	for _, dp := range q.Status.KnownDataplanes {
+		add(dp.Name)
 	}
 	return refs
 }
 
-func memberName(quorum, dataPlane string) string { return quorum + "-" + dataPlane }
+// planeOfMember attributes a member name to its data plane through the
+// quorum's placement and remembered history. A member's name is not its
+// plane (ND11: the -a/-b suffix), so the plane is looked up, never
+// trimmed off the name.
+func planeOfMember(q *etcdclusterv1alpha1.EtcdCluster, member string) string {
+	for _, pm := range q.Status.Placement.Current {
+		if pm.Member == member {
+			return pm.Name
+		}
+	}
+	for _, pm := range q.Status.Placement.Target {
+		if pm.Member == member {
+			return pm.Name
+		}
+	}
+	for _, km := range q.Status.KnownMembers {
+		if km.MemberName == member {
+			return km.DataPlane
+		}
+	}
+	return ""
+}
+
+// planeInTarget reports whether the target placement still places a
+// member on the plane: a retiring member's projection must not be
+// deleted while its same-plane successor shares it (#42, ND8).
+func planeInTarget(q *etcdclusterv1alpha1.EtcdCluster, plane string) bool {
+	for _, pm := range q.Status.Placement.Target {
+		if pm.Name == plane {
+			return true
+		}
+	}
+	return false
+}
 
 // memberReady reads the PodRunning condition (booleans are forbidden in
 // the API; the condition carries the ready state — ADR-0020). An absent
@@ -553,16 +617,16 @@ func currentMember(ctx context.Context, remote client.Client, quorum, member str
 
 // planeState is what placement needs to know about one data plane.
 type planeState struct {
-	ref     etcdclusterv1alpha1.DataplaneReference
+	entry   etcdclusterv1alpha1.PlacementMember
 	dp      *etcdclusterv1alpha1.Dataplane
 	current *memberv1alpha1.Member
 }
 
 // placementOf reads a live Member into a placement: the adopted node and
 // address from its spec.advertisement, the observed ones and the NodePorts from its status.
-func placementOf(quorum, plane string, m *memberv1alpha1.Member) memberPlacement {
+func placementOf(entry etcdclusterv1alpha1.PlacementMember, m *memberv1alpha1.Member) memberPlacement {
 	return memberPlacement{
-		Quorum: quorum, DataPlane: plane, Zone: m.Spec.Zone,
+		Quorum: m.Namespace, Member: entry.Member, DataPlane: entry.Name, Zone: m.Spec.Zone,
 		NodeName: m.Spec.Advertisement.NodeName, NodeIP: m.Spec.Advertisement.Address,
 		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP,
 		ClientNodePort: m.Status.ClientNodePort, PeerNodePort: m.Status.PeerNodePort,
@@ -571,33 +635,57 @@ func placementOf(quorum, plane string, m *memberv1alpha1.Member) memberPlacement
 	}
 }
 
-// resolvePlacements builds the client for every data plane and reads each
-// plane's Member, if any. It selects no node (ADR-0036 I1): the member pod is
-// scheduled by the plane, and the node it lands on is adopted afterwards from
-// the Member's status.
+// resolvePlacements builds the client for every plane the quorum's
+// placement names — status.placement.current (what exists) merged with
+// status.placement.target (what is being converged to) — and reads each
+// member's Member, if any. It selects no node (ADR-0036 I1): the member
+// pod is scheduled by the plane, and the node it lands on is adopted
+// afterwards from the Member's status.
 //
-// Under failureDomain clusterZone it decides each NEW member's zone (#8): a
-// zone of its plane that no other member of the cluster holds, alphabetically.
-// A zone with no node is eligible — the plane's zones come from its subnets,
-// not from its nodes, and the pending pod makes the node appear. A member that
+// An entry of current whose member target no longer carries is a member
+// being retired: the placement is marked Retiring, its raft entry becomes
+// a removal target for the membership engine once its replacement has
+// joined, and it is excluded from the statuses and projections the
+// quorum converges on (ND8/ND11: during a replacement the successor and
+// its predecessor legitimately share a plane).
+//
+// Under failureDomain clusterZone it decides each NEW member's zone (#8):
+// a zone of its plane that no other member of the cluster holds,
+// alphabetically — the zone target already carries from selection, or a
+// fresh choice when the entry carries none. A zone with no node is
+// eligible — the plane's zones come from its subnets, not from its
+// nodes, and the pending pod makes the node appear. A member that
 // already exists keeps its zone (Member.spec.zone is immutable), so every
-// replacement — the recreated member of a same-plane replace, the member of a
-// swapped-in plane, a grown plane — re-derives its zone from the zones of the
-// members that never left; a retiring member's plane is no longer in spec, so
-// its zone counts free. When no zone qualifies the member is not projected and
-// the error is a *noZoneAvailableError.
+// replacement re-derives its zone from the zones of the members that
+// never left; a retiring member's zone counts free. When no zone
+// qualifies the member is not projected and the error is a
+// *noZoneAvailableError.
 func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) ([]memberPlacement, error) {
-	planes := make([]planeState, 0, len(q.Spec.Dataplanes))
-	for _, ref := range q.Spec.Dataplanes {
-		dp, remote, err := r.dataplaneAndClient(ctx, ref.Name)
+	// The union: current entries first (in current order), then the
+	// target entries the members have not reached yet.
+	entries := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Current...)
+	currentPlanes := placementPlaneSet(q.Status.Placement.Current)
+	for _, t := range q.Status.Placement.Target {
+		if !currentPlanes[t.Name] {
+			entries = append(entries, t)
+		}
+	}
+	targetMembers := map[string]bool{}
+	for _, t := range q.Status.Placement.Target {
+		targetMembers[t.Member] = true
+	}
+
+	planes := make([]planeState, 0, len(entries))
+	for _, e := range entries {
+		dp, remote, err := r.dataplaneAndClient(ctx, e.Name)
 		if err != nil {
 			return nil, err
 		}
-		current, err := currentMember(ctx, remote, q.Name, memberName(q.Name, ref.Name))
+		current, err := currentMember(ctx, remote, q.Name, e.Member)
 		if err != nil {
-			return nil, fmt.Errorf("reading Member on %s: %w", ref.Name, err)
+			return nil, fmt.Errorf("reading Member on %s: %w", e.Name, err)
 		}
-		planes = append(planes, planeState{ref: ref, dp: dp, current: current})
+		planes = append(planes, planeState{entry: e, dp: dp, current: current})
 	}
 
 	// Zones the cluster's existing members hold: a new member must avoid
@@ -608,6 +696,8 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		for _, ps := range planes {
 			if ps.current != nil && ps.current.Spec.Zone != "" {
 				occupied[ps.current.Spec.Zone] = true
+			} else if ps.entry.Zone != "" {
+				occupied[ps.entry.Zone] = true
 			}
 		}
 	}
@@ -615,12 +705,17 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 	placements := make([]memberPlacement, 0, len(planes))
 	for _, ps := range planes {
 		if ps.current != nil {
-			placements = append(placements, placementOf(q.Name, ps.ref.Name, ps.current))
+			p := placementOf(ps.entry, ps.current)
+			p.Retiring = !targetMembers[ps.entry.Member]
+			placements = append(placements, p)
 			continue
 		}
-		p := memberPlacement{Quorum: q.Name, DataPlane: ps.ref.Name}
-		if clusterZone {
-			zone, err := chooseZone(ps.ref.Name, ps.dp.Status.Zones, occupied)
+		p := memberPlacement{
+			Quorum: q.Name, Member: ps.entry.Member, DataPlane: ps.entry.Name,
+			Zone: ps.entry.Zone, Retiring: !targetMembers[ps.entry.Member],
+		}
+		if clusterZone && p.Zone == "" && !p.Retiring {
+			zone, err := chooseZone(ps.entry.Name, ps.dp.Status.Zones, occupied)
 			if err != nil {
 				return nil, err
 			}

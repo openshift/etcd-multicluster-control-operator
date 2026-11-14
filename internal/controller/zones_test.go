@@ -111,7 +111,7 @@ var _ = Describe("placement verification", func() {
 		// takes dp2 out as well as dp3, however healthy b is.
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneBName), member("c-dp3", "dp3", zoneCName),
-		}, byPlane("c-dp1", zoneAName, "c-dp2", zoneCName, "c-dp3", zoneCName))
+		}, byPlane("c-dp1", zoneAName, "c-dp2", zoneCName, "c-dp3", zoneCName), nil)
 		Expect(v.status).To(Equal(metav1.ConditionFalse))
 		Expect(v.reason).To(Equal(reasonAnchorZoneMismatch))
 		Expect(v.message).To(And(ContainSubstring("c-dp2"), ContainSubstring(zoneBName), ContainSubstring(zoneCName)))
@@ -120,7 +120,7 @@ var _ = Describe("placement verification", func() {
 	It("reports an unobserved anchor zone as unknown", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneBName),
-		}, byPlane("c-dp1", zoneAName))
+		}, byPlane("c-dp1", zoneAName), nil)
 		Expect(v.reason).To(Equal(reasonZoneUnknown))
 		Expect(v.message).To(ContainSubstring("c-dp2"))
 	})
@@ -128,7 +128,7 @@ var _ = Describe("placement verification", func() {
 	It("verifies distinct planes under cluster, whatever the zones", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainCluster, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneAName), member("c-dp3", "dp3", ""),
-		}, nil)
+		}, nil, nil)
 		Expect(v.status).To(Equal(metav1.ConditionTrue))
 		Expect(v.reason).To(Equal(reasonDistinctPlanes))
 	})
@@ -136,7 +136,7 @@ var _ = Describe("placement verification", func() {
 	It("verifies distinct zones under clusterZone", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneBName), member("c-dp3", "dp3", zoneCName),
-		}, anchored)
+		}, anchored, nil)
 		Expect(v.status).To(Equal(metav1.ConditionTrue))
 		Expect(v.reason).To(Equal(reasonDistinctZones))
 	})
@@ -144,7 +144,7 @@ var _ = Describe("placement verification", func() {
 	It("reports a zone collision, naming the members and the zone", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneAName), member("c-dp3", "dp3", zoneCName),
-		}, anchored)
+		}, anchored, nil)
 		Expect(v.status).To(Equal(metav1.ConditionFalse))
 		Expect(v.reason).To(Equal(reasonZoneCollision))
 		Expect(v.message).To(And(ContainSubstring("c-dp1"), ContainSubstring("c-dp2"), ContainSubstring(zoneAName)))
@@ -153,7 +153,7 @@ var _ = Describe("placement verification", func() {
 	It("reports an unobserved zone", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", ""), member("c-dp3", "dp3", zoneCName),
-		}, anchored)
+		}, anchored, nil)
 		Expect(v.status).To(Equal(metav1.ConditionFalse))
 		Expect(v.reason).To(Equal(reasonZoneUnknown))
 		Expect(v.message).To(ContainSubstring("c-dp2"))
@@ -162,14 +162,14 @@ var _ = Describe("placement verification", func() {
 	It("ranks a definite collision over an unknown zone", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
 			member("c-dp1", "dp1", zoneAName), member("c-dp2", "dp2", zoneAName), member("c-dp3", "dp3", ""),
-		}, anchored)
+		}, anchored, nil)
 		Expect(v.reason).To(Equal(reasonZoneCollision))
 	})
 
 	It("reports two members on one plane under either policy", func() {
 		v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainCluster, []etcdclusterv1alpha1.MemberStatus{
 			member("c-a", "dp1", ""), member("c-b", "dp1", ""),
-		}, nil)
+		}, nil, nil)
 		Expect(v.status).To(Equal(metav1.ConditionFalse))
 		Expect(v.reason).To(Equal(reasonPlaneCollision))
 	})
@@ -190,7 +190,8 @@ var _ = Describe("placement verification", func() {
 		verify := func(members ...etcdclusterv1alpha1.MemberStatus) *metav1.Condition {
 			status := q.Status.DeepCopy()
 			status.MemberStatuses = members
-			r.verifyPlacement(q, status, etcdclusterv1alpha1.FailureDomainClusterZone, map[string]string{"m1": zoneAName, "m2": zoneBName})
+			r.verifyPlacement(q, status, etcdclusterv1alpha1.FailureDomainClusterZone,
+				map[string]string{"m1": zoneAName, "m2": zoneBName}, members, nil)
 			q.Status = *status
 			return meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
 		}
@@ -284,7 +285,11 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 				objs = append(objs, &p.members[i])
 			}
 			remote["eqo-"+name] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
-			q.Spec.Dataplanes = append(q.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: name})
+			// The planes this pass's target converges on; zones are left
+			// empty so resolvePlacements assigns them (#8).
+			q.Status.Placement.Target = append(q.Status.Placement.Target, etcdclusterv1alpha1.PlacementMember{
+				Name: name, Member: memberName("zq", name),
+			})
 		}
 		q.Spec.Members = int32(len(order))
 		return q
@@ -475,7 +480,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 			})
 		}
 		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "zq", Namespace: metav1.NamespaceDefault}}
-		p := memberPlacement{Quorum: "zq", DataPlane: "zk-dp1", Zone: zoneBName}
+		p := memberPlacement{Quorum: "zq", Member: memberName("zq", "zk-dp1"), DataPlane: "zk-dp1", Zone: zoneBName}
 		plane := tgbPlaneClient()
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 

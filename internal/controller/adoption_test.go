@@ -154,8 +154,10 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			objs = append(objs, m)
 		}
 		remote["eqo-"+name] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
-		q.Spec.Dataplanes = append(q.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: name})
-		q.Spec.Members = int32(len(q.Spec.Dataplanes))
+		q.Status.Placement.Target = append(q.Status.Placement.Target, etcdclusterv1alpha1.PlacementMember{
+			Name: name, Member: memberName(quorum, name),
+		})
+		q.Spec.Members = int32(len(q.Status.Placement.Target))
 		planes = append(planes, name)
 
 		for _, sn := range []string{quorum + "-ca-tls", memberName(quorum, name) + "-tls"} {

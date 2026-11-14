@@ -35,3 +35,10 @@ const (
 	// fixtureNamespace is the namespace the fixtures live in.
 	fixtureNamespace = "default"
 )
+
+// memberName is the UNSUFFIXED member name of a member placed before
+// #42's ND11 naming: <quorum>-<plane>. Production code mints suffixed
+// names through memberNameFor and reads live names from
+// status.placement; fixtures use this to build the pre-existing members
+// and placement entries a mid-life quorum carries.
+func memberName(quorum, dataPlane string) string { return quorum + "-" + dataPlane }

@@ -65,7 +65,9 @@ func dpWith(name string, ready metav1.ConditionStatus, deleting bool) etcdcluste
 func clusterOn(names ...string) *etcdclusterv1alpha1.EtcdCluster {
 	c := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: fixtureNamespace}}
 	for _, n := range names {
-		c.Spec.Dataplanes = append(c.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: n})
+		c.Status.Placement.Current = append(c.Status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
+			Name: n, Member: memberName("c", n),
+		})
 	}
 	return c
 }
@@ -94,15 +96,13 @@ func byPlane(kv ...string) map[string]string {
 func zonedClusterOn(zones map[string]string, planes ...string) *etcdclusterv1alpha1.EtcdCluster {
 	c := clusterOn(planes...)
 	c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
-	for _, p := range planes {
-		c.Status.MemberStatuses = append(c.Status.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
-			Name: c.Name + "-" + p, DataPlane: p, Zone: zones[p],
-		})
+	for i, p := range planes {
+		c.Status.Placement.Current[i].Zone = zones[p]
 	}
 	return c
 }
 
-var _ = Describe("Dataplane spare selection", func() {
+var _ = Describe("Dataplane replacement selection", func() {
 	It("skips planes that are deleting, not ready, unprobed or already in the cluster", func() {
 		dps := []etcdclusterv1alpha1.Dataplane{
 			dpWith(fixtureDP1, metav1.ConditionTrue, true),
@@ -113,7 +113,7 @@ var _ = Describe("Dataplane spare selection", func() {
 			dpWith("dp6", metav1.ConditionTrue, true),
 			dpWith("dp7", metav1.ConditionTrue, false),
 		}
-		Expect(pickSpare(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal("dp7"))
+		Expect(pickReplacement(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal("dp7"))
 	})
 
 	It("returns nothing, as NoSpareDataplane, when no plane qualifies", func() {
@@ -123,12 +123,12 @@ var _ = Describe("Dataplane spare selection", func() {
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
 			dpWith(fixtureDP4, metav1.ConditionFalse, false),
 		}
-		got := pickSpare(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+		got := pickReplacement(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 		Expect(got.name).To(BeEmpty())
 		Expect(got.reason).To(Equal(reasonNoSpare))
 
 		zoned := zonedClusterOn(byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneBName, fixtureDP3, zoneCName), fixtureDP1, fixtureDP2, fixtureDP3)
-		got = pickSpare(dps, zoned, fixtureDP1)
+		got = pickReplacement(dps, zoned, fixtureDP1)
 		Expect(got.name).To(BeEmpty())
 		Expect(got.reason).To(Equal(reasonNoSpare), "no ready spare at all is NoSpareDataplane under clusterZone too")
 	})
@@ -139,7 +139,7 @@ var _ = Describe("Dataplane spare selection", func() {
 			dpWith("dp9", metav1.ConditionTrue, false),
 			dpWith(fixtureDP4, metav1.ConditionTrue, false),
 		}
-		Expect(pickSpare(dps, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP4))
+		Expect(pickReplacement(dps, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP4))
 	})
 
 	Context("under cluster", func() {
@@ -152,7 +152,7 @@ var _ = Describe("Dataplane spare selection", func() {
 			}
 			c := zonedClusterOn(byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneAName), fixtureDP1, fixtureDP2)
 			c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
-			got := pickSpare(dps, c, fixtureDP1)
+			got := pickReplacement(dps, c, fixtureDP1)
 			Expect(got.name).To(Equal(fixtureDP4))
 			Expect(got.reason).To(BeEmpty())
 		})
@@ -169,7 +169,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				// dp5 offers d, a free zone.
 				withZones(dpWith("dp5", metav1.ConditionTrue, false), "us-east-2d"),
 			}
-			got := pickSpare(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(Equal("dp5"))
 		})
 
@@ -178,7 +178,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				dpWith(fixtureDP1, metav1.ConditionTrue, true),
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneAName), // only the retiree's own zone
 			}
-			Expect(pickSpare(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
+			Expect(pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
 		})
 
 		It("blocks as NoZoneCompatibleSpare rather than ever picking a conflicting spare", func() {
@@ -187,7 +187,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneBName),
 				withZones(dpWith("dp5", metav1.ConditionTrue, false), zoneBName, zoneCName),
 			}
-			got := pickSpare(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty(), "never a conflicting spare")
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(And(
@@ -202,7 +202,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				dpWith(fixtureDP1, metav1.ConditionTrue, true),
 				dpWith(fixtureDP4, metav1.ConditionTrue, false), // no status.zones
 			}
-			got := pickSpare(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty())
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(ContainSubstring("dp4 (no reconciled zones)"))
@@ -214,7 +214,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), "us-east-2d"),
 			}
 			unknown := byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneBName) // dp3 unobserved
-			got := pickSpare(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty())
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(ContainSubstring("c-dp3"))
@@ -226,7 +226,7 @@ var _ = Describe("Dataplane spare selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneAName),
 			}
 			unknown := byPlane(fixtureDP2, zoneBName, fixtureDP3, zoneCName) // dp1 (retiring) unobserved
-			Expect(pickSpare(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
+			Expect(pickReplacement(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
 		})
 	})
 })
@@ -321,6 +321,9 @@ var _ = Describe("Dataplane controller", func() {
 	newCluster := func(name string, healthy bool, dps ...string) *etcdclusterv1alpha1.EtcdCluster {
 		c := clusterOn(dps...)
 		c.Name = name
+		for i := range c.Status.Placement.Current {
+			c.Status.Placement.Current[i].Member = memberName(name, c.Status.Placement.Current[i].Name)
+		}
 		c.Spec.Members = int32(len(dps))
 		c.Spec.Image = fixtureImage
 		c.Spec.EtcdVersion = fixtureVersion
@@ -339,6 +342,29 @@ var _ = Describe("Dataplane controller", func() {
 		return c
 	}
 
+	// moveCluster simulates the cluster controller's re-selection: the
+	// member leaves the retiring plane for its replacement, in both the
+	// observed and the target placement.
+	moveCluster := func(name, from, to string) {
+		var c etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: name}, &c)).To(Succeed())
+		replace := func(entries []etcdclusterv1alpha1.PlacementMember) []etcdclusterv1alpha1.PlacementMember {
+			out := make([]etcdclusterv1alpha1.PlacementMember, 0, len(entries))
+			for _, pm := range entries {
+				if pm.Name != from {
+					out = append(out, pm)
+				}
+			}
+			if to != "" {
+				out = append(out, etcdclusterv1alpha1.PlacementMember{Name: to, Member: memberName(name, to)})
+			}
+			return out
+		}
+		c.Status.Placement.Current = replace(c.Status.Placement.Current)
+		c.Status.Placement.Target = replace(c.Status.Placement.Target)
+		Expect(k8sClient.Status().Update(ctx, &c)).To(Succeed())
+	}
+
 	reconcileDP := func(name string) (reconcile.Result, error) {
 		return r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
 	}
@@ -349,12 +375,14 @@ var _ = Describe("Dataplane controller", func() {
 		return &dp, err
 	}
 
-	clusterPlanes := func(name string) []string {
+	// currentPlanes reads a cluster's observed placement: the planes its
+	// members run on.
+	currentPlanes := func(name string) []string {
 		var c etcdclusterv1alpha1.EtcdCluster
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: name}, &c)).To(Succeed())
-		names := make([]string, 0, len(c.Spec.Dataplanes))
-		for _, d := range c.Spec.Dataplanes {
-			names = append(names, d.Name)
+		names := make([]string, 0, len(c.Status.Placement.Current))
+		for _, pm := range c.Status.Placement.Current {
+			names = append(names, pm.Name)
 		}
 		return names
 	}
@@ -504,7 +532,7 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the object is gone once the finalizer is released")
 	})
 
-	It("swaps a spare in for the deleted Dataplane, in place, and keeps the finalizer", func() {
+	It("reports the pending re-selection, writes no spec, and holds the finalizer", func() {
 		for _, n := range []string{fixtureEvacDP1, fixtureEvacDP2, fixtureEvacDP3, fixtureEvacDP4} {
 			newDP(n)
 			_, err := reconcileDP(n) // finalizers
@@ -519,35 +547,36 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.RequeueAfter).To(Equal(requeueEvacuating))
 
-		By("replacing evac-dp1 with evac-dp4 at the same position")
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP4, fixtureEvacDP2, fixtureEvacDP3}))
+		By("leaving the cluster untouched — its own controller re-selects")
+		var c etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: "evac-c1"}, &c)).To(Succeed())
+		Expect(c.OwnerReferences).To(BeEmpty())
+		Expect(c.Status.Placement.Current).To(HaveLen(3), "no spec or status is written on the cluster's behalf")
 
-		By("holding the finalizer — the replacement has only just been requested")
+		By("holding the finalizer with the drain reported and nothing blocked")
 		dp, err = getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
 		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
 		Expect(evacuating).NotTo(BeNil())
 		Expect(evacuating.Status).To(Equal(metav1.ConditionTrue))
+		Expect(evacuating.Message).To(ContainSubstring("re-selection onto " + fixtureEvacDP4))
 		blocked := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
 		Expect(blocked).NotTo(BeNil())
 		Expect(blocked.Status).To(Equal(metav1.ConditionFalse))
 
-		By("never making the cluster an owned dependent of the Dataplane")
-		var c etcdclusterv1alpha1.EtcdCluster
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: "evac-c1"}, &c)).To(Succeed())
-		Expect(c.OwnerReferences).To(BeEmpty())
-
-		By("not swapping again on the next pass, while the new spec is unreconciled")
+		By("releasing once the cluster's members have left the plane and no projection remains")
+		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP4, fixtureEvacDP2, fixtureEvacDP3}))
+		_, err = getDP(fixtureEvacDP1)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the object is gone once the finalizer is released")
 	})
 
 	It("releases the finalizer once the cluster has left the Dataplane and no projection remains", func() {
 		for _, n := range []string{fixtureEvacDP1, fixtureEvacDP4} {
 			newDP(n)
-			_, err := reconcileDP(n)
+			_, err := reconcileDP(n) // finalizers
 			Expect(err).NotTo(HaveOccurred())
 		}
 		markReady(fixtureEvacDP4)
@@ -557,9 +586,10 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP4}))
+		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}), "nothing moves until the cluster re-selects")
 
 		By("the cluster controller settling on the new placement without a history entry for evac-dp1")
+		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = getDP(fixtureEvacDP1)
@@ -579,7 +609,7 @@ var _ = Describe("Dataplane controller", func() {
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1, fixtureEvacDP2, fixtureEvacDP3}))
+		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1, fixtureEvacDP2, fixtureEvacDP3}))
 		dp, err = getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
@@ -616,9 +646,11 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(k8sClient.Update(ctx, c)).To(Succeed())
 		c.Status.Conditions[0].ObservedGeneration = c.Generation // the update bumped it; stay settled
 		for plane, zone := range byPlane(retiring, zoneAName, keptB, zoneBName, keptC, zoneCName) {
-			c.Status.MemberStatuses = append(c.Status.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
-				Name: clusterName + "-" + plane, DataPlane: plane, Zone: zone,
-			})
+			for i := range c.Status.Placement.Current {
+				if c.Status.Placement.Current[i].Name == plane {
+					c.Status.Placement.Current[i].Zone = zone
+				}
+			}
 		}
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 
@@ -628,8 +660,8 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.RequeueAfter).To(Equal(requeueEvacuating), "a blocked drain re-evaluates on the evacuation requeue")
 
-		By("leaving the spec alone and holding the finalizer")
-		Expect(clusterPlanes(clusterName)).To(Equal([]string{retiring, keptB, keptC}))
+		By("leaving the placement alone and holding the finalizer")
+		Expect(currentPlanes(clusterName)).To(Equal([]string{retiring, keptB, keptC}))
 		dp, err = getDP(retiring)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
@@ -639,11 +671,12 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(blocked.Reason).To(Equal(reasonNoZoneCompatibleSpare))
 		Expect(blocked.Message).To(And(ContainSubstring("default/"+clusterName), ContainSubstring(spare)))
 
-		By("proceeding on the next reconcile once the spare offers the retiring member's zone")
+		By("unblocking once the spare offers the retiring member's zone")
 		setZones(spare, zoneBName, zoneAName)
 		_, err = reconcileDP(retiring)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(clusterPlanes(clusterName)).To(Equal([]string{spare, keptB, keptC}))
+		Expect(currentPlanes(clusterName)).To(Equal([]string{retiring, keptB, keptC}),
+			"the move stays the cluster controller's; only the block is lifted")
 		dp, err = getDP(retiring)
 		Expect(err).NotTo(HaveOccurred())
 		blocked = meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuationBlocked)
@@ -663,7 +696,7 @@ var _ = Describe("Dataplane controller", func() {
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}))
+		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}))
 	})
 
 	It("waits for an unhealthy cluster instead of risking quorum with a second change", func() {
@@ -680,7 +713,7 @@ var _ = Describe("Dataplane controller", func() {
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1, fixtureEvacDP2, fixtureEvacDP3}))
+		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1, fixtureEvacDP2, fixtureEvacDP3}))
 		dp, err = getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
@@ -706,8 +739,24 @@ var _ = Describe("Dataplane controller", func() {
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP4}))
-		Expect(clusterPlanes("evac-c2")).To(Equal([]string{fixtureEvacDP4}))
+		dp, err = getDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating.Message).To(And(
+			ContainSubstring("default/evac-c1"), ContainSubstring("default/evac-c2")),
+			"each cluster is reported on its own")
+
+		By("each cluster leaving on its own schedule")
+		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
+		_, err = reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = getDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred(), "a cluster still placed holds the finalizer")
+		moveCluster("evac-c2", fixtureEvacDP1, "evac-dp5")
+		_, err = reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = getDP(fixtureEvacDP1)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	It("holds the finalizer while a retired plane still carries the cluster's projection", func() {
@@ -752,7 +801,7 @@ var _ = Describe("Dataplane controller", func() {
 		_, err := reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(clusterPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}), "a deleting cluster is not re-placed")
+		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}), "a deleting cluster is not re-placed")
 		dp, err = getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)

@@ -54,7 +54,6 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip, Port: 22379},
 			DeliveredVersion: fixtureDeliveredVersion,
-			Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: pplan}},
 		},
 	}
 	scheme := func() *runtime.Scheme {
@@ -77,13 +76,13 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 	}
 
 	It("issues a member that is not scheduled yet the VIP names alone, so its pod can mount the Secret", func() {
-		cert := issue(memberPlacement{Quorum: pq, DataPlane: pplan})
+		cert := issue(memberPlacement{Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan})
 		Expect(cert.Spec.DNSNames).To(ConsistOf(vip))
 		Expect(cert.Spec.IPAddresses).To(BeEmpty())
 	})
 
 	It("issues for the observed node before the address is adopted", func() {
-		cert := issue(memberPlacement{Quorum: pq, DataPlane: pplan, ObservedNodeName: node(1), ObservedNodeIP: addr(1)})
+		cert := issue(memberPlacement{Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan, ObservedNodeName: node(1), ObservedNodeIP: addr(1)})
 		Expect(cert.Spec.DNSNames).To(ConsistOf(node(1), vip))
 		Expect(cert.Spec.IPAddresses).To(ConsistOf(addr(1)))
 	})
@@ -115,7 +114,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 				}},
 			}
 		}
-		p := memberPlacement{Quorum: pq, DataPlane: pplan, ObservedNodeName: node(1), ObservedNodeIP: addr(2)}
+		p := memberPlacement{Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan, ObservedNodeName: node(1), ObservedNodeIP: addr(2)}
 		build := func(issuedFor string) *EtcdClusterReconciler {
 			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: memberName(pq, pplan) + "-tls", Namespace: metav1.NamespaceDefault},

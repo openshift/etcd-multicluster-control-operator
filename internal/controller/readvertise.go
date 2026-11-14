@@ -101,11 +101,14 @@ func (r *EtcdClusterReconciler) readvertise(ctx context.Context, q *etcdclusterv
 
 	for i := range placements {
 		p := &placements[i]
-		m := memberByName(ml.Members, memberName(p.Quorum, p.DataPlane))
+		if p.Retiring {
+			continue // a member on its way out is never re-advertised
+		}
+		m := memberByName(ml.Members, p.Member)
 		if m == nil || m.IsLearner {
 			continue
 		}
-		name := memberName(p.Quorum, p.DataPlane)
+		name := p.Member
 		switch {
 		case p.moved():
 			target := memberTargetPeerURL(*p)
