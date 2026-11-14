@@ -18,11 +18,12 @@ package controller
 
 import (
 	"context"
-	"slices"
-
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -37,7 +38,17 @@ import (
 const (
 	updateGateTimeout  = 180 * time.Second // per member
 	updateGateInterval = 5 * time.Second
+
+	// patchDeleteTimeout bounds the wait for a patch-replaced Member's
+	// finalizer to release its retained data; patchDeleteInterval is the
+	// poll cadence.
+	patchDeleteTimeout  = 120 * time.Second
+	patchDeleteInterval = 1 * time.Second
 )
+
+// replacedFromAnnotation marks an in-place successor Member with the UID
+// of the Member it replaced (#42 ND2).
+const replacedFromAnnotation = "etcd-multicluster.managed.openshift.io/replaced-from"
 
 // observedOf builds the observed side of the update classification from
 // the quorum's recorded state: the delivered version and image of the
@@ -113,17 +124,29 @@ func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) 
 	return timeout, interval
 }
 
-// rollUpdate moves the quorum to spec.image one member at a time,
-// leader last, with a quorum-health gate between steps (ADR-0017).
-// Membership is never mutated: the gate fails if the member list changes.
-func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+// rollInPlace moves the quorum to spec.image one member at a time,
+// leader last, through data-retaining member replacement (#42 ND2):
+// each member is replaced by a successor of the same identity on the
+// target image, which restarts etcd on the retained data — same member
+// ID, replayed WAL. Every member is gated before the roll moves on,
+// including one already on the target image: a member that failed its
+// gate is re-gated, never skipped (#27). Membership is never mutated:
+// the gate fails if the member set changes.
+func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.updateProbe(ctx, q)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cli.Close() }()
+	return r.rollInPlaceOn(ctx, q, cli, placements)
+}
+
+// rollInPlaceOn is rollInPlace against an explicit quorum probe, so the
+// roll and its gate can be exercised without a live etcd.
+func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, placements []memberPlacement) error {
 
 	// Invariance baseline: the member set must be identical before,
 	// during, and after the roll.
@@ -132,19 +155,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 		return err
 	}
 
-	// Leader last.
-	leaderEp := leaderEndpoint(ctx, cli, q.Status.Endpoints)
-	order := make([]memberPlacement, 0, len(placements))
-	for _, p := range placements {
-		if memberEndpoint(p) != leaderEp {
-			order = append(order, p)
-		}
-	}
-	for _, p := range placements {
-		if memberEndpoint(p) == leaderEp {
-			order = append(order, p)
-		}
-	}
+	order := orderLeaderLast(placements, leaderEndpoint(ctx, cli, placementEndpoints(placements)))
 
 	versionBaseline := ""
 	for _, p := range order {
@@ -157,21 +168,165 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
 			return fmt.Errorf("reading Member %s: %w", member, err)
 		}
-		if qm.Spec.Image == q.Spec.Image {
-			continue // already on the target
+		if needsReplacement(qm.Spec.Image, q.Spec.Image) {
+			r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
+			if err := r.replaceMemberForPatch(ctx, q, remote, member, q.Spec.Image); err != nil {
+				return fmt.Errorf("replacing Member %s: %w", member, err)
+			}
 		}
-		qm.Spec.Image = q.Spec.Image
-		if err := remote.Update(ctx, &qm); err != nil {
-			return fmt.Errorf("patching Member %s to %s: %w", member, q.Spec.Image, err)
-		}
-		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
 
+		// The gate also covers members already on the target image (#27):
+		// appliedImage advances only after every member gated in one pass.
 		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image, &versionBaseline); err != nil {
+			if rbErr := r.rollbackMember(ctx, q, cli, remote, p, baseline); rbErr != nil {
+				return errors.Join(fmt.Errorf("health gate failed for %s: %w", member, err), rbErr)
+			}
 			return fmt.Errorf("health gate failed for %s: %w", member, err)
 		}
 		r.record(q, "Normal", "MemberUpdated", fmt.Sprintf("Member %s is healthy on %s", member, q.Spec.Image))
 	}
 	return nil
+}
+
+// orderLeaderLast returns the placements in roll order: non-leaders in
+// placement order first, then the leader. An empty leader endpoint (no
+// leader found) keeps the placement order.
+func orderLeaderLast(placements []memberPlacement, leaderEp string) []memberPlacement {
+	order := make([]memberPlacement, 0, len(placements))
+	for _, p := range placements {
+		if memberEndpoint(p) != leaderEp {
+			order = append(order, p)
+		}
+	}
+	for _, p := range placements {
+		if memberEndpoint(p) == leaderEp {
+			order = append(order, p)
+		}
+	}
+	return order
+}
+
+// needsReplacement reports whether the roll must replace the member: its
+// spec image is not the target. A member already on the target image is
+// not replaced, but the roll still gates it (#27).
+func needsReplacement(image, targetImage string) bool {
+	return image != targetImage
+}
+
+// replaceMemberForPatch replaces one member with a successor of the same
+// identity on targetImage, retaining its data (ND1, ND2): the retention
+// latch is patched on, the member is deleted, and once its finalizer has
+// released — a PVC-backed member's claims stripped of their owner
+// references and annotated, a hostPath member's directory left on its
+// node — the successor is created from the saved spec on the target
+// image and restarts etcd on the retained data. spec.image is never
+// mutated in place: member-side admission freezes it for the member's
+// life, and the plane cannot verify a digest-pinned image.
+func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	remote client.Client, member, targetImage string) error {
+
+	key := client.ObjectKey{Namespace: q.Name, Name: member}
+	var live memberv1alpha1.Member
+	if err := remote.Get(ctx, key, &live); err != nil {
+		return fmt.Errorf("reading Member %s: %w", member, err)
+	}
+	savedSpec := *live.Spec.DeepCopy()
+
+	// ND1: the latch goes on before the deletion, so the finalizer
+	// retains the data the successor must restart on.
+	base := live.DeepCopy()
+	live.Spec.RetainData = true
+	err := remote.Patch(ctx, &live, client.MergeFrom(base))
+	if apierrors.IsConflict(err) {
+		// One retry on conflict: re-read, re-latch.
+		var fresh memberv1alpha1.Member
+		if err := remote.Get(ctx, key, &fresh); err != nil {
+			return fmt.Errorf("re-reading Member %s: %w", member, err)
+		}
+		freshBase := fresh.DeepCopy()
+		fresh.Spec.RetainData = true
+		err = remote.Patch(ctx, &fresh, client.MergeFrom(freshBase))
+	}
+	if err != nil {
+		return fmt.Errorf("latching spec.retainData on Member %s: %w", member, err)
+	}
+
+	if err := remote.Delete(ctx, &live); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting Member %s: %w", member, err)
+	}
+	if err := awaitMemberGone(ctx, remote, key, member); err != nil {
+		return err
+	}
+
+	// The successor keeps the member's identity — same name, quorum,
+	// advertisement, data dir, zone, claim templates, TLS and ports — and
+	// carries only the new image. The Service is deliberately not
+	// retained: a changed NodePort re-adopts through the existing
+	// ADR-0030/0036 path.
+	successor := &memberv1alpha1.Member{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        member,
+			Namespace:   q.Name,
+			Annotations: map[string]string{replacedFromAnnotation: string(live.UID)},
+		},
+		Spec: savedSpec,
+	}
+	successor.Spec.Image = targetImage
+	successor.Spec.RetainData = false
+	if err := remote.Create(ctx, successor); err != nil {
+		return fmt.Errorf("creating successor Member %s on %s: %w", member, targetImage, err)
+	}
+	r.record(q, "Normal", "MemberReplacedInPlace", fmt.Sprintf(
+		"Member %s replaced in place on %s, data retained (predecessor UID %s)", member, targetImage, live.UID))
+	return nil
+}
+
+// awaitMemberGone waits for a deleted Member to disappear: its finalizer
+// must release the retained data before the successor can adopt it.
+// Bounded; past the bound the error names the finalizer.
+func awaitMemberGone(ctx context.Context, remote client.Client, key client.ObjectKey, member string) error {
+	deadline := time.Now().Add(patchDeleteTimeout)
+	for {
+		var probe memberv1alpha1.Member
+		err := remote.Get(ctx, key, &probe)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("reading Member %s during deletion: %w", member, err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Member %s did not disappear within %s: its data-retention finalizer may be stuck",
+				member, patchDeleteTimeout)
+		}
+		time.Sleep(patchDeleteInterval)
+	}
+}
+
+// rollbackMember reverts one member to the image of the last successful
+// roll through the same retention path, and gates it once (ND6): a
+// failed patch gate must not leave the quorum mixed beyond the member it
+// stopped on. Patch-level rollback is measured safe (the plan's probe);
+// a version-line crossing never gets here — the classifier routes it to
+// replacement.
+func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement, baseline []uint64) error {
+
+	member := memberName(q.Name, p.DataPlane)
+	from := q.Status.AppliedImage
+	if from == "" {
+		return fmt.Errorf("cannot roll member %s back: no applied image is recorded", member)
+	}
+	if err := r.replaceMemberForPatch(ctx, q, remote, member, from); err != nil {
+		return fmt.Errorf("rolling Member %s back to %s: %w", member, from, err)
+	}
+	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
+		"Member %s rolled back to %s after a failed health gate", member, from))
+	// The rollback gate runs with its own version baseline: the member
+	// now runs the applied image's operand version, which legitimately
+	// differs from the one the aborted roll was moving to.
+	versionBaseline := ""
+	return r.gateMember(ctx, q, cli, remote, p, baseline, from, &versionBaseline)
 }
 
 // gateMember waits until the rolled member is back and the quorum is

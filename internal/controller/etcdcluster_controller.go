@@ -98,6 +98,21 @@ type EtcdClusterReconciler struct {
 	// tests shrink them so a failing gate returns quickly.
 	updateGateTimeout  time.Duration
 	updateGateInterval time.Duration
+
+	// buildQuorumProbe builds the update phase's etcd probe. Tests inject
+	// a fake so the roll and its gate run without a live quorum; nil
+	// builds the clientv3 client from the quorum's client Secret.
+	buildQuorumProbe func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error)
+}
+
+// updateProbe returns the update phase's quorum probe: the injected
+// builder when set, else the clientv3 client built from the quorum's
+// client Secret.
+func (r *EtcdClusterReconciler) updateProbe(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+	if r.buildQuorumProbe != nil {
+		return r.buildQuorumProbe(ctx, q)
+	}
+	return r.quorumClient(ctx, q)
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
@@ -276,7 +291,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		from := quorum.Status.AppliedImage
 		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionTrue, "RollingUpdate",
 			fmt.Sprintf("Rolling members from %s to %s", from, quorum.Spec.Image))
-		if err := r.rollUpdate(ctx, &quorum, placements); err != nil {
+		if err := r.rollInPlace(ctx, &quorum, placements); err != nil {
 			log.Error(err, "Controlled update stopped at the health gate")
 			setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
 			return ctrl.Result{}, err
