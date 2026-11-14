@@ -22,10 +22,6 @@ spec:
   # Placement policy, immutable after creation: cluster (each member on a
   # distinct Dataplane, the default) or clusterZone (also a distinct
   # availability zone per member; needs zone-hydrated Dataplanes).
+  # The planes themselves are selected by the control operator and
+  # reported in status.placement (#42): the spec never names them.
   failureDomain: cluster
-  # Dataplane resources (see etcd-multicluster_v1alpha1_dataplane.yaml),
-  # referenced by name. A Dataplane is referenced, never owned.
-  dataplanes:
-    - name: dp1
-    - name: dp2
-    - name: dp3
