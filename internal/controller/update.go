@@ -455,16 +455,14 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			return false, nil
 		}
 		if int(q.Spec.Members) == 1 {
-			// A single-voter quorum cannot feed a same-plane learner: the
-			// successor's only source of entries is the predecessor it
-			// would share the node with, and two peers of one quorum
-			// cannot reach each other through their node-IP peer URLs
-			// when they share that node (pod-network connection sources
-			// carry addresses no member certificate covers, while
-			// cross-plane traffic leaves the node NATed to its IP, which
-			// the certificates do cover — ADR-0036's address model). The
-			// successor lands on another plane instead — the one move
-			// ND8's in-plane snapshot cannot serve — join-first as ever.
+			// A single-voter quorum's replacement lands on ANOTHER plane:
+			// the quorum's only member and its successor must not share a
+			// failure domain for the duration of the roll — losing that
+			// plane mid-roll would take the sole voter and its replacement
+			// together, the one move ND8's in-plane snapshot cannot serve.
+			// Same-plane peers ARE reachable since their certificates
+			// carry their pod IPs (#42, ND12), so this is a placement
+			// choice, not a reachability workaround. Join-first as ever.
 			choice := pickReplacement(dps, q, p.DataPlane)
 			if choice.name == "" {
 				r.refuseSpareDataplane(ctx, q, p, choice)
@@ -474,9 +472,10 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 		}
 		if memberEndpoint(p) == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member) {
 			// The leadership must sit elsewhere before the successor is
-			// created: a same-plane learner feeds from the leader, and it
-			// cannot reach its own predecessor (see above). Retried next
-			// pass.
+			// created: the flip at the end of this replacement removes the
+			// predecessor's raft seat, and the successor's catch-up is
+			// smoother fed by a member the roll is not retiring. Retried
+			// next pass.
 			return false, nil
 		}
 		return r.createSuccessor(ctx, q, p.DataPlane, p.Zone, p, placements)
@@ -488,13 +487,13 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 }
 
 // moveLeadershipOff transfers the raft leadership off the member about to
-// be replaced (#42, ND8 — worked example A: "leadership moved first"). A
-// same-plane successor's entries come from the leader, and two peers of
-// one quorum sharing a node cannot reach each other through their
-// node-IP peer URLs (pod-network connection sources carry addresses no
-// member certificate covers, while cross-plane traffic leaves the node
-// NATed to its IP, which the certificates do cover), so a successor whose
-// predecessor leads can never catch up. The transfer must reach the
+// be replaced (#42, ND8 — worked example A: "leadership moved first"), so
+// the successor's catch-up is fed by a member the roll is not retiring:
+// the flip at the end of the replacement removes the predecessor's raft
+// seat, and a quorum led by the member losing it serves the catch-up
+// poorly. (Same-plane peers reach each other since their certificates
+// carry their pod IPs, #42 ND12; the transfer predates that and stays.)
+// The transfer must reach the
 // leader's endpoint; clientv3 balances RPCs across the client's
 // endpoints, so a follower answering "not leader" is retried, not
 // failed. Reports whether the leadership is off the member (a quorum
@@ -607,11 +606,11 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 		// entry is progress, not failure.
 		m := memberByName(ml.Members, p.Member)
 		if m == nil || m.IsLearner {
-			// A learner feeds from the leader, and a same-plane successor
-			// cannot reach its own predecessor: if the predecessor leads,
-			// move the leadership so the learner can catch up (observed
-			// live: the leader's own successor starved for its whole gate
-			// budget).
+			// If the predecessor leads, move the leadership so the learner
+			// catches up from a member the roll is not retiring (observed
+			// live, before the pod-IP SANs of ND12: a leader's own successor
+			// starved for its whole gate budget while same-plane peers could
+			// not reach each other at all).
 			if memberIsLeader(ctx, cli, ml, pred.Name) && !r.moveLeadershipOff(ctx, q, cli, pred.Name) {
 				return false, nil
 			}

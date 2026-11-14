@@ -408,6 +408,20 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MaxLength=45
 	NodeIP string `json:"nodeIP,omitempty"`
 
+	// podIP is the IP of the member's own pod (status.podIP), in IPv4 or
+	// IPv6 textual form. Two members of one quorum on one data plane peer
+	// pod-to-pod, so the connection source is the dialer's pod IP: the
+	// control operator names it in the member's serving certificate
+	// alongside the node IP (#42, ND12). Unlike nodeName and nodeIP it is
+	// NOT retained while the pod is gone — a pod IP belongs to one pod
+	// only — so it is empty whenever no pod is scheduled. It must not be
+	// empty and must be at most 45 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
+	PodIP string `json:"podIP,omitempty"`
+
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.
 	//

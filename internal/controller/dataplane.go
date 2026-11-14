@@ -51,7 +51,10 @@ import (
 // NodeName and NodeIP are the ADOPTED node and address (the Member's spec),
 // empty until adoption. ObservedNodeName and ObservedNodeIP are where the pod
 // runs now (the Member's status); they differ from the adopted pair when the
-// member moved. ClientNodePort and PeerNodePort are read back from the
+// member moved. ObservedPodIP is the pod's own IP: two members of one quorum
+// on one plane peer pod-to-pod, so the serving certificate must carry it
+// alongside the node IP (#42, ND12) — it is empty while no pod is scheduled.
+// ClientNodePort and PeerNodePort are read back from the
 // Member's status: the plane's API server assigns them to the member's
 // Service, and they are the ports in its advertised URLs (ADR-0030); both are
 // zero until the member operator has created that Service.
@@ -65,6 +68,7 @@ type memberPlacement struct {
 
 	ObservedNodeName string
 	ObservedNodeIP   string
+	ObservedPodIP    string
 
 	ClientNodePort int32
 	PeerNodePort   int32
@@ -115,9 +119,12 @@ func activePlacements(placements []memberPlacement) []memberPlacement {
 }
 
 // observed reports whether the member pod has been scheduled and the Service
-// has published both NodePorts: everything adoption needs.
+// has published both NodePorts: everything adoption needs. The pod's own IP
+// is part of that (#42, ND12): the serving certificate must name it before
+// the member adopts, or a same-plane peer rejects its pod-to-pod connections
+// from the first dial.
 func (p memberPlacement) observed() bool {
-	return p.ObservedNodeIP != "" && p.ClientNodePort != 0 && p.PeerNodePort != 0
+	return p.ObservedNodeIP != "" && p.ObservedPodIP != "" && p.ClientNodePort != 0 && p.PeerNodePort != 0
 }
 
 // moved reports an adopted member whose pod now runs at a different node IP
@@ -638,7 +645,7 @@ func placementOf(entry etcdclusterv1alpha1.PlacementMember, m *memberv1alpha1.Me
 	return memberPlacement{
 		Quorum: m.Namespace, Member: entry.Member, DataPlane: entry.Name, Zone: m.Spec.Zone,
 		NodeName: m.Spec.Advertisement.NodeName, NodeIP: m.Spec.Advertisement.Address,
-		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP,
+		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP, ObservedPodIP: m.Status.PodIP,
 		ClientNodePort: m.Status.ClientNodePort, PeerNodePort: m.Status.PeerNodePort,
 		Exists: true, Bootstrapped: len(m.Spec.InitialCluster) > 0, State: m.Spec.InitialClusterState,
 		PVCBacked: len(m.Spec.VolumeClaimTemplates) > 0,

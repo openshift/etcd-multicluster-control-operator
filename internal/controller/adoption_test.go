@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -202,6 +203,9 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 	setStatus := func(pl, nodeName, addr string) {
 		m := member(pl)
 		m.Status.NodeName, m.Status.NodeIP = nodeName, addr
+		// The scheduled pod's own IP (#42, ND12): same last octet as the
+		// node IP, on the pod network.
+		m.Status.PodIP = "10.244.0." + addr[strings.LastIndexByte(addr, '.')+1:]
 		m.Status.ClientNodePort, m.Status.PeerNodePort = 30001, peerPort
 		Expect(remote["eqo-"+pl].Update(ctx, m)).To(Succeed())
 	}

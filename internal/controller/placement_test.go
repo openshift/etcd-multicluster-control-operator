@@ -40,15 +40,17 @@ func testNode(name string, ready corev1.ConditionStatus, unschedulable bool) cor
 
 var _ = Describe("member placement and adoption (ADR-0036)", func() {
 	const (
-		ipOld, ipNew = "10.8.8.1", "10.8.8.2"
-		plane        = "placement-plane"
-		nodeA        = "placement-node-a"
-		nodeB        = "placement-node-b"
+		ipOld, ipNew   = "10.8.8.1", "10.8.8.2"
+		podOld, podNew = "10.244.8.1", "10.244.8.2"
+		plane          = "placement-plane"
+		nodeA          = "placement-node-a"
+		nodeB          = "placement-node-b"
 	)
 	adopted := func(pvc bool) memberPlacement {
 		return memberPlacement{
 			Quorum: "q", DataPlane: plane, NodeName: nodeA, NodeIP: ipOld, PeerNodePort: 30002, ClientNodePort: 30001,
-			ObservedNodeName: nodeA, ObservedNodeIP: ipOld, Exists: true, Bootstrapped: true, PVCBacked: pvc,
+			ObservedNodeName: nodeA, ObservedNodeIP: ipOld, ObservedPodIP: podOld,
+			Exists: true, Bootstrapped: true, PVCBacked: pvc,
 		}
 	}
 
@@ -60,6 +62,8 @@ var _ = Describe("member placement and adoption (ADR-0036)", func() {
 		Expect(p.targetIP()).To(BeEmpty())
 
 		p.ObservedNodeName, p.ObservedNodeIP = nodeA, ipOld
+		Expect(p.observed()).To(BeFalse(), "a scheduled pod that has not reported its own IP is not adoptable yet (#42, ND12)")
+		p.ObservedPodIP = podOld
 		Expect(p.observed()).To(BeTrue())
 		Expect(p.targetIP()).To(Equal(ipOld), "the certificate is issued for the observed IP before it is adopted")
 		Expect(p.targetNode()).To(Equal(nodeA))
@@ -70,7 +74,7 @@ var _ = Describe("member placement and adoption (ADR-0036)", func() {
 	})
 
 	It("is not observed until the Service has published both NodePorts", func() {
-		p := memberPlacement{ObservedNodeIP: ipOld, PeerNodePort: 30002}
+		p := memberPlacement{ObservedNodeIP: ipOld, ObservedPodIP: podOld, PeerNodePort: 30002}
 		Expect(p.observed()).To(BeFalse())
 	})
 

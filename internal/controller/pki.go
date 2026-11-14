@@ -22,6 +22,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,8 +43,8 @@ import (
 //	Issuer     <q>-selfsigned   (selfSigned: {})
 //	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
 //	Issuer     <q>-issuer        (CA backed by <q>-ca-tls)
-//	Certificate <q>-<dp>          (member serving cert, node-IP and VIP
-//	                              SANs, server auth + client auth, secret <q>-<dp>-tls)
+//	Certificate <q>-<dp>          (member serving cert, node-IP, pod-IP and
+//	                              VIP SANs, server auth + client auth, secret <q>-<dp>-tls)
 //	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
 //
 // issuerKind is the cert-manager IssuerRef kind every per-quorum issuer
@@ -86,12 +87,16 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	}
 
 	// One serving certificate per member: SANs cover the member's node IP
-	// (peers and clients connect there — ADR-0013), the node name, and
-	// the quorum VIP (clients reaching a member through the endpoint —
-	// ADR-0010/0022). A single cert serves both listeners and the peer
-	// client-auth role. For provider aws-nlb the VIP is the operator-
-	// resolved fleet NLB DNS name, published in status.endpoint before
-	// PKI runs (ADR-0031); spec.endpoint.host carries nothing then.
+	// (peers and clients connect there — ADR-0013), the node name, the
+	// quorum VIP (clients reaching a member through the endpoint —
+	// ADR-0010/0022), and the member's own pod IP (#42, ND12): two
+	// members of one quorum on one plane peer pod-to-pod, so the peer
+	// connection's source is the dialer's pod IP and etcd's peer
+	// client-cert verification rejects an address no SAN names. A single
+	// cert serves both listeners and the peer client-auth role. For
+	// provider aws-nlb the VIP is the operator-resolved fleet NLB DNS
+	// name, published in status.endpoint before PKI runs (ADR-0031);
+	// spec.endpoint.host carries nothing then.
 	vipSANs := endpointSANs(q.Spec.Endpoint)
 	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
 		vipSANs = urlSANs(q.Status.Endpoint)
@@ -101,14 +106,19 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		// The node SANs follow the member's TARGET address (ADR-0036): the
 		// observed node of a member awaiting adoption, or the new node of one
 		// that moved, so the certificate is re-issued before the address is
-		// adopted. A member not scheduled yet gets the VIP SANs alone — the pod
-		// mounts the Secret from the start, so it must exist.
+		// adopted. The pod-IP SAN follows the live pod the same way: a member
+		// not scheduled yet gets the VIP SANs alone — the pod mounts the
+		// Secret from the start, so it must exist — and once its pod reports
+		// an IP, the same drift check re-issues for it before adoption.
 		dnsNames, ipAddresses := append([]string{}, vipSANs.dns...), append([]string{}, vipSANs.ips...)
 		if p.targetNode() != "" {
 			dnsNames = append([]string{p.targetNode()}, dnsNames...)
 		}
 		if p.targetIP() != "" {
 			ipAddresses = append([]string{p.targetIP()}, ipAddresses...)
+		}
+		if p.ObservedPodIP != "" && p.ObservedPodIP != p.targetIP() {
+			ipAddresses = append(ipAddresses, p.ObservedPodIP)
 		}
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
@@ -141,10 +151,12 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	}
 
 	// Readiness: every certificate must report Ready=True, and every member's
-	// issued certificate must actually cover the member's target IP. cert-manager
-	// keeps reporting Ready while it re-issues for a changed spec, so the issued
-	// Secret is checked directly: a stale certificate must never reach a member
-	// that is about to advertise a new address (ADR-0036).
+	// issued certificate must actually cover the member's target IP and its
+	// pod's own IP. cert-manager keeps reporting Ready while it re-issues for
+	// a changed spec, so the issued Secret is checked directly: a stale
+	// certificate must never reach a member that is about to advertise a new
+	// address (ADR-0036) or peer pod-to-pod with a same-plane sibling (#42,
+	// ND12).
 	names := []string{q.Name + "-ca", q.Name + "-client"}
 	for _, p := range placements {
 		names = append(names, p.Member)
@@ -159,7 +171,13 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		}
 	}
 	for _, p := range placements {
-		if p.targetIP() == "" {
+		var ips []string
+		for _, ip := range []string{p.targetIP(), p.ObservedPodIP} {
+			if ip != "" && !slices.Contains(ips, ip) {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
 			continue
 		}
 		var secret corev1.Secret
@@ -170,8 +188,10 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		if err != nil {
 			return false, err
 		}
-		if !certCoversIP(secret.Data["tls.crt"], p.targetIP()) {
-			return false, nil
+		for _, ip := range ips {
+			if !certCoversIP(secret.Data["tls.crt"], ip) {
+				return false, nil
+			}
 		}
 	}
 	return true, nil
