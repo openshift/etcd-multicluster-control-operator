@@ -785,6 +785,12 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 			if err := r.replaceMemberForPatch(ctx, q, remote, member, q.Spec.Image); err != nil {
 				return fmt.Errorf("replacing Member %s: %w", member, err)
 			}
+			// ND2: the successor's recreated Service has NEW NodePorts —
+			// re-adopt the peer port into the raft before the next member
+			// is rolled, while the survivors can commit the conf change.
+			if err := r.readoptSuccessorPort(ctx, q, cli, remote, member); err != nil {
+				return fmt.Errorf("re-adopting the peer port of replaced Member %s: %w", member, err)
+			}
 		}
 
 		// The gate also covers members already on the target image (#27):
@@ -893,6 +899,63 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	return nil
 }
 
+// readoptSuccessorPort re-adopts an in-place successor's new peer NodePort
+// into the raft (#42, ND2). The successor's Service is deliberately not
+// retained, so its NodePorts differ from the predecessor's, and the raft
+// membership still names the dead old port: the restarted member is then
+// reachable only through its own outbound connections, which carries the
+// quorum while not-yet-rolled members remain but partitions it once the
+// last of them is replaced (observed live: the third member's gate never
+// passed). The conf change is committed here, while the members not yet
+// rolled are up to form the majority with the moving one down —
+// ADR-0036's one-of-three rule. A single-voter quorum cannot commit it
+// with its only member down; there the readvertise phase's lag repair
+// updates the URL once the member answers.
+func (r *EtcdClusterReconciler) readoptSuccessorPort(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, member string) error {
+
+	key := client.ObjectKey{Namespace: q.Name, Name: member}
+	timeout, interval := r.gateCadence()
+	deadline := time.Now().Add(timeout)
+	var address string
+	var peerPort int32
+	for time.Now().Before(deadline) {
+		var probe memberv1alpha1.Member
+		if err := remote.Get(ctx, key, &probe); err == nil &&
+			probe.Status.PeerNodePort != 0 && probe.Spec.Advertisement.Address != "" {
+			address = probe.Spec.Advertisement.Address
+			peerPort = probe.Status.PeerNodePort
+			break
+		}
+		time.Sleep(interval)
+	}
+	if peerPort == 0 {
+		return fmt.Errorf("successor %s did not publish its peer NodePort within %s", member, timeout)
+	}
+	target := fmt.Sprintf("https://%s:%d", address, peerPort)
+
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("listing members to re-adopt %s's peer port: %w", member, err)
+	}
+	m := memberByName(ml.Members, member)
+	if m == nil {
+		return fmt.Errorf("member %s is not in the raft list; cannot re-adopt its peer port", member)
+	}
+	voters := 0
+	for _, mm := range ml.Members {
+		if !mm.IsLearner {
+			voters++
+		}
+	}
+	if voters > 1 && !slices.Contains(m.PeerURLs, target) {
+		return r.updatePeerURL(ctx, q, cli, member, m, target)
+	}
+	return nil
+}
+
 // awaitMemberGone waits for a deleted Member to disappear: its finalizer
 // must release the retained data before the successor can adopt it.
 // Bounded; past the bound the error names the finalizer.
@@ -931,6 +994,12 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 	}
 	if err := r.replaceMemberForPatch(ctx, q, remote, member, from); err != nil {
 		return fmt.Errorf("rolling Member %s back to %s: %w", member, from, err)
+	}
+	// The rolled-back member's Service was recreated too: its new peer
+	// port needs the same re-adoption (ND2), or the member restarts on a
+	// URL the rest of the quorum cannot dial.
+	if err := r.readoptSuccessorPort(ctx, q, cli, remote, member); err != nil {
+		return fmt.Errorf("re-adopting the peer port of rolled-back Member %s: %w", member, err)
 	}
 	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
 		"Member %s rolled back to %s after a failed health gate", member, from))

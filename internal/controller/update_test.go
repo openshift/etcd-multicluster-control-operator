@@ -642,6 +642,36 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(pc.retained).To(Equal([]bool{true, true}))
 		})
 
+		It("re-adopts each successor's new peer NodePort into the raft before the next member is rolled (#42, ND2)", func() {
+			// The successor's Service is recreated, so its peer NodePort
+			// differs from the predecessor's. Without the re-adoption the
+			// raft keeps naming the dead old port: the restarted member is
+			// reachable only through its own outbound connections, and the
+			// quorum partitions once the last original member is replaced.
+			newPort := func(i int) int32 { return 31000 + int32(i) }
+			settleOnPort := func(image string, port int32) func(*memberv1alpha1.Member) {
+				return func(m *memberv1alpha1.Member) {
+					settleOnImage(image)(m)
+					m.Status.PeerNodePort = port
+				}
+			}
+			for i := 1; i <= 3; i++ {
+				newPlane(i, settleOnPort(newImage, newPort(i)), liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			probe := healthyProbe(3)
+			st, _, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(Equal(newImage))
+
+			for i := 1; i <= 3; i++ {
+				Expect(probe.updates).To(ContainElement(
+					fmt.Sprintf("%d=https://%s:%d", uint64(i), ip(i), newPort(i))),
+					"the successor's new peer port must be committed before the next member is rolled")
+			}
+		})
+
 		It("gates a member already on the target image instead of skipping it (#27)", func() {
 			newPlane(1, nil, liveMember(1, newImage, true))  // already rolled, healthy
 			newPlane(2, nil, liveMember(2, newImage, false)) // already rolled, pod not ready
