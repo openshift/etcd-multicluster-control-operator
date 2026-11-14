@@ -363,7 +363,12 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 	if err := p.Client.Create(ctx, obj, opts...); err != nil {
 		return err
 	}
-	p.actions = append(p.actions, actCreate)
+	// actions records the MEMBER lifecycle: the projection's namespace
+	// and Secret copies flow through the same client and are not what
+	// the assertions mean to count.
+	if _, ok := obj.(*memberv1alpha1.Member); ok {
+		p.actions = append(p.actions, actCreate)
+	}
 	if m, ok := obj.(*memberv1alpha1.Member); ok && p.settle != nil {
 		p.settle(m)
 		if err := p.Update(ctx, m); err != nil {
@@ -571,6 +576,22 @@ var _ = Describe("in-place update engine (#42)", func() {
 	}
 
 	Context("patch roll", func() {
+		BeforeEach(func() {
+			// The roll refreshes each member's bootstrap list, which
+			// projects it — and projection copies the hub PKI Secrets to
+			// the plane.
+			names := []string{updQuorum + "-ca-tls"}
+			for i := 1; i <= 3; i++ {
+				names = append(names, member(i)+"-tls")
+			}
+			for _, name := range names {
+				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace},
+					Data: map[string][]byte{testCACertKey: []byte("ca"), testCertKey: []byte("crt"), testPrivateKeyFile: []byte("key")}}
+				Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+			}
+		})
+
 		It("replaces every member through retention and advances the applied state on success", func() {
 			for i := 1; i <= 3; i++ {
 				newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
@@ -605,6 +626,37 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
 				[]string{actPatch, actDelete, actCreate}))
 			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
+		})
+
+		It("refreshes every rolled member's bootstrap list from the live membership (#42, ND2)", func() {
+			// The members' saved lists name only themselves — the shape a
+			// member that joined alone carries; a successor restarting on
+			// retained data with that list fails etcd's member-set
+			// validation ("member count is unequal").
+			for i := 1; i <= 3; i++ {
+				m := liveMember(i, oldImage, true)
+				m.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
+					{Name: member(i), PeerURL: peerURL(i)},
+					{Name: member(i) + "-retired", PeerURL: "https://10.99.0.1:2380"},
+				}
+				newPlane(i, settleOnImage(newImage), m)
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			st, _, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(Equal(newImage))
+
+			By("every successor's bootstrap list names exactly the live voters")
+			want := []memberv1alpha1.MemberPeer{
+				{Name: member(1), PeerURL: peerURL(1)},
+				{Name: member(2), PeerURL: peerURL(2)},
+				{Name: member(3), PeerURL: peerURL(3)},
+			}
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).Spec.InitialCluster).To(ConsistOf(want),
+					"member %d's list must name the live membership, not its join-time set", i)
+			}
 		})
 
 		It("leaves the applied state unchanged when the gate can never pass, and rolls the member back (#27)", func() {
@@ -724,7 +776,8 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(got.Spec.TLS).To(Equal(m.Spec.TLS))
 			Expect(got.Spec.ClientPort).To(Equal(m.Spec.ClientPort))
 			Expect(got.Spec.PeerPort).To(Equal(m.Spec.PeerPort))
-			Expect(got.Spec.InitialCluster).To(Equal(m.Spec.InitialCluster))
+			Expect(got.Spec.InitialCluster).To(BeEmpty(),
+				"the saved join list is stale by construction (membership moves after a member joins); the roll refreshes it")
 			Expect(got.Annotations[replacedFromAnnotation]).To(Equal(string(m.UID)))
 			Expect(got.UID).NotTo(Equal(m.UID))
 		})

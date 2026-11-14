@@ -23,6 +23,7 @@ import (
 	"slices"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -970,6 +971,18 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 			}
 		}
 
+		// ND2: the successor restarts on retained data, and etcd validates
+		// the bootstrap list's member set against the membership restored
+		// from that data — a list left from the member's join time names
+		// members later replacements retired (observed live: act A4's
+		// successor crash-looped on "member count is unequal"). The list is
+		// refreshed from the live membership before the gate, for a member
+		// replaced this pass and for one already on the target image whose
+		// list never settled (an interrupted roll).
+		if err := r.refreshBootstrapList(ctx, q, cli, remote, p); err != nil {
+			return err
+		}
+
 		// The gate also covers members already on the target image (#27):
 		// appliedImage advances only after every member gated in one pass.
 		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image, &versionBaseline); err != nil {
@@ -1057,7 +1070,12 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	// advertisement, data dir, zone, claim templates, TLS and ports — and
 	// carries only the new image. The Service is deliberately not
 	// retained: a changed NodePort re-adopts through the existing
-	// ADR-0030/0036 path.
+	// ADR-0030/0036 path. The bootstrap list is deliberately NOT retained
+	// either: etcd validates the --initial-cluster member set against the
+	// membership restored from the retained WAL, and a list saved at the
+	// member's own join time names members that later replacements retired
+	// (and its own previous peer port), so the roll refreshes it from the
+	// live membership (refreshBootstrapList) before the gate opens.
 	successor := &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        member,
@@ -1068,6 +1086,7 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	}
 	successor.Spec.Image = targetImage
 	successor.Spec.RetainData = false
+	successor.Spec.InitialCluster = nil
 	if err := remote.Create(ctx, successor); err != nil {
 		return fmt.Errorf("creating successor Member %s on %s: %w", member, targetImage, err)
 	}
@@ -1197,6 +1216,58 @@ func (r *EtcdClusterReconciler) readoptSuccessorPort(ctx context.Context, q *etc
 	return nil
 }
 
+// refreshBootstrapList rewrites one rolled member's bootstrap list from
+// the live membership (#42, ND2). A member restarting on retained data
+// validates the --initial-cluster member set against the membership its
+// WAL restores, so the list must name exactly the live voters — a list
+// saved at the member's own join time names members that later
+// replacements retired, and its own entry carries a peer port that no
+// Service publishes any more (observed live: update act A4's successor
+// crash-looped on "member count is unequal" after the wipe-then-join
+// path made the stale list load-bearing). The member's own entry is
+// built from its live advertisement and Service port, the pair its own
+// bootstrap flags advertise. A member whose list already matches the
+// live membership is left alone; a member not in the quorum yet is the
+// membership phase's, not the roll's.
+func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement) error {
+
+	member := p.Member
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("listing members to refresh %s's bootstrap list: %w", member, err)
+	}
+	if memberByName(ml.Members, member) == nil {
+		return nil // not in the quorum: the membership phase owns its list
+	}
+	var qm memberv1alpha1.Member
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
+		return fmt.Errorf("reading Member %s: %w", member, err)
+	}
+	want := voterPeers(ml.Members)
+	for i := range want {
+		if want[i].Name == member && qm.Spec.Advertisement.Address != "" && qm.Status.PeerNodePort != 0 {
+			want[i].PeerURL = fmt.Sprintf("https://%s:%d", qm.Spec.Advertisement.Address, qm.Status.PeerNodePort)
+		}
+	}
+	if equality.Semantic.DeepEqual(qm.Spec.InitialCluster, want) {
+		return nil
+	}
+	state := qm.Spec.InitialClusterState
+	if state == "" {
+		state = clusterStateNew
+	}
+	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, p,
+		want, state, true, ""); err != nil {
+		return fmt.Errorf("refreshing the bootstrap list of %s: %w", member, err)
+	}
+	r.record(q, "Normal", "MemberBootstrapRefreshed", fmt.Sprintf(
+		"Member %s's bootstrap list names the live membership (%d members)", member, len(want)))
+	return nil
+}
+
 // awaitMemberGone waits for a deleted Member to disappear: its finalizer
 // must release the retained data before the successor can adopt it.
 // Bounded; past the bound the error names the finalizer.
@@ -1241,6 +1312,11 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 	// URL the rest of the quorum cannot dial.
 	if err := r.readoptSuccessorPort(ctx, q, cli, remote, member); err != nil {
 		return fmt.Errorf("re-adopting the peer port of rolled-back Member %s: %w", member, err)
+	}
+	// The rolled-back successor restarts on retained data like any other:
+	// its bootstrap list needs the same refresh (ND2).
+	if err := r.refreshBootstrapList(ctx, q, cli, remote, p); err != nil {
+		return err
 	}
 	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
 		"Member %s rolled back to %s after a failed health gate", member, from))
