@@ -104,6 +104,29 @@ type EtcdClusterReconciler struct {
 	// a fake so the roll and its gate run without a live quorum; nil
 	// builds the clientv3 client from the quorum's client Secret.
 	buildQuorumProbe func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error)
+
+	// ensureSuccessorPKI issues a replacement successor's serving
+	// certificate and reports whether it is ready to project. Tests
+	// inject a stub so the replacement roll runs without cert-manager;
+	// nil runs the PKI phase over the placements plus the successor's
+	// shell.
+	ensureSuccessorPKI func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+		placements []memberPlacement, successor memberPlacement) (bool, error)
+}
+
+// successorPKIEnsure resolves the successor-certificate hook: the
+// injected one when set, else the PKI phase over the placements plus the
+// successor's shell — the successor is not a placement entry until its
+// Member exists, so the phase must be told about it to issue the
+// certificate the projection then copies (#42, ND8).
+func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, successor memberPlacement) (bool, error) {
+
+	if r.ensureSuccessorPKI != nil {
+		return r.ensureSuccessorPKI(ctx, q, placements, successor)
+	}
+	all := append(append([]memberPlacement{}, placements...), successor)
+	return r.ensurePKI(ctx, q, all)
 }
 
 // updateProbe returns the update phase's quorum probe: the injected

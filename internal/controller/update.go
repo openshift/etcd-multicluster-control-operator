@@ -143,12 +143,32 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	mech, reason := classifyUpdate(observedOf(q, status), declaredOf(q))
 	switch mech {
 	case noUpdate:
+		// A successor left over from a roll the classifier no longer
+		// selects (a re-classified move) is aborted before the invariant
+		// below is asserted: the membership engine removes it from raft
+		// once it is no longer placed.
+		aborted, err := r.abortSuccessors(ctx, q, placements)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if aborted {
+			return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
 		// The invariant this asserts: the applied state equals the
 		// declaration (the values written here are the equal ones).
 		status.AppliedImage = q.Spec.Image
 		status.AppliedVersion = q.Spec.DeliveredVersion
 		return ctrl.Result{}, nil
 	case inPlace:
+		aborted, err := r.abortSuccessors(ctx, q, placements)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if aborted {
+			// Let the engine settle the aborted successor out of raft
+			// before any member is restarted in place.
+			return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
 		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "InPlaceRolling",
 			fmt.Sprintf("Rolling members from %s to %s in place: %s", q.Status.AppliedImage, q.Spec.Image, reason))
 		if err := r.rollInPlace(ctx, q, placements); err != nil {
@@ -163,13 +183,23 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		status.AppliedImage = q.Spec.Image
 		status.AppliedVersion = q.Spec.DeliveredVersion
 	case replace:
-		if err := r.rollReplace(ctx, q, placements); err != nil {
-			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "ReplacementFailed", err.Error())
+		done, err := r.rollReplace(ctx, q, placements, status)
+		if err != nil {
+			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
 			return ctrl.Result{}, err
 		}
-		// The replacement reports its own progress through Updating; the
-		// applied state advances only when it completes.
-		return ctrl.Result{}, nil
+		if !done {
+			// A replacement is in flight: the roll reports its own
+			// progress through Updating, one member per pass.
+			return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
+		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
+			fmt.Sprintf("All members replaced on %s", q.Spec.Image))
+		// Every member was gated this pass (the roll re-gates each member
+		// already on the target image on every pass): the applied state
+		// advances here and only here — never by fall-through.
+		status.AppliedImage = q.Spec.Image
+		status.AppliedVersion = q.Spec.DeliveredVersion
 	}
 
 	// Refresh health and versions after the roll.
@@ -184,18 +214,482 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	return ctrl.Result{}, nil
 }
 
-// rollReplace is the seam for the line-crossing update mechanic (#42):
-// a major or minor move replaces members on spare dataplanes through the
-// learner-join engine. The engine itself is tracked on work item #42;
-// this seam reports the pending replacement and mutates nothing, so the
-// quorum keeps serving on its applied image until the replacement runs.
-func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error { //nolint:unparam // the seam's error surface is fixed for the replacement engine (#42)
+// reasonSpareDataplaneRequired is the Updating=False reason of a
+// replacement whose member sits on a plane that is deleted, not Ready or
+// missing and that no eligible plane can replace (ND9): the refusal is
+// about planes — with same-plane replacement a routine version move
+// needs no spare at all.
+const reasonSpareDataplaneRequired = "SpareDataplaneRequired"
 
-	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "ReplacementPending",
-		fmt.Sprintf("Update to %s crosses a version line: %d members are replaced through spare dataplanes",
-			q.Spec.Image, len(placements)))
-	return nil
+// rollReplace is the line-crossing update mechanic (#42, ND8): each
+// member still on the old image is replaced by a successor on the SAME
+// Dataplane, in the same zone — the plane's availability is not in
+// question in a routine version move, and the snapshot transfer stays
+// inside the plane. The successor is a Member object annotated
+// successor-of (the in-flight record): it joins as a learner through the
+// membership engine, is promoted once caught up, gated, and only then
+// does the roll flip status.placement.current to name it — the engine's
+// shrink path then removes the predecessor from raft and control deletes
+// its Member so the finalizer cleans its data. One member per reconcile
+// pass, leader last, and never a second replacement while one is in
+// flight. Placement never moves: current's plane set survives the roll
+// set-wise, only the member-name suffix flips, and no rotation happens.
+//
+// done reports that every member runs the target image and was gated
+// this pass, which is the only point at which the caller may advance the
+// applied state.
+func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
+
+	cli, err := r.updateProbe(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = cli.Close() }()
+	return r.rollReplaceOn(ctx, q, cli, placements, status)
+}
+
+// rollReplaceOn is rollReplace against an explicit quorum probe, so the
+// roll and its gates run without a live etcd.
+func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
+
+	target := q.Spec.Image
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return false, fmt.Errorf("listing members: %w", err)
+	}
+	var dps etcdclusterv1alpha1.DataplaneList
+	if err := r.List(ctx, &dps); err != nil {
+		return false, fmt.Errorf("listing Dataplanes: %w", err)
+	}
+
+	// Phase 1 — gate every settled member already on the target image.
+	// The roll re-gates each of them on every pass, so the completion
+	// below can only be reached with every member gated in one pass: the
+	// applied state never advances by fall-through. The baseline is the
+	// live membership (the invariance against drift is the successor
+	// gates' name-set checks); the first gated member sets the version
+	// baseline every later gate must agree with.
+	versionBaseline := ""
+	baseline := memberIDsOf(ml.Members)
+	for _, p := range placements {
+		if p.Retiring || p.SuccessorOf != "" {
+			continue // retirees and in-flight successors are gated below
+		}
+		if m := memberByName(ml.Members, p.Member); m == nil || m.IsLearner {
+			continue // still joining; the membership engine owns it
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return false, err
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			continue // not readable this pass; the work loop decides whether that is a gap
+		}
+		if qm.Spec.Image != target {
+			continue // not yet moved; the work loop replaces it
+		}
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
+		}
+	}
+
+	// Phase 2 — drive the one replacement that may be in flight: a Member
+	// annotated successor-of whose predecessor Member still exists. At
+	// most one is ever created, so the first found is the roll's whole
+	// obligation this pass.
+	for _, p := range placements {
+		if p.Retiring {
+			continue
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return false, err
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+		}
+		predecessor := qm.Annotations[successorOfAnnotation]
+		if predecessor == "" {
+			continue
+		}
+		var pred memberv1alpha1.Member
+		err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: predecessor}, &pred)
+		switch {
+		case apierrors.IsNotFound(err):
+			continue // the predecessor is gone: the successor is settled
+		case err != nil:
+			return false, fmt.Errorf("reading predecessor Member %s: %w", predecessor, err)
+		}
+		return r.driveSuccessor(ctx, q, cli, remote, ml, p, &pred, status, versionBaseline)
+	}
+
+	// Phase 3 — start the next replacement, one member per pass, leader
+	// last, or refuse when the member's plane is a gap nothing can take.
+	return r.startNextReplacement(ctx, q, cli, dps.Items, placements)
+}
+
+// startNextReplacement walks the settled placements in roll order —
+// non-leaders in placement order, the leader last, recomputed this pass —
+// and starts the first replacement that is due: the member's successor on
+// its own plane when the plane is healthy, the selector's cross-plane
+// replacement when it is a gap, and a refusal (never an error) when the
+// gap has no plane to move to. A member already on the target image was
+// gated in phase 1 and is skipped. done reports that no member needs
+// work, which completes the roll.
+func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, dps []etcdclusterv1alpha1.Dataplane, placements []memberPlacement) (bool, error) {
+
+	target := q.Spec.Image
+	order := orderLeaderLast(settledPlacements(placements), leaderEndpoint(ctx, cli, placementEndpoints(placements)))
+	for _, p := range order {
+		if p.Retiring {
+			// A gap replacement is in flight (the selector admitted
+			// another plane for this member): wait for its retirement —
+			// the replacement itself is gated in phase 1.
+			if !planeExists(dps, p.DataPlane) {
+				continue // the plane object is gone: its member leaves with it
+			}
+			remote, err := r.dataplaneClient(ctx, p.DataPlane)
+			if err != nil {
+				return false, err
+			}
+			var qm memberv1alpha1.Member
+			err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm)
+			switch {
+			case apierrors.IsNotFound(err):
+				continue // retired and cleaned: its replacement is a settled member
+			case err != nil:
+				return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+			}
+			r.replacing(ctx, q, "waiting for member %s to leave the deleted, not-Ready or missing plane %s", p.Member, p.DataPlane)
+			return false, nil
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return false, err
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue // not projected; the projection phase owns it
+			}
+			return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+		}
+		if qm.Spec.Image == target {
+			continue // already moved and gated in phase 1
+		}
+		if planeGapped(dps, p.DataPlane) {
+			// The gap path: the selector admits another Ready plane into
+			// target and the same flow runs there. Refuse — never error —
+			// when no plane qualifies (ND9).
+			choice := pickReplacement(dps, q, p.DataPlane)
+			if choice.name == "" {
+				r.refuseSpareDataplane(ctx, q, p, choice)
+				return false, nil
+			}
+			// An eligible plane exists but the selector held the admission
+			// this pass (the evacuation hold): the next pass admits it.
+			hold := notEvacuable(q)
+			if hold == "" {
+				hold = "the replacement plane is admitted on the next pass"
+			}
+			r.replacing(ctx, q, "waiting for a replacement plane for member %s on %s: %s", p.Member, p.DataPlane, hold)
+			return false, nil
+		}
+		return r.createSuccessor(ctx, q, remote, p, placements)
+	}
+
+	// Nothing left to do: every member runs the target image and was
+	// gated in phase 1 of this very pass.
+	return true, nil
+}
+
+// refuseSpareDataplane reports the gap path's refusal (ND9): the member
+// sits on a plane that is deleted, not Ready or missing, and no eligible
+// plane can take its replacement. Updating=False with the plane, the
+// rejected candidates and the remedy; the caller requeues, never errors.
+func (r *EtcdClusterReconciler) refuseSpareDataplane(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	p memberPlacement, choice placementChoice) {
+
+	why := choice.detail
+	if why == "" {
+		why = "no ready Dataplane that is not deleting and not already hosting a member of the quorum"
+	}
+	msg := fmt.Sprintf("member %s runs on Dataplane %s, which is deleted, not Ready or missing, and no eligible plane can take its replacement: %s; create a ready Dataplane to host it",
+		p.Member, p.DataPlane, why)
+	r.record(q, "Warning", reasonSpareDataplaneRequired, msg)
+	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, reasonSpareDataplaneRequired, msg)
+}
+
+// driveSuccessor advances the one in-flight replacement. Pre-flip (the
+// successor is not in current yet) it gates the successor against the
+// overlap membership — the settled members plus the successor, the
+// predecessor still voting — and flips current to name the successor,
+// which hands the predecessor's raft removal to the engine's shrink
+// path. Post-flip it waits for that removal, re-gates the successor
+// against the exactly-spec.members membership and deletes the
+// predecessor's Member so its finalizer cleans the data.
+func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, ml *clientv3.MemberListResponse, p memberPlacement,
+	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus, versionBaseline string) (bool, error) {
+
+	target := q.Spec.Image
+	var qm memberv1alpha1.Member
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+	}
+
+	if p.SuccessorOf != "" {
+		// Pre-flip: the successor must be a promoted voter before anything
+		// moves — the membership engine grows it, so an absent or learner
+		// entry is progress, not failure.
+		m := memberByName(ml.Members, p.Member)
+		if m == nil || m.IsLearner {
+			r.replacing(ctx, q, "waiting for successor %s to join and be promoted", p.Member)
+			return false, nil
+		}
+		if qm.Spec.Image != target {
+			// The declaration moved under the roll (a re-classified move):
+			// abort the successor created for the superseded image — the
+			// engine removes it from raft once it is no longer placed —
+			// and the roll restarts toward the new target.
+			if err := remote.Delete(ctx, &qm); err != nil && !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("aborting successor Member %s: %w", p.Member, err)
+			}
+			r.record(q, "Warning", "SuccessorAborted", fmt.Sprintf(
+				"Successor %s was created for image %s but the target is now %s; restarting the replacement",
+				p.Member, qm.Spec.Image, target))
+			r.replacing(ctx, q, "aborting successor %s created for a superseded image", p.Member)
+			return false, nil
+		}
+		// The overlap baseline: the settled members (the predecessor
+		// included — it votes until the flip) plus the successor, exactly.
+		names := append(currentMemberNames(q), p.Member)
+		if !raftNamesMatch(ml.Members, names) {
+			r.replacing(ctx, q, "waiting for the membership to settle around successor %s", p.Member)
+			return false, nil
+		}
+		baseline := idsOfNames(ml.Members, names)
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
+		}
+
+		// The flip: current names the successor for that plane. This is
+		// the only write the roll ever makes to placement, and it moves no
+		// plane — the engine's shrink path removes the predecessor from
+		// raft on the next pass, and the selector then converges target
+		// to current silently (no rotation, no event).
+		flipPlacementCurrent(q, p.DataPlane, p.Member)
+		if err := r.persistStatus(ctx, q); err != nil {
+			return false, fmt.Errorf("flipping status.placement.current to %s: %w", p.Member, err)
+		}
+		status.Placement.Current = append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Current...)
+		r.record(q, "Normal", "MemberReplaced", fmt.Sprintf(
+			"Member %s replaced by %s on %s; retiring the predecessor from raft", pred.Name, p.Member, p.DataPlane))
+		r.replacing(ctx, q, "member %s replaced by %s on %s", pred.Name, p.Member, p.DataPlane)
+		return false, nil
+	}
+
+	// Post-flip: the successor is current; the predecessor must be out of
+	// raft before its data is cleaned.
+	if memberByName(ml.Members, pred.Name) != nil {
+		r.replacing(ctx, q, "waiting for predecessor %s to leave the raft member list", pred.Name)
+		return false, nil
+	}
+	names := currentMemberNames(q)
+	if !raftNamesMatch(ml.Members, names) {
+		r.replacing(ctx, q, "waiting for the membership to settle at %d members", len(names))
+		return false, nil
+	}
+	baseline := idsOfNames(ml.Members, names)
+	if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+		return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
+	}
+
+	// The predecessor is out of raft and the successor gated: delete the
+	// predecessor's Member so its finalizer cleans the data (hostPath
+	// wipe / claim delete — a replacement never retains it).
+	if err := remote.Delete(ctx, pred); err != nil && !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("deleting predecessor Member %s: %w", pred.Name, err)
+	}
+	r.record(q, "Normal", "MemberRetired", fmt.Sprintf(
+		"Predecessor %s deleted after its replacement by %s; its finalizer cleans the data", pred.Name, p.Member))
+	r.replacing(ctx, q, "predecessor %s retired, succeeded by %s", pred.Name, p.Member)
+	return false, nil
+}
+
+// createSuccessor starts the next replacement: mint the successor's name
+// (the alternate -a/-b suffix, so it coexists with its predecessor on
+// the plane), issue its serving certificate — the projection copies it,
+// and it must exist before the Member does — and project the successor
+// as a shell on the target image: same plane, same zone, same backing
+// shape, with data dir and claim names derived from the NEW member name
+// so it starts on a fresh directory (the join-time wipe clears anything
+// an earlier incarnation of the suffix left behind).
+func (r *EtcdClusterReconciler) createSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	remote client.Client, p memberPlacement, placements []memberPlacement) (bool, error) {
+
+	var members memberv1alpha1.MemberList
+	if err := remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
+		return false, fmt.Errorf("listing Members on %s: %w", p.DataPlane, err)
+	}
+	names := make([]string, 0, len(members.Items))
+	for i := range members.Items {
+		names = append(names, members.Items[i].Name)
+	}
+	successor, err := memberNameFor(q.Name, p.DataPlane, names)
+	if err != nil {
+		return false, fmt.Errorf("replacing member %s on %s: %w", p.Member, p.DataPlane, err)
+	}
+
+	shell := memberPlacement{
+		Quorum: q.Name, Member: successor, DataPlane: p.DataPlane,
+		Zone: p.Zone, SuccessorOf: p.Member,
+	}
+	ready, err := r.successorPKIEnsure(ctx, q, placements, shell)
+	if err != nil {
+		return false, err
+	}
+	if !ready {
+		r.replacing(ctx, q, "issuing the serving certificate of successor %s", successor)
+		return false, nil
+	}
+	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane},
+		shell, nil, clusterStateExisting, false, ""); err != nil {
+		return false, fmt.Errorf("projecting successor Member %s: %w", successor, err)
+	}
+	r.record(q, "Normal", "MemberReplacing", fmt.Sprintf(
+		"Member %s is replaced by %s on %s (same plane, same zone)", p.Member, successor, p.DataPlane))
+	r.replacing(ctx, q, "member %s is being replaced by %s on %s", p.Member, successor, p.DataPlane)
+	return false, nil
+}
+
+// abortSuccessors deletes the Members of in-flight successors left
+// behind by a roll the classifier no longer selects (a re-classified
+// move): the membership engine removes them from raft once they are no
+// longer placed. Reports whether anything was aborted so the caller can
+// let the quorum settle before acting further.
+func (r *EtcdClusterReconciler) abortSuccessors(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) (bool, error) {
+
+	aborted := false
+	for _, p := range placements {
+		if p.SuccessorOf == "" {
+			continue
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return aborted, err
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return aborted, fmt.Errorf("reading Member %s: %w", p.Member, err)
+		}
+		if err := remote.Delete(ctx, &qm); err != nil && !apierrors.IsNotFound(err) {
+			return aborted, fmt.Errorf("aborting successor Member %s: %w", p.Member, err)
+		}
+		r.record(q, "Warning", "SuccessorAborted", fmt.Sprintf(
+			"Successor %s deleted: the move is no longer classified as a replacement", p.Member))
+		aborted = true
+	}
+	return aborted, nil
+}
+
+// replacing reports the roll's progress: Updating=True/Replacing for as
+// long as a replacement is in flight. A replacement roll is join-first —
+// every member it adds is a learner that catches up before anything is
+// removed — so the failure tolerance never dips and a Dataplane
+// evacuation may proceed through it (notEvacuable).
+func (r *EtcdClusterReconciler) replacing(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	format string, args ...any) {
+
+	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, reasonReplacing,
+		fmt.Sprintf("Replacing members to reach %s: %s", q.Spec.Image, fmt.Sprintf(format, args...)))
+}
+
+// settledPlacements returns the placements the roll converges on: the
+// members of current and target, neither retiring nor in-flight
+// successors.
+func settledPlacements(placements []memberPlacement) []memberPlacement {
+	settled := make([]memberPlacement, 0, len(placements))
+	for _, p := range placements {
+		if !p.Retiring && p.SuccessorOf == "" {
+			settled = append(settled, p)
+		}
+	}
+	return settled
+}
+
+// currentMemberNames renders status.placement.current as its member
+// names, in order.
+func currentMemberNames(q *etcdclusterv1alpha1.EtcdCluster) []string {
+	names := make([]string, 0, len(q.Status.Placement.Current))
+	for _, pm := range q.Status.Placement.Current {
+		names = append(names, pm.Member)
+	}
+	return names
+}
+
+// flipPlacementCurrent names the successor as the plane's current
+// member: the one placement write a replacement makes, and it moves no
+// plane — the entry keeps its zone, only the member-name suffix flips.
+func flipPlacementCurrent(q *etcdclusterv1alpha1.EtcdCluster, plane, member string) {
+	for i := range q.Status.Placement.Current {
+		if q.Status.Placement.Current[i].Name == plane {
+			q.Status.Placement.Current[i].Member = member
+		}
+	}
+}
+
+// raftNamesMatch reports whether the live raft membership is exactly the
+// named members: same set, every member started. A membership that holds
+// anything else — an orphan, a missing member, an unstarted learner —
+// does not match, and the roll waits for the engine to settle it.
+func raftNamesMatch(members []*etcdserverpb.Member, names []string) bool {
+	live := make(map[string]bool, len(members))
+	for _, m := range members {
+		if m.Name == "" {
+			return false
+		}
+		live[m.Name] = true
+	}
+	if len(live) != len(names) {
+		return false
+	}
+	for _, n := range names {
+		if !live[n] {
+			return false
+		}
+	}
+	return true
+}
+
+// idsOfNames collects the live IDs of the named raft members.
+func idsOfNames(members []*etcdserverpb.Member, names []string) []uint64 {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	ids := make([]uint64, 0, len(names))
+	for _, m := range members {
+		if want[m.Name] {
+			ids = append(ids, m.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // mirrorCondition copies one condition from the live object into the
@@ -447,9 +941,12 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 // member, the quorum is healthy with a leader and an unchanged member
 // set, and the member reports the same operand version as the members
 // already rolled — the first mover sets that baseline through
-// versionBaseline. The expected version never comes from a spec field
-// (#42): an image that does not deliver what it claims cannot pass the
-// gate silently.
+// versionBaseline. baseline is also the membership the gate asserts: its
+// length is the member count the snapshot expects, so a successor's gate
+// passes the overlap membership (the settled members plus the successor,
+// #42) where an in-place gate passes the pre-roll set unchanged. The
+// expected version never comes from a spec field (#42): an image that
+// does not deliver what it claims cannot pass the gate silently.
 func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
 	baseline []uint64, targetImage string, versionBaseline *string) error {
@@ -473,7 +970,7 @@ func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1
 			continue
 		}
 		ids := memberIDsOf(ml.Members)
-		snap, err := snapshotOf(ctx, cli, int(q.Spec.Members), memberListEndpoints(ml))
+		snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
 		if err != nil {
 			time.Sleep(interval)
 			continue

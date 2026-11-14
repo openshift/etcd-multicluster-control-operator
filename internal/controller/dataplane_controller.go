@@ -377,9 +377,22 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 		return "current spec not yet reconciled"
 	}
 	for _, t := range []string{conditionScaling, conditionUpdating} {
-		if cond := meta.FindStatusCondition(c.Status.Conditions, t); cond != nil && cond.Status == metav1.ConditionTrue {
-			return strings.ToLower(t) + " in progress"
+		cond := meta.FindStatusCondition(c.Status.Conditions, t)
+		if cond == nil || cond.Status != metav1.ConditionTrue {
+			continue
 		}
+		if t == conditionUpdating && cond.Reason == reasonReplacing {
+			// A replacement roll is join-first (#42, ND8): every member it
+			// adds is a learner that catches up before anything is
+			// removed, so the failure tolerance never dips and an
+			// evacuation may proceed through it — without this carve-out
+			// a Dataplane deleted mid-roll would hold its own replacement
+			// until the roll completes and the roll would wait on the
+			// held replacement forever. An in-place roll restarts members
+			// and still holds.
+			continue
+		}
+		return strings.ToLower(t) + " in progress"
 	}
 	return ""
 }

@@ -269,6 +269,12 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 			},
 		},
 	}
+	if placement.SuccessorOf != "" {
+		// A replacement successor carries its predecessor's name from the
+		// moment it exists (#42, ND8): the annotation is the in-flight
+		// record the placement resolver derives placements from.
+		desired.Annotations = map[string]string{successorOfAnnotation: placement.SuccessorOf}
+	}
 	var existing memberv1alpha1.Member
 	err := remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 	switch {

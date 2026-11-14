@@ -466,3 +466,14 @@ func planeDeleting(dps []etcdclusterv1alpha1.Dataplane, name string) bool {
 	}
 	return false
 }
+
+// planeExists reports whether the named Dataplane object exists at all
+// (a missing plane is a gap no client can resolve).
+func planeExists(dps []etcdclusterv1alpha1.Dataplane, name string) bool {
+	for i := range dps {
+		if dps[i].Name == name {
+			return true
+		}
+	}
+	return false
+}

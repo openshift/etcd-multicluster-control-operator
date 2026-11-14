@@ -451,6 +451,11 @@ var _ = Describe("in-place update engine (#42)", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		dp.Status.Conditions = []metav1.Condition{{
+			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
+			Reason: "Ready", LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, dp)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
 		q.Status.Placement.Target = append(q.Status.Placement.Target, etcdclusterv1alpha1.PlacementMember{
 			Name: plane(i), Member: member(i),
@@ -714,25 +719,56 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(memberAt(1).UID).To(Equal(uid(1)), "no member is replaced on a fresh cluster")
 		})
 
-		It("routes a line-crossing move to the pending replacement seam", func() {
+		It("routes a line-crossing move to the replacement engine, one member per pass", func() {
 			for i := 1; i <= 3; i++ {
 				newPlane(i, nil, liveMember(i, oldImage, true))
 			}
 			persistApplied(oldImage, oldDelivered)
 			q.Spec.DeliveredVersion = minorDelivered // delivered minor: 5.0.0 -> 5.1.0
 
+			// The successor's certificate is issued (the projection copies
+			// it to the plane) and its local Secret exists to be copied.
+			r.ensureSuccessorPKI = func(context.Context, *etcdclusterv1alpha1.EtcdCluster,
+				[]memberPlacement, memberPlacement) (bool, error) {
+				return true, nil
+			}
+			for _, name := range []string{updQuorum + "-ca-tls", member(1) + memberSuffixA + "-tls"} {
+				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace},
+					Data: map[string][]byte{testCACertKey: []byte("ca"), testCertKey: []byte("crt"), testPrivateKeyFile: []byte("key")}}
+				Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+			}
+
 			st, res, err := runUpdate(healthyProbe(3))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "a replacement in flight requeues")
 			Expect(st.AppliedImage).To(BeEmpty(), "the applied state advances only when a replacement completes")
+
+			By("the first member's successor exists on its own plane, a shell on the target image")
+			var successor memberv1alpha1.Member
+			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &successor)).To(Succeed())
+			Expect(successor.Spec.Image).To(Equal(newImage))
+			Expect(successor.Spec.InitialClusterState).To(Equal(clusterStateExisting))
+			Expect(successor.Spec.InitialCluster).To(BeEmpty(), "no bootstrap list until the learner joins")
+			Expect(successor.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{}), "a shell until the pod is scheduled")
+			Expect(successor.Annotations[successorOfAnnotation]).To(Equal(member(1)))
+			Expect(successor.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(updQuorum, member(1)+memberSuffixA)),
+				"the data dir derives from the NEW member name")
+
+			By("the roll stops at one member: the others are untouched, the predecessor stays")
+			Expect(memberAt(1).UID).To(Equal(uid(1)))
+			for _, i := range []int{2, 3} {
+				Expect(memberAt(i).UID).To(Equal(uid(i)))
+			}
 
 			live := liveQuorum()
 			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("ReplacementPending"))
+			Expect(cond.Reason).To(Equal(reasonReplacing))
 			Expect(live.Status.AppliedImage).To(Equal(oldImage))
-			Expect(memberAt(1).UID).To(Equal(uid(1)), "the seam mutates nothing")
+			Expect(live.Status.Placement.Target).To(Equal(q.Status.Placement.Target), "placement does not move")
 		})
 	})
 })
