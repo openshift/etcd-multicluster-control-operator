@@ -147,6 +147,11 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		}
 		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
 			fmt.Sprintf("All members updated to %s", q.Spec.Image))
+		// Every member gated in one pass: the applied state advances here
+		// and only here — a failed refresh below requeues with the roll
+		// already recorded, and the next reconcile classifies noUpdate.
+		status.AppliedImage = q.Spec.Image
+		status.AppliedVersion = q.Spec.DeliveredVersion
 	case replace:
 		if err := r.rollReplace(ctx, q, placements); err != nil {
 			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "ReplacementFailed", err.Error())

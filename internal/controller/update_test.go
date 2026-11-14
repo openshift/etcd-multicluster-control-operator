@@ -17,12 +17,28 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -233,3 +249,475 @@ func TestObservedOf(t *testing.T) {
 		t.Errorf("declaredOf() = %+v, want %+v", dec, wantDec)
 	}
 }
+
+func TestOrderLeaderLast(t *testing.T) {
+	placement := func(i int, plane string) memberPlacement {
+		return memberPlacement{Quorum: "q", DataPlane: plane, NodeIP: fmt.Sprintf("10.0.0.%d", i), ClientNodePort: 30001}
+	}
+	ps := []memberPlacement{placement(1, "dp1"), placement(2, "dp2"), placement(3, "dp3")}
+	ep := func(i int, plane string) string { return memberEndpoint(placement(i, plane)) }
+
+	tests := []struct {
+		name     string
+		leaderEp string
+		want     []string
+	}{
+		{
+			name:     "the leader rolls last",
+			leaderEp: ep(2, "dp2"),
+			want:     []string{"dp1", "dp3", "dp2"},
+		},
+		{
+			name:     "no leader found keeps the placement order",
+			leaderEp: "",
+			want:     []string{"dp1", "dp2", "dp3"},
+		},
+		{
+			name:     "the first placement leading still rolls last",
+			leaderEp: ep(1, "dp1"),
+			want:     []string{"dp2", "dp3", "dp1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, p := range orderLeaderLast(ps, tt.leaderEp) {
+				got = append(got, p.DataPlane)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("orderLeaderLast() = %v, want %v", got, tt.want)
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestNeedsReplacement(t *testing.T) {
+	if !needsReplacement("img-old", "img-new") {
+		t.Error("a member on another image needs replacement")
+	}
+	if needsReplacement("img-new", "img-new") {
+		t.Error("a member on the target image needs no replacement (it is gated, not replaced)")
+	}
+}
+
+// Write-order and member-operator simulation for the update engine's
+// envtest specs: the fake client holds the plane's objects while the
+// wrapper records the engine's write order and settles a created
+// Member's status the way the member operator would.
+const (
+	actPatch  = "patch"
+	actDelete = "delete"
+	actCreate = "create"
+
+	updPodRunning = "PodRunning"
+	updRunning    = "Running"
+)
+
+type planeClient struct {
+	client.Client
+	settle   func(*memberv1alpha1.Member)
+	actions  []string
+	retained []bool // spec.retainData of the stored object at each patch
+	created  int
+}
+
+func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if err := p.Client.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	var stored memberv1alpha1.Member
+	if err := p.Client.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err != nil {
+		return err
+	}
+	p.actions = append(p.actions, actPatch)
+	p.retained = append(p.retained, stored.Spec.RetainData)
+	return nil
+}
+
+func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := p.Client.Delete(ctx, obj, opts...); err != nil {
+		return err
+	}
+	p.actions = append(p.actions, actDelete)
+	return nil
+}
+
+func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	// A real API server assigns the UID; the fake client does not, and
+	// the successor's replaced-from annotation carries it.
+	if m, ok := obj.(*memberv1alpha1.Member); ok && m.UID == "" {
+		p.created++
+		m.UID = types.UID(fmt.Sprintf("uid-created-%d", p.created))
+	}
+	if err := p.Client.Create(ctx, obj, opts...); err != nil {
+		return err
+	}
+	p.actions = append(p.actions, actCreate)
+	if m, ok := obj.(*memberv1alpha1.Member); ok && p.settle != nil {
+		p.settle(m)
+		if err := p.Client.Update(ctx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// gateProbe answers the update engine's etcd reads: membership from a
+// fixed member set, status from fixed per-endpoint responses.
+type gateProbe struct {
+	*fakeCluster
+	statuses map[string]*clientv3.StatusResponse
+}
+
+func (g *gateProbe) Status(_ context.Context, ep string) (*clientv3.StatusResponse, error) {
+	if st, ok := g.statuses[ep]; ok {
+		return st, nil
+	}
+	return nil, fmt.Errorf("endpoint %s unreachable", ep)
+}
+
+func (g *gateProbe) Close() error { return nil }
+
+var _ = Describe("in-place update engine (#42)", func() {
+	ctx := context.Background()
+
+	const (
+		updQuorum      = "upd"
+		updClientPort  = int32(30001)
+		updPeerPort    = int32(30002)
+		oldImage       = "quay.io/openshift/origin-etcd@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		newImage       = "quay.io/openshift/origin-etcd@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		oldDelivered   = "5.0.0"
+		patchDelivered = "5.0.19"
+		minorDelivered = "5.1.0"
+		updEtcd        = "3.6.16"
+	)
+
+	plane := func(i int) string { return fmt.Sprintf("upd-dp%d", i) }
+	node := func(i int) string { return fmt.Sprintf("un%d", i) }
+	ip := func(i int) string { return fmt.Sprintf("10.11.0.%d", i) }
+	clientEp := func(i int) string { return fmt.Sprintf("https://%s:%d", ip(i), updClientPort) }
+	peerURL := func(i int) string { return fmt.Sprintf("https://%s:%d", ip(i), updPeerPort) }
+	member := func(i int) string { return memberName(updQuorum, plane(i)) }
+	uid := func(i int) types.UID { return types.UID(fmt.Sprintf("uid-dp%d", i)) }
+
+	var (
+		r      *EtcdClusterReconciler
+		events *record.FakeRecorder
+		remote map[string]client.Client
+		q      *etcdclusterv1alpha1.EtcdCluster
+	)
+
+	BeforeEach(func() {
+		remote = map[string]client.Client{}
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
+			c, ok := remote[cfg.ClusterName]
+			if !ok {
+				return nil, "", errors.New("no such plane " + cfg.ClusterName)
+			}
+			return c, "https://" + cfg.ClusterName, nil
+		}
+		events = record.NewFakeRecorder(100)
+		r = &EtcdClusterReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache, Recorder: events,
+			updateGateTimeout: 300 * time.Millisecond, updateGateInterval: 20 * time.Millisecond,
+		}
+		q = &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: updQuorum, Namespace: metav1.NamespaceDefault, UID: "upd-uid"},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
+				Members: 3, Image: newImage, EtcdVersion: updEtcd, DeliveredVersion: patchDelivered,
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local", Port: 22379},
+			},
+		}
+	})
+
+	newPlane := func(i int, settle func(*memberv1alpha1.Member), m *memberv1alpha1.Member) *planeClient {
+		dp := &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: plane(i)},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + plane(i), RoleARN: testRoleARN},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
+		q.Spec.Dataplanes = append(q.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: plane(i)})
+		builder := fake.NewClientBuilder().WithScheme(remoteScheme())
+		if m != nil {
+			builder = builder.WithObjects(m)
+		}
+		pc := &planeClient{Client: builder.Build(), settle: settle}
+		remote["eqo-"+plane(i)] = pc
+		return pc
+	}
+
+	liveMember := func(i int, image string, ready bool) *memberv1alpha1.Member {
+		m := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Namespace: updQuorum, Name: member(i), UID: uid(i)},
+			Spec: memberv1alpha1.MemberSpec{
+				QuorumName: updQuorum, MemberName: member(i), Image: image,
+				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)},
+				InitialClusterState: clusterStateNew,
+				InitialCluster:      []memberv1alpha1.MemberPeer{{Name: member(i), PeerURL: peerURL(i)}},
+				ClientPort:          2379, PeerPort: 2380,
+				DataDir: "/var/lib/kubelet/etcd-multicluster/" + updQuorum + "/" + member(i),
+				TLS:     memberv1alpha1.MemberTLS{CASecretName: updQuorum + "-ca", CertSecretName: member(i) + "-tls"},
+			},
+			Status: memberv1alpha1.MemberStatus{
+				NodeName: node(i), NodeIP: ip(i),
+				ClientNodePort: updClientPort, PeerNodePort: updPeerPort, Image: image,
+			},
+		}
+		if ready {
+			m.Status.Conditions = []metav1.Condition{{
+				Type: updPodRunning, Status: metav1.ConditionTrue, Reason: updRunning, LastTransitionTime: metav1.Now(),
+			}}
+		}
+		return m
+	}
+
+	// settleOnImage simulates the member operator bringing a created
+	// Member up — reporting the given image, whatever its spec says.
+	settleOnImage := func(image string) func(*memberv1alpha1.Member) {
+		return func(m *memberv1alpha1.Member) {
+			m.Status.Image = image
+			m.Status.NodeName = m.Spec.Advertisement.NodeName
+			m.Status.NodeIP = m.Spec.Advertisement.Address
+			m.Status.ClientNodePort, m.Status.PeerNodePort = updClientPort, updPeerPort
+			m.Status.Conditions = []metav1.Condition{{
+				Type: updPodRunning, Status: metav1.ConditionTrue, Reason: updRunning, LastTransitionTime: metav1.Now(),
+			}}
+		}
+	}
+
+	// healthyProbe answers a three-voter quorum: every member answers on
+	// its client URL with the operand version and the given leader.
+	healthyProbe := func(leader int) *gateProbe {
+		g := &gateProbe{fakeCluster: &fakeCluster{}, statuses: map[string]*clientv3.StatusResponse{}}
+		for i := 1; i <= 3; i++ {
+			m := voter(uint64(i), member(i), peerURL(i))
+			m.ClientURLs = []string{clientEp(i)}
+			g.members = append(g.members, m)
+			g.statuses[clientEp(i)] = &clientv3.StatusResponse{Version: updEtcd, Leader: uint64(leader)}
+		}
+		return g
+	}
+
+	persistApplied := func(image, delivered string) {
+		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		if image != "" {
+			q.Status.AppliedImage = image
+			q.Status.AppliedVersion = delivered
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		}
+	}
+
+	buildStatus := func() *etcdclusterv1alpha1.EtcdClusterStatus {
+		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
+		for i := 1; i <= 3; i++ {
+			st.MemberStatuses = append(st.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
+				Name: member(i), DataPlane: plane(i), ClientEndpoint: clientEp(i), ServerVersion: updEtcd,
+			})
+			st.Endpoints = append(st.Endpoints, clientEp(i))
+		}
+		return st
+	}
+
+	runUpdate := func(probe *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
+		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+			return probe, nil
+		}
+		ps, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		st := buildStatus()
+		res, err := r.reconcileUpdate(ctx, q, ps, st)
+		return st, res, err
+	}
+
+	liveQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+		return &live
+	}
+
+	memberAt := func(i int) *memberv1alpha1.Member {
+		var m memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(i)].Get(ctx, client.ObjectKey{Namespace: updQuorum, Name: member(i)}, &m)).To(Succeed())
+		return &m
+	}
+
+	Context("patch roll", func() {
+		It("replaces every member through retention and advances the applied state on success", func() {
+			for i := 1; i <= 3; i++ {
+				newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			st, _, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(st.AppliedVersion).To(Equal(patchDelivered))
+
+			live := liveQuorum()
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("Completed"))
+			Expect(live.Status.AppliedImage).To(Equal(oldImage), "the caller persists the status; the phase only builds it")
+
+			for i := 1; i <= 3; i++ {
+				m := memberAt(i)
+				Expect(m.Spec.Image).To(Equal(newImage))
+				Expect(m.Spec.RetainData).To(BeFalse())
+				Expect(m.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)}))
+				Expect(m.Annotations[replacedFromAnnotation]).To(Equal(string(uid(i))))
+			}
+			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
+				[]string{actPatch, actDelete, actCreate}))
+			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
+		})
+
+		It("leaves the applied state unchanged when the gate can never pass, and rolls the member back (#27)", func() {
+			// The plane keeps reporting the old image: the successor never
+			// comes up on the target, so the gate can never pass.
+			for i := 1; i <= 3; i++ {
+				newPlane(i, settleOnImage(oldImage), liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			_, _, err := runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+
+			live := liveQuorum()
+			Expect(live.Status.AppliedImage).To(Equal(oldImage), "#27: the applied image must not advance past a failed gate")
+			Expect(live.Status.AppliedVersion).To(Equal(oldDelivered))
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("HealthGateFailed"))
+			Expect(cond.Message).To(ContainSubstring(member(1)))
+
+			By("the member is rolled back to the applied image through the same retention path")
+			m := memberAt(1)
+			Expect(m.Spec.Image).To(Equal(oldImage))
+			Expect(m.Spec.RetainData).To(BeFalse())
+			Expect(m.Annotations[replacedFromAnnotation]).NotTo(BeEmpty())
+
+			By("the roll stops: the remaining members are untouched")
+			for _, i := range []int{2, 3} {
+				untouched := memberAt(i)
+				Expect(untouched.UID).To(Equal(uid(i)))
+				Expect(untouched.Spec.Image).To(Equal(oldImage))
+			}
+
+			By("the retention latch lands before the delete, forward and rollback alike")
+			pc := remote["eqo-"+plane(1)].(*planeClient)
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate, actPatch, actDelete, actCreate}))
+			Expect(pc.retained).To(Equal([]bool{true, true}))
+		})
+
+		It("gates a member already on the target image instead of skipping it (#27)", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))  // already rolled, healthy
+			newPlane(2, nil, liveMember(2, newImage, false)) // already rolled, pod not ready
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			_, _, err := runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(member(2)))
+
+			live := liveQuorum()
+			Expect(live.Status.AppliedImage).To(Equal(oldImage), "a member that never gated holds the applied state back")
+
+			By("member 3 was never reached: the roll stopped at the ungated member 2")
+			Expect(memberAt(3).UID).To(Equal(uid(3)))
+			Expect(memberAt(3).Spec.Image).To(Equal(oldImage))
+
+			By("member 2 is rolled back to the applied image")
+			Expect(memberAt(2).Spec.Image).To(Equal(oldImage))
+		})
+	})
+
+	Context("replaceMemberForPatch", func() {
+		It("creates a successor of the same identity on the target image", func() {
+			m := liveMember(1, oldImage, true)
+			m.Spec.Zone = "us-east-2a"
+			m.Spec.DataDir = ""
+			m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{{
+				Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{},
+			}}
+			pc := newPlane(1, nil, m)
+
+			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage)).To(Succeed())
+
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
+			Expect(pc.retained).To(Equal([]bool{true}))
+
+			got := memberAt(1)
+			Expect(got.Spec.Image).To(Equal(newImage))
+			Expect(got.Spec.RetainData).To(BeFalse())
+			Expect(got.Spec.Zone).To(Equal("us-east-2a"))
+			Expect(got.Spec.DataDir).To(BeEmpty())
+			Expect(got.Spec.VolumeClaimTemplates).To(Equal(m.Spec.VolumeClaimTemplates))
+			Expect(got.Spec.Advertisement).To(Equal(m.Spec.Advertisement))
+			Expect(got.Spec.TLS).To(Equal(m.Spec.TLS))
+			Expect(got.Spec.ClientPort).To(Equal(m.Spec.ClientPort))
+			Expect(got.Spec.PeerPort).To(Equal(m.Spec.PeerPort))
+			Expect(got.Spec.InitialCluster).To(Equal(m.Spec.InitialCluster))
+			Expect(got.Annotations[replacedFromAnnotation]).To(Equal(string(m.UID)))
+			Expect(got.UID).NotTo(Equal(m.UID))
+		})
+	})
+
+	Context("classification routing", func() {
+		It("records what the projection delivered on a fresh cluster, without classifying", func() {
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, newImage, true))
+			}
+			persistApplied("", "") // fresh: no applied state
+			// Classifying this pair would demand a replacement (the
+			// delivered rung crosses a line); the fresh short circuit must
+			// never consult the classifier.
+			q.Spec.DeliveredVersion = minorDelivered
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(st.AppliedVersion).To(Equal(minorDelivered))
+
+			live := liveQuorum()
+			Expect(meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)).To(BeNil(),
+				"the fresh short circuit must not report an update")
+			Expect(memberAt(1).UID).To(Equal(uid(1)), "no member is replaced on a fresh cluster")
+		})
+
+		It("routes a line-crossing move to the pending replacement seam", func() {
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+			q.Spec.DeliveredVersion = minorDelivered // delivered minor: 5.0.0 -> 5.1.0
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(st.AppliedImage).To(BeEmpty(), "the applied state advances only when a replacement completes")
+
+			live := liveQuorum()
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal("ReplacementPending"))
+			Expect(live.Status.AppliedImage).To(Equal(oldImage))
+			Expect(memberAt(1).UID).To(Equal(uid(1)), "the seam mutates nothing")
+		})
+	})
+})
