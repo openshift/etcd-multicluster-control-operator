@@ -54,11 +54,15 @@ const (
 )
 
 // DataplaneReconciler keeps a Dataplane's status current and, once the
-// Dataplane is deleted, drains it: every EtcdCluster placed on it is
-// moved to a spare Dataplane by swapping the name in spec.dataplanes —
-// the EtcdCluster controller then runs the ADR-0021 add-then-remove
-// replacement — and the finalizer is released only when nothing is left
-// on the plane (ADR-0027).
+// Dataplane is deleted, drains it. Deleting a Dataplane now means "the
+// clusters placed on it re-select": each EtcdCluster's controller sees
+// the plane as a gap in its current placement, admits a replacement
+// into status.placement.target, and its membership engine runs the
+// ADR-0021 add-then-remove replacement. This reconciler writes no
+// cluster spec — a controller must not write the spec of a resource it
+// does not reconcile (#42, ND3') — it only reports each cluster's
+// progress and holds the finalizer until nothing is left on the plane
+// (ADR-0027).
 type DataplaneReconciler struct {
 	client.Client
 	// APIReader bypasses the informer cache for kubeconfig Secret reads:
@@ -161,9 +165,14 @@ func (r *DataplaneReconciler) hydrateZones(ctx context.Context, dp *etcdclusterv
 	}
 }
 
-// evacuate drains a deleted Dataplane: swap it out of every cluster that
-// places a member on it, then wait for the replacement members to join and
-// the retired projections to disappear before releasing the finalizer.
+// evacuate drains a deleted Dataplane. It swaps nothing: the clusters
+// placed on the plane re-select on their own reconciles — the member is
+// removed from raft and its projection deleted by the EtcdCluster
+// controller's membership engine once its replacement has joined — and
+// the finalizer is released only when no cluster places a member on the
+// plane any more and the projections are gone. A cluster that cannot
+// re-select (no eligible plane, or none with a compatible zone) blocks
+// the drain with a named reason: blocking is safe, guessing is not.
 func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane,
 	all []etcdclusterv1alpha1.EtcdCluster, placed []etcdclusterv1alpha1.EtcdCluster) (ctrl.Result, error) {
 
@@ -213,7 +222,11 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 			waiting = append(waiting, fmt.Sprintf("%s (%s)", key, why))
 			continue
 		}
-		choice := pickSpare(dps.Items, c, dp.Name)
+		if spare := reselectedTo(c, dp.Name); spare != "" {
+			waiting = append(waiting, fmt.Sprintf("%s (replacement onto %s in progress)", key, spare))
+			continue
+		}
+		choice := pickReplacement(dps.Items, c, dp.Name)
 		if choice.name == "" {
 			if choice.reason == reasonNoZoneCompatibleSpare {
 				zoneBlocked = append(zoneBlocked, fmt.Sprintf("%s: %s", key, choice.detail))
@@ -222,16 +235,9 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 			}
 			continue
 		}
-		spare := choice.name
-		if err := r.swapDataplane(ctx, c, dp.Name, spare); err != nil {
-			return ctrl.Result{}, err
-		}
-		r.event(dp, "Normal", "EvacuatingCluster",
-			fmt.Sprintf("Replacing %s with %s in EtcdCluster %s", dp.Name, spare, key))
-		r.event(c, "Normal", "DataplaneEvacuation",
-			fmt.Sprintf("Dataplane %s is being deleted; replacing it with %s", dp.Name, spare))
-		log.Info("Swapped retiring Dataplane for a spare", "etcdcluster", key, "spare", spare)
-		waiting = append(waiting, fmt.Sprintf("%s (replacement onto %s started)", key, spare))
+		// The cluster can re-select; its own controller admits the
+		// replacement on its next reconcile.
+		waiting = append(waiting, fmt.Sprintf("%s (re-selection onto %s pending)", key, choice.name))
 	}
 
 	blockedStatus, blockedReason, blockedMsg := metav1.ConditionFalse, reasonNotBlocked, "every cluster has a spare or is replacing"
@@ -260,6 +266,19 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueEvacuating}, nil
+}
+
+// reselectedTo names the plane a cluster has already re-selected to take
+// over from the retiring one: the first target plane that is neither a
+// current plane nor the retiring plane itself.
+func reselectedTo(c *etcdclusterv1alpha1.EtcdCluster, retiring string) string {
+	current := placementPlaneSet(c.Status.Placement.Current)
+	for _, t := range c.Status.Placement.Target {
+		if t.Name != retiring && !current[t.Name] {
+			return t.Name
+		}
+	}
+	return ""
 }
 
 func (r *DataplaneReconciler) setEvacuation(dp *etcdclusterv1alpha1.Dataplane,
@@ -344,23 +363,11 @@ func (r *DataplaneReconciler) projectionResidue(ctx context.Context, dp *etcdclu
 	return residue, nil
 }
 
-// swapDataplane replaces one dataplane name with another in place,
-// keeping the list order, under an optimistic lock so a concurrent edit
-// is never clobbered.
-func (r *DataplaneReconciler) swapDataplane(ctx context.Context, c *etcdclusterv1alpha1.EtcdCluster, from, to string) error {
-	orig := c.DeepCopy()
-	for i := range c.Spec.Dataplanes {
-		if c.Spec.Dataplanes[i].Name == from {
-			c.Spec.Dataplanes[i].Name = to
-		}
-	}
-	return r.Patch(ctx, c, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
-}
-
 // notEvacuable says why a cluster may not take another membership change
-// now, or "" when it may. A swap is only safe from a settled, healthy
-// quorum that has already acted on its current spec — otherwise a second
-// replacement could land on top of an unfinished first and cost quorum.
+// now, or "" when it may. A replacement is only safe from a settled,
+// healthy quorum that has already acted on its current spec - otherwise
+// a second replacement could land on top of an unfinished first and
+// cost quorum.
 func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	healthy := meta.FindStatusCondition(c.Status.Conditions, conditionQuorumHealthy)
 	if healthy == nil || healthy.Status != metav1.ConditionTrue {
@@ -377,99 +384,6 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	return ""
 }
 
-// reasonNotBlocked is the EvacuationBlocked condition's healthy value;
-// the blocking reasons (NoSpareDataplane, NoZoneCompatibleSpare) live
-// with the placement selector in placement.go.
-const reasonNotBlocked = "NotBlocked"
-
-// spareChoice is pickSpare's verdict: the chosen plane, or why none was.
-type spareChoice struct {
-	// name is the chosen spare; empty when none qualifies.
-	name string
-	// reason distinguishes the two empty outcomes: reasonNoSpare (no ready
-	// spare exists at all) and reasonNoZoneCompatibleSpare (ready spares
-	// exist but none can host the replacement member in a free zone).
-	reason string
-	// detail explains a zone-blocked outcome: the zones the cluster's
-	// surviving members hold and what each rejected spare offers.
-	detail string
-}
-
-// pickSpare chooses the Dataplane to take over from the retiring one:
-// ready, not itself being deleted and not already hosting a member of the
-// cluster; ties break on name so the choice is deterministic.
-//
-// Under failureDomain clusterZone a spare must also be able to place the
-// replacement member in a zone the surviving members do not hold (#8,
-// ADR-0036, strict): one whose status.zones offer at least one such zone.
-// The retiring member's own zone counts as free — it leaves when the
-// replacement is done. A spare with no reconciled zones is not admitted,
-// and neither is any spare while a surviving member's zone is unobserved:
-// the policy cannot be verified, and blocking is safe, guessing is not.
-// When no spare qualifies the choice is empty with the reason that tells
-// "no spare at all" from "no zone-compatible spare"; the caller leaves
-// the spec alone and holds the finalizer. Under cluster zones play no part.
-func pickSpare(dps []etcdclusterv1alpha1.Dataplane, c *etcdclusterv1alpha1.EtcdCluster, retiring string) spareChoice {
-	inCluster := map[string]bool{}
-	for _, d := range c.Spec.Dataplanes {
-		inCluster[d.Name] = true
-	}
-	var ready []*etcdclusterv1alpha1.Dataplane
-	for i := range dps {
-		d := &dps[i]
-		if d.Name == retiring || inCluster[d.Name] || !d.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if cond := meta.FindStatusCondition(d.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady); cond == nil ||
-			cond.Status != metav1.ConditionTrue {
-			continue
-		}
-		ready = append(ready, d)
-	}
-	if len(ready) == 0 {
-		return spareChoice{reason: reasonNoSpare}
-	}
-	slices.SortFunc(ready, func(a, b *etcdclusterv1alpha1.Dataplane) int { return strings.Compare(a.Name, b.Name) })
-	if c.Spec.FailureDomainPolicy() != etcdclusterv1alpha1.FailureDomainClusterZone {
-		return spareChoice{name: ready[0].Name}
-	}
-
-	occupied := map[string]bool{}
-	var unobserved []string
-	for _, m := range c.Status.MemberStatuses {
-		if m.DataPlane == retiring {
-			continue
-		}
-		if m.Zone == "" {
-			unobserved = append(unobserved, m.Name)
-			continue
-		}
-		occupied[m.Zone] = true
-	}
-	if len(unobserved) > 0 {
-		return spareChoice{reason: reasonNoZoneCompatibleSpare,
-			detail: fmt.Sprintf("the zone of surviving member(s) %s has not been observed, so a spare's zone cannot be checked",
-				strings.Join(unobserved, ", "))}
-	}
-	var rejected []string
-	for _, d := range ready {
-		offered := zoneNames(d.Status.Zones)
-		for _, z := range offered {
-			if !occupied[z] {
-				return spareChoice{name: d.Name}
-			}
-		}
-		if len(offered) == 0 {
-			rejected = append(rejected, d.Name+" (no reconciled zones)")
-		} else {
-			rejected = append(rejected, fmt.Sprintf("%s (%s)", d.Name, strings.Join(offered, ",")))
-		}
-	}
-	return spareChoice{reason: reasonNoZoneCompatibleSpare,
-		detail: fmt.Sprintf("the cluster's other members occupy zones [%s]; rejected spares: %s",
-			strings.Join(sortedKeys(occupied), " "), strings.Join(rejected, ", "))}
-}
-
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }
 
 func clusterKeys(cs []etcdclusterv1alpha1.EtcdCluster) []string {
@@ -481,15 +395,16 @@ func clusterKeys(cs []etcdclusterv1alpha1.EtcdCluster) []string {
 	return keys
 }
 
-// clustersPlacedOn returns the clusters whose spec lists the Dataplane.
+// clustersPlacedOn returns the clusters with a member placed on the
+// Dataplane: its name appears in status.placement.current (the member
+// runs there) or target (a replacement is converging there). A member
+// leaves current only after it is out of the raft member list and its
+// projection is gone, so an empty result means the plane is drained.
 func clustersPlacedOn(all []etcdclusterv1alpha1.EtcdCluster, name string) []etcdclusterv1alpha1.EtcdCluster {
 	var placed []etcdclusterv1alpha1.EtcdCluster
 	for _, c := range all {
-		for _, d := range c.Spec.Dataplanes {
-			if d.Name == name {
-				placed = append(placed, c)
-				break
-			}
+		if placementPlanes(&c)[name] {
+			placed = append(placed, c)
 		}
 	}
 	return placed
