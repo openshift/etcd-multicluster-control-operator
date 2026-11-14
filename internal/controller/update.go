@@ -352,6 +352,20 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		if predecessor == "" {
 			continue
 		}
+		if p.SuccessorOf == "" && qm.Spec.Image != target {
+			// A settled member can still carry the record of a
+			// replacement that FINISHED — the record is cleared on
+			// completion, but a roll interrupted before that leaves it
+			// behind. The -a/-b name alternation then makes the named
+			// predecessor exist again as the NEXT roll's in-flight
+			// successor, and driving the stale claim waits for that
+			// successor to leave the raft it just joined — forever
+			// (observed live: update act A6 stalled exactly so). A
+			// settled member this roll is converging runs the target
+			// image; one on an older image finished an earlier roll and
+			// its record is spent.
+			continue
+		}
 		// The predecessor runs on the successor's plane (ND8) or, for a
 		// single-voter quorum's cross-plane replacement, on its own
 		// current plane (planeOfMember): read it wherever it is, and
@@ -687,6 +701,18 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 	// wipe / claim delete — a replacement never retains it).
 	if err := predRemote.Delete(ctx, pred); err != nil && !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("deleting predecessor Member %s: %w", pred.Name, err)
+	}
+	// The in-flight record is spent: clear it, or a LATER roll that
+	// re-creates the name it points at (the -a/-b alternation makes that
+	// the common case) mistakes this settled member for an in-flight
+	// successor of it and deadlocks (observed live: update act A6 — see
+	// the phase-2 guard in rollReplaceOn).
+	if _, ok := qm.Annotations[successorOfAnnotation]; ok {
+		base := qm.DeepCopy()
+		delete(qm.Annotations, successorOfAnnotation)
+		if err := remote.Patch(ctx, &qm, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("clearing the spent successor-of record of %s: %w", p.Member, err)
+		}
 	}
 	r.record(q, "Normal", "MemberRetired", fmt.Sprintf(
 		"Predecessor %s deleted after its replacement by %s; its finalizer cleans the data", pred.Name, p.Member))

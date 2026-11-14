@@ -466,6 +466,10 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(succ(1)), "the predecessor's Member is deleted so its finalizer cleans the data")
 		Expect(eventLog()).To(ContainSubstring("MemberRetired"))
+		var settled memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(1)}, &settled)).To(Succeed())
+		Expect(settled.Annotations).NotTo(HaveKey(successorOfAnnotation),
+			"the in-flight record is spent once the replacement completes: a later roll re-creates the name it pointed at")
 		Expect(liveQuorum().Status.AppliedImage).To(Equal(repOldImage), "the roll is not done yet")
 
 		By("passes 4-6: the second member, same shape")
@@ -744,6 +748,37 @@ var _ = Describe("replacement update engine (#42)", func() {
 		var next memberv1alpha1.Member
 		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(1)}, &next)).To(Succeed())
 		Expect(next.Annotations[successorOfAnnotation]).To(Equal(succ(1)))
+	})
+
+	It("drives the real successor when settled members carry spent successor-of records (act A6)", func() {
+		// The shape a SECOND replacement roll of a ladder finds when the
+		// first roll's records were never cleared (an interrupted
+		// completion): every settled member still claims to have replaced
+		// the very name the NEXT successor takes — the -a/-b alternation
+		// guarantees the collision. Observed live: update act A6 stalled
+		// forever on "waiting for predecessor cluster1-dp1-b to leave the
+		// raft member list" — the spent record's claim, not the roll's.
+		for i := 1; i <= 3; i++ {
+			spent := rollMemberCR(pred(i), i, repOldImage, true)
+			spent.Annotations = map[string]string{successorOfAnnotation: succ(i)}
+			newRollPlane(i, true, spent)
+		}
+		current := settledCurrent()
+		persistQuorum(repOldImage, "5.0.0", current, current)
+		localSecrets(succ(1), succ(2), succ(3))
+
+		By("pass 1: the first successor is created — the spent records name members that do not exist yet")
+		_, res, err := runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
+
+		By("pass 2: the roll drives the REAL successor, not the settled member's spent record")
+		_, _, err = runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(liveQuorum().Status.Placement.Current).To(Equal([]etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: pred(3)},
+		}), "the flip happens: pred(1)'s spent claim (it 'replaced' succ(1)) must not capture the roll")
 	})
 })
 
