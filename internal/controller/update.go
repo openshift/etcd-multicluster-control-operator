@@ -38,6 +38,54 @@ const (
 	updateGateInterval = 5 * time.Second
 )
 
+// observedOf builds the observed side of the update classification from
+// the quorum's recorded state: the delivered version and image of the
+// last successful roll, and the etcd line the members actually report.
+// The operand version never comes from spec.etcdVersion — it is the
+// "from" side of the etcd dimension, and only the members can say what
+// they run (D9).
+func observedOf(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus) observed {
+	return observed{
+		Delivered: q.Status.AppliedVersion,
+		Image:     q.Status.AppliedImage,
+		Etcd:      observedEtcdVersion(status),
+	}
+}
+
+// declaredOf builds the declared side of the update classification from
+// the quorum's spec.
+func declaredOf(q *etcdclusterv1alpha1.EtcdCluster) declared {
+	return declared{
+		Delivered: q.Spec.DeliveredVersion,
+		Etcd:      q.Spec.EtcdVersion,
+		Image:     q.Spec.Image,
+	}
+}
+
+// observedEtcdVersion is the etcd version the quorum runs: the highest
+// parseable memberStatuses serverVersion, or "" when no member reports
+// one. The highest wins because a mid-update restart must re-classify
+// from the leading edge of the roll (ND5), not from a member that has
+// not moved yet; an unparseable report is skipped, never guessed from a
+// spec field.
+func observedEtcdVersion(status *etcdclusterv1alpha1.EtcdClusterStatus) string {
+	var best version.Version
+	found := false
+	for i := range status.MemberStatuses {
+		v, ok := version.Parse(status.MemberStatuses[i].ServerVersion)
+		if !ok {
+			continue
+		}
+		if !found || best.Before(v) {
+			best, found = v, true
+		}
+	}
+	if !found {
+		return ""
+	}
+	return best.String()
+}
+
 // rollUpdate moves the quorum to spec.image one member at a time,
 // leader last, with a quorum-health gate between steps (ADR-0017).
 // Membership is never mutated: the gate fails if the member list changes.
