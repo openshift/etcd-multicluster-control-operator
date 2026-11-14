@@ -24,10 +24,12 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
@@ -96,6 +98,98 @@ func observedEtcdVersion(status *etcdclusterv1alpha1.EtcdClusterStatus) string {
 		return ""
 	}
 	return best.String()
+}
+
+// reconcileUpdate is the controlled-update phase (#42): it classifies
+// the distance from the applied state to the declaration and runs the
+// mechanic the classification selects — inPlace rolls members through
+// data-retaining replacement, replace is the spare-plane mechanic. A
+// fresh cluster (empty appliedImage) has nothing to update: the
+// projection already runs at spec, and the first healthy pass records
+// what it delivered. status.appliedImage/appliedVersion advance only on
+// the success path of a roll, never by fall-through; a non-zero
+// requeue result is returned for the caller to hand back unchanged.
+func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
+
+	// Conditions this phase persists directly on the live object (they
+	// must be visible while a roll is in flight) are mirrored into the
+	// status under construction, so the caller's wholesale status
+	// assignment cannot drop them.
+	defer func() {
+		mirrorCondition(q, status, conditionUpdating)
+		mirrorCondition(q, status, conditionEtcdVersionMismatch)
+	}()
+
+	if q.Status.AppliedImage == "" {
+		// Fresh cluster: classifyUpdate fail-closes on an empty observed
+		// side by design, so it is never called in this state — there is
+		// nothing to update and the projection runs at spec.
+		status.AppliedImage = q.Spec.Image
+		status.AppliedVersion = q.Spec.DeliveredVersion
+		return ctrl.Result{}, nil
+	}
+
+	mech, reason := classifyUpdate(observedOf(q, status), declaredOf(q))
+	switch mech {
+	case noUpdate:
+		// The invariant this asserts: the applied state equals the
+		// declaration (the values written here are the equal ones).
+		status.AppliedImage = q.Spec.Image
+		status.AppliedVersion = q.Spec.DeliveredVersion
+		return ctrl.Result{}, nil
+	case inPlace:
+		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "InPlaceRolling",
+			fmt.Sprintf("Rolling members from %s to %s in place: %s", q.Status.AppliedImage, q.Spec.Image, reason))
+		if err := r.rollInPlace(ctx, q, placements); err != nil {
+			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
+			return ctrl.Result{}, err
+		}
+		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
+			fmt.Sprintf("All members updated to %s", q.Spec.Image))
+	case replace:
+		if err := r.rollReplace(ctx, q, placements); err != nil {
+			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "ReplacementFailed", err.Error())
+			return ctrl.Result{}, err
+		}
+		// The replacement reports its own progress through Updating; the
+		// applied state advances only when it completes.
+		return ctrl.Result{}, nil
+	}
+
+	// Refresh health and versions after the roll.
+	snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), status.Endpoints)
+	if err != nil || !snap.Healthy {
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	for i := range status.MemberStatuses {
+		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
+		status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
+	}
+	return ctrl.Result{}, nil
+}
+
+// rollReplace is the seam for the line-crossing update mechanic (#42):
+// a major or minor move replaces members on spare dataplanes through the
+// learner-join engine. The engine itself is tracked on work item #42;
+// this seam reports the pending replacement and mutates nothing, so the
+// quorum keeps serving on its applied image until the replacement runs.
+func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) error {
+
+	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "ReplacementPending",
+		fmt.Sprintf("Update to %s crosses a version line: %d members are replaced through spare dataplanes",
+			q.Spec.Image, len(placements)))
+	return nil
+}
+
+// mirrorCondition copies one condition from the live object into the
+// status under construction: conditions the update phase persists
+// directly must survive the caller's wholesale status assignment.
+func mirrorCondition(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus, t string) {
+	if c := meta.FindStatusCondition(q.Status.Conditions, t); c != nil {
+		meta.SetStatusCondition(&status.Conditions, *c)
+	}
 }
 
 // quorumProbe is the etcd surface the update engine reads: membership

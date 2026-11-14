@@ -283,33 +283,20 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	// Controlled update (ADR-0017): when the image changes, roll members
-	// one at a time — leader last — with the health gate between steps.
-	// A fresh cluster (empty appliedImage) starts directly at spec.image.
-	// appliedImage only advances after a successful roll.
-	if quorum.Status.AppliedImage != "" && quorum.Status.AppliedImage != quorum.Spec.Image {
-		from := quorum.Status.AppliedImage
-		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionTrue, "RollingUpdate",
-			fmt.Sprintf("Rolling members from %s to %s", from, quorum.Spec.Image))
-		if err := r.rollInPlace(ctx, &quorum, placements); err != nil {
-			log.Error(err, "Controlled update stopped at the health gate")
-			setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
-			return ctrl.Result{}, err
-		}
-		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "Completed",
-			fmt.Sprintf("All members updated to %s", quorum.Spec.Image))
-		// Refresh health and versions after the roll.
-		snap, err = r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
-		if err != nil || !snap.Healthy {
-			return ctrl.Result{RequeueAfter: requeueSteady}, nil
-		}
-		for i := range status.MemberStatuses {
-			status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
-			status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
-		}
+	// Controlled update (#42): classify the distance from the applied
+	// state to the declaration and run the mechanic the classification
+	// selects. A fresh cluster (empty appliedImage) starts directly at
+	// spec.image. appliedImage/appliedVersion advance only on the
+	// success path of a roll — never by fall-through.
+	res, err = r.reconcileUpdate(ctx, &quorum, placements, &status)
+	if err != nil {
+		log.Error(err, "Controlled update stopped at the health gate")
+		return res, err
+	}
+	if res.RequeueAfter > 0 {
+		return res, nil
 	}
 
-	status.AppliedImage = quorum.Spec.Image
 	quorum.Status = status
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
@@ -547,8 +534,8 @@ func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) err
 	if q.Spec.Image == "" {
 		return fmt.Errorf("spec.image is required")
 	}
-	if q.Spec.EtcdVersion == "" {
-		return fmt.Errorf("spec.etcdVersion is required")
+	if q.Spec.DeliveredVersion == "" {
+		return fmt.Errorf("spec.deliveredVersion is required")
 	}
 	// The CRD enforces this too; validating here keeps the condition
 	// meaningful for objects created before that rule existed.
