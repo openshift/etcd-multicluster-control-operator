@@ -88,7 +88,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "member not on the target image yet",
 			member:       gatedMember("img-old", ready),
 			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          baseline,
 			wantOK:       false,
 			wantObserved: "",
@@ -97,7 +97,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "pod not ready",
 			member:       gatedMember(target, metav1.ConditionFalse),
 			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          baseline,
 			wantOK:       false,
 			wantObserved: "",
@@ -106,7 +106,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "no raft entry for the member",
 			member:       gatedMember(target, ready),
 			raft:         nil,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          baseline,
 			wantOK:       false,
 			wantObserved: "",
@@ -115,7 +115,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "raft entry is a learner",
 			member:       gatedMember(target, ready),
 			raft:         &etcdserverpb.Member{ID: 9, IsLearner: true, ClientURLs: []string{ep}},
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          baseline,
 			wantOK:       false,
 			wantObserved: "",
@@ -124,7 +124,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "quorum unhealthy",
 			member:       gatedMember(target, ready),
 			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, false),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, false),
 			ids:          baseline,
 			wantOK:       false,
 			wantObserved: "",
@@ -133,7 +133,7 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "member set changed mid-roll",
 			member:       gatedMember(target, ready),
 			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          []uint64{1, 2, 3, 4},
 			wantOK:       false,
 			wantObserved: "",
@@ -142,9 +142,9 @@ func TestGateSatisfied(t *testing.T) {
 			name:            "observed version disagrees with the established baseline",
 			member:          gatedMember(target, ready),
 			raft:            raft,
-			snap:            gatedSnapshot(map[string]string{ep: "3.7.0"}, true),
+			snap:            gatedSnapshot(map[string]string{ep: updEtcdDrift}, true),
 			ids:             baseline,
-			versionBaseline: "3.6.16",
+			versionBaseline: fixtureVersion,
 			wantOK:          false,
 			wantObserved:    "",
 		},
@@ -152,20 +152,20 @@ func TestGateSatisfied(t *testing.T) {
 			name:         "first mover: no baseline yet, the observation becomes it",
 			member:       gatedMember(target, ready),
 			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:          baseline,
 			wantOK:       true,
-			wantObserved: "3.6.16",
+			wantObserved: fixtureVersion,
 		},
 		{
 			name:            "later mover matches the baseline",
 			member:          gatedMember(target, ready),
 			raft:            raft,
-			snap:            gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			snap:            gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
 			ids:             baseline,
-			versionBaseline: "3.6.16",
+			versionBaseline: fixtureVersion,
 			wantOK:          true,
-			wantObserved:    "3.6.16",
+			wantObserved:    fixtureVersion,
 		},
 	}
 	for _, tt := range tests {
@@ -199,13 +199,13 @@ func TestObservedEtcdVersion(t *testing.T) {
 		},
 		{
 			name:     "the highest parseable report wins",
-			versions: []string{"3.6.5", "3.6.16", "3.5.26"},
-			want:     "3.6.16",
+			versions: []string{updEtcdOld, fixtureVersion, updEtcdDrift},
+			want:     fixtureVersion,
 		},
 		{
 			name:     "a member already moved leads the mid-update re-classification",
-			versions: []string{"3.6.13", "3.6.16", "3.6.13"},
-			want:     "3.6.16",
+			versions: []string{updEtcdOld, fixtureVersion, updEtcdOld},
+			want:     fixtureVersion,
 		},
 	}
 	for _, tt := range tests {
@@ -226,25 +226,25 @@ func TestObservedOf(t *testing.T) {
 	q := &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: metav1.NamespaceDefault},
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-			DeliveredVersion: "5.1.0",
-			EtcdVersion:      "3.6.16",
+			DeliveredVersion: fixtureDeliveredVersion,
+			EtcdVersion:      fixtureVersion,
 			Image:            "img-new",
 		},
 	}
-	q.Status.AppliedVersion = "5.0.0"
+	q.Status.AppliedVersion = oldDelivered
 	q.Status.AppliedImage = "img-old"
 	status := &etcdclusterv1alpha1.EtcdClusterStatus{
-		MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: "3.6.16"}},
+		MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
 	}
 
 	got := observedOf(q, status)
-	want := observed{Delivered: "5.0.0", Image: "img-old", Etcd: "3.6.16"}
+	want := observed{Delivered: oldDelivered, Image: "img-old", Etcd: fixtureVersion}
 	if got != want {
 		t.Errorf("observedOf() = %+v, want %+v", got, want)
 	}
 
 	dec := declaredOf(q)
-	wantDec := declared{Delivered: "5.1.0", Etcd: "3.6.16", Image: "img-new"}
+	wantDec := declared{Delivered: fixtureDeliveredVersion, Etcd: fixtureVersion, Image: "img-new"}
 	if dec != wantDec {
 		t.Errorf("declaredOf() = %+v, want %+v", dec, wantDec)
 	}
@@ -254,7 +254,7 @@ func TestOrderLeaderLast(t *testing.T) {
 	placement := func(i int, plane string) memberPlacement {
 		return memberPlacement{Quorum: "q", DataPlane: plane, NodeIP: fmt.Sprintf("10.0.0.%d", i), ClientNodePort: 30001}
 	}
-	ps := []memberPlacement{placement(1, "dp1"), placement(2, "dp2"), placement(3, "dp3")}
+	ps := []memberPlacement{placement(1, fixtureDP1), placement(2, fixtureDP2), placement(3, fixtureDP3)}
 	ep := func(i int, plane string) string { return memberEndpoint(placement(i, plane)) }
 
 	tests := []struct {
@@ -264,18 +264,18 @@ func TestOrderLeaderLast(t *testing.T) {
 	}{
 		{
 			name:     "the leader rolls last",
-			leaderEp: ep(2, "dp2"),
-			want:     []string{"dp1", "dp3", "dp2"},
+			leaderEp: ep(2, fixtureDP2),
+			want:     []string{fixtureDP1, fixtureDP3, fixtureDP2},
 		},
 		{
 			name:     "no leader found keeps the placement order",
 			leaderEp: "",
-			want:     []string{"dp1", "dp2", "dp3"},
+			want:     []string{fixtureDP1, fixtureDP2, fixtureDP3},
 		},
 		{
 			name:     "the first placement leading still rolls last",
-			leaderEp: ep(1, "dp1"),
-			want:     []string{"dp2", "dp3", "dp1"},
+			leaderEp: ep(1, fixtureDP1),
+			want:     []string{fixtureDP2, fixtureDP3, fixtureDP1},
 		},
 	}
 	for _, tt := range tests {
@@ -314,6 +314,14 @@ const (
 
 	updPodRunning = "PodRunning"
 	updRunning    = "Running"
+
+	// Delivered rungs and operand versions the update specs move between
+	// (the healthy quorum runs fixtureVersion).
+	oldDelivered   = "5.0.0"
+	patchDelivered = "5.0.19"
+	minorDelivered = "5.1.0"
+	updEtcdOld     = "3.6.5"
+	updEtcdDrift   = "3.5.26"
 )
 
 type planeClient struct {
@@ -329,7 +337,7 @@ func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client
 		return err
 	}
 	var stored memberv1alpha1.Member
-	if err := p.Client.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err != nil {
+	if err := p.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err != nil {
 		return err
 	}
 	p.actions = append(p.actions, actPatch)
@@ -358,7 +366,7 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 	p.actions = append(p.actions, actCreate)
 	if m, ok := obj.(*memberv1alpha1.Member); ok && p.settle != nil {
 		p.settle(m)
-		if err := p.Client.Update(ctx, m); err != nil {
+		if err := p.Update(ctx, m); err != nil {
 			return err
 		}
 	}
@@ -390,10 +398,10 @@ var _ = Describe("in-place update engine (#42)", func() {
 		updPeerPort    = int32(30002)
 		oldImage       = "quay.io/openshift/origin-etcd@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 		newImage       = "quay.io/openshift/origin-etcd@sha256:2222222222222222222222222222222222222222222222222222222222222222"
-		oldDelivered   = "5.0.0"
+		oldDelivered   = oldDelivered
 		patchDelivered = "5.0.19"
-		minorDelivered = "5.1.0"
-		updEtcd        = "3.6.16"
+		minorDelivered = fixtureDeliveredVersion
+		fixtureVersion = fixtureVersion
 	)
 
 	plane := func(i int) string { return fmt.Sprintf("upd-dp%d", i) }
@@ -429,7 +437,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 		q = &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: updQuorum, Namespace: metav1.NamespaceDefault, UID: "upd-uid"},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members: 3, Image: newImage, EtcdVersion: updEtcd, DeliveredVersion: patchDelivered,
+				Members: 3, Image: newImage, EtcdVersion: fixtureVersion, DeliveredVersion: patchDelivered,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local", Port: 22379},
 			},
 		}
@@ -501,7 +509,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			m := voter(uint64(i), member(i), peerURL(i))
 			m.ClientURLs = []string{clientEp(i)}
 			g.members = append(g.members, m)
-			g.statuses[clientEp(i)] = &clientv3.StatusResponse{Version: updEtcd, Leader: uint64(leader)}
+			g.statuses[clientEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: uint64(leader)}
 		}
 		return g
 	}
@@ -520,7 +528,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		for i := 1; i <= 3; i++ {
 			st.MemberStatuses = append(st.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
-				Name: member(i), DataPlane: plane(i), ClientEndpoint: clientEp(i), ServerVersion: updEtcd,
+				Name: member(i), DataPlane: plane(i), ClientEndpoint: clientEp(i), ServerVersion: fixtureVersion,
 			})
 			st.Endpoints = append(st.Endpoints, clientEp(i))
 		}

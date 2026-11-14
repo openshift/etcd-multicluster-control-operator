@@ -180,7 +180,7 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 // this seam reports the pending replacement and mutates nothing, so the
 // quorum keeps serving on its applied image until the replacement runs.
 func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error {
+	placements []memberPlacement) error { //nolint:unparam // the seam's error surface is fixed for the replacement engine (#42)
 
 	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "ReplacementPending",
 		fmt.Sprintf("Update to %s crosses a version line: %d members are replaced through spare dataplanes",
@@ -395,7 +395,7 @@ func awaitMemberGone(ctx context.Context, remote client.Client, key client.Objec
 			return fmt.Errorf("reading Member %s during deletion: %w", member, err)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("Member %s did not disappear within %s: its data-retention finalizer may be stuck",
+			return fmt.Errorf("member %s did not disappear within %s: its data-retention finalizer may be stuck",
 				member, patchDeleteTimeout)
 		}
 		time.Sleep(patchDeleteInterval)
