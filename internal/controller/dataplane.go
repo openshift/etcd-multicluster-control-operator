@@ -739,25 +739,35 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 	// is a Member object, not a placement entry — current lists settled
 	// members and target does not move. The membership engine must still
 	// converge on it (learner add, catch up, promote), so every Member
-	// annotated successor-of in the quorum's namespace on the planes it
-	// uses joins the placements here, derived from the objects themselves
-	// rather than a new API field.
+	// annotated successor-of in the quorum's namespace joins the
+	// placements here, derived from the objects themselves rather than a
+	// new API field. Every Dataplane is scanned: a single-voter quorum's
+	// cross-plane replacement creates its successor on a plane that is in
+	// neither current nor target.
 	placed := map[string]bool{}
 	for _, p := range placements {
 		placed[p.Member] = true
 	}
-	for _, ps := range planes {
-		var members memberv1alpha1.MemberList
-		if err := ps.remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
-			return nil, fmt.Errorf("listing Members on %s: %w", ps.entry.Name, err)
+	var all etcdclusterv1alpha1.DataplaneList
+	if err := r.List(ctx, &all); err != nil {
+		return nil, fmt.Errorf("listing Dataplanes: %w", err)
+	}
+	for i := range all.Items {
+		remote, err := r.dataplaneClient(ctx, all.Items[i].Name)
+		if err != nil {
+			continue // an unreachable plane's scan is skipped, not fatal
 		}
-		for i := range members.Items {
-			m := &members.Items[i]
+		var members memberv1alpha1.MemberList
+		if err := remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
+			continue
+		}
+		for j := range members.Items {
+			m := &members.Items[j]
 			pred := m.Annotations[successorOfAnnotation]
 			if pred == "" || placed[m.Name] {
 				continue
 			}
-			p := placementOf(etcdclusterv1alpha1.PlacementMember{Name: ps.entry.Name, Member: m.Name}, m)
+			p := placementOf(etcdclusterv1alpha1.PlacementMember{Name: all.Items[i].Name, Member: m.Name}, m)
 			p.SuccessorOf = pred
 			placements = append(placements, p)
 			placed[m.Name] = true

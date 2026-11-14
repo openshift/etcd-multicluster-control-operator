@@ -351,15 +351,27 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		if predecessor == "" {
 			continue
 		}
+		// The predecessor runs on the successor's plane (ND8) or, for a
+		// single-voter quorum's cross-plane replacement, on its own
+		// current plane (planeOfMember): read it wherever it is, and
+		// delete it from there.
+		predRemote := remote
+		if plane := planeOfMember(q, predecessor); plane != "" && plane != p.DataPlane {
+			pr, err := r.dataplaneClient(ctx, plane)
+			if err != nil {
+				return false, err
+			}
+			predRemote = pr
+		}
 		var pred memberv1alpha1.Member
-		err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: predecessor}, &pred)
+		err = predRemote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: predecessor}, &pred)
 		switch {
 		case apierrors.IsNotFound(err):
 			continue // the predecessor is gone: the successor is settled
 		case err != nil:
 			return false, fmt.Errorf("reading predecessor Member %s: %w", predecessor, err)
 		}
-		return r.driveSuccessor(ctx, q, cli, remote, ml, p, &pred, status, versionBaseline)
+		return r.driveSuccessor(ctx, q, cli, remote, predRemote, ml, p, &pred, status, versionBaseline)
 	}
 
 	// Phase 3 — start the next replacement, one member per pass, leader
@@ -408,6 +420,7 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 	}
 
 	order := orderLeaderLast(settledPlacements(placements), leaderEndpoint(ctx, cli, placementEndpoints(placements)))
+	leader := leaderEndpoint(ctx, cli, placementEndpoints(placements))
 	for _, p := range order {
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
@@ -441,12 +454,104 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			r.replacing(ctx, q, "waiting for a replacement plane for member %s on %s: %s", p.Member, p.DataPlane, hold)
 			return false, nil
 		}
-		return r.createSuccessor(ctx, q, remote, p, placements)
+		if int(q.Spec.Members) == 1 {
+			// A single-voter quorum cannot feed a same-plane learner: the
+			// successor's only source of entries is the predecessor it
+			// would share the node with, and two peers of one quorum
+			// cannot reach each other through their node-IP peer URLs
+			// when they share that node (pod-network connection sources
+			// carry addresses no member certificate covers, while
+			// cross-plane traffic leaves the node NATed to its IP, which
+			// the certificates do cover — ADR-0036's address model). The
+			// successor lands on another plane instead — the one move
+			// ND8's in-plane snapshot cannot serve — join-first as ever.
+			choice := pickReplacement(dps, q, p.DataPlane)
+			if choice.name == "" {
+				r.refuseSpareDataplane(ctx, q, p, choice)
+				return false, nil
+			}
+			return r.createSuccessor(ctx, q, choice.name, choice.zone, p, placements)
+		}
+		if memberEndpoint(p) == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member) {
+			// The leadership must sit elsewhere before the successor is
+			// created: a same-plane learner feeds from the leader, and it
+			// cannot reach its own predecessor (see above). Retried next
+			// pass.
+			return false, nil
+		}
+		return r.createSuccessor(ctx, q, p.DataPlane, p.Zone, p, placements)
 	}
 
 	// Nothing left to do: every member runs the target image and was
 	// gated in phase 1 of this very pass.
 	return true, nil
+}
+
+// moveLeadershipOff transfers the raft leadership off the member about to
+// be replaced (#42, ND8 — worked example A: "leadership moved first"). A
+// same-plane successor's entries come from the leader, and two peers of
+// one quorum sharing a node cannot reach each other through their
+// node-IP peer URLs (pod-network connection sources carry addresses no
+// member certificate covers, while cross-plane traffic leaves the node
+// NATed to its IP, which the certificates do cover), so a successor whose
+// predecessor leads can never catch up. The transfer must reach the
+// leader's endpoint; clientv3 balances RPCs across the client's
+// endpoints, so a follower answering "not leader" is retried, not
+// failed. Reports whether the leadership is off the member (a quorum
+// with no other voter, or a probe without leadership, counts as moved).
+func (r *EtcdClusterReconciler) moveLeadershipOff(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, member string) bool {
+
+	mover, ok := cli.(interface {
+		MoveLeader(ctx context.Context, transfereeID uint64) error
+	})
+	if !ok {
+		return true // test fakes carry no leadership
+	}
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		r.replacing(ctx, q, "moving the leadership off %s: listing members: %v", member, err)
+		return false
+	}
+	var transferee uint64
+	for _, m := range ml.Members {
+		if !m.IsLearner && m.Name != member {
+			transferee = m.ID
+			break
+		}
+	}
+	if transferee == 0 {
+		return true // no other voter to receive it
+	}
+	var errLast error
+	for range 3 {
+		cctx, cancel := etcdCallCtx(ctx)
+		err := mover.MoveLeader(cctx, transferee)
+		cancel()
+		if err == nil {
+			r.record(q, "Normal", "LeadershipMoved", fmt.Sprintf(
+				"Leadership moved off %s before its replacement", member))
+			return true
+		}
+		errLast = err
+		time.Sleep(time.Second)
+	}
+	r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", member, errLast)
+	return false
+}
+
+// memberIsLeader reports whether the named member holds the raft
+// leadership: the quorum's leader endpoint against the member's
+// advertised client URLs.
+func memberIsLeader(ctx context.Context, cli quorumProbe, ml *clientv3.MemberListResponse, member string) bool {
+	leader := leaderEndpoint(ctx, cli, memberListEndpoints(ml))
+	m := memberByName(ml.Members, member)
+	if m == nil {
+		return false
+	}
+	return slices.Contains(m.ClientURLs, leader)
 }
 
 // refuseSpareDataplane reports the gap path's refusal (ND9): the member
@@ -475,7 +580,7 @@ func (r *EtcdClusterReconciler) refuseSpareDataplane(ctx context.Context, q *etc
 // against the exactly-spec.members membership and deletes the
 // predecessor's Member so its finalizer cleans the data.
 func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, remote client.Client, ml *clientv3.MemberListResponse, p memberPlacement,
+	cli quorumProbe, remote, predRemote client.Client, ml *clientv3.MemberListResponse, p memberPlacement,
 	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus, versionBaseline string) (bool, error) {
 
 	target := q.Spec.Image
@@ -490,6 +595,14 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 		// entry is progress, not failure.
 		m := memberByName(ml.Members, p.Member)
 		if m == nil || m.IsLearner {
+			// A learner feeds from the leader, and a same-plane successor
+			// cannot reach its own predecessor: if the predecessor leads,
+			// move the leadership so the learner can catch up (observed
+			// live: the leader's own successor starved for its whole gate
+			// budget).
+			if memberIsLeader(ctx, cli, ml, pred.Name) && !r.moveLeadershipOff(ctx, q, cli, pred.Name) {
+				return false, nil
+			}
 			r.replacing(ctx, q, "waiting for successor %s to join and be promoted", p.Member)
 			return false, nil
 		}
@@ -519,12 +632,18 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 		}
 
-		// The flip: current names the successor for that plane. This is
-		// the only write the roll ever makes to placement, and it moves no
-		// plane — the engine's shrink path removes the predecessor from
-		// raft on the next pass, and the selector then converges target
-		// to current silently (no rotation, no event).
-		flipPlacementCurrent(q, p.DataPlane, p.Member)
+		// The flip: current names the successor — on its own plane for a
+		// same-plane replacement (ND8: no plane moves), on the successor's
+		// plane for a single-voter quorum's cross-plane replacement. This
+		// is the only write the roll ever makes to placement — the
+		// engine's shrink path removes the predecessor from raft on the
+		// next pass, and the selector then converges target to current
+		// silently (no rotation, no event).
+		predPlane := planeOfMember(q, pred.Name)
+		if predPlane == "" {
+			predPlane = p.DataPlane
+		}
+		flipPlacementCurrent(q, predPlane, p.DataPlane, p.Member)
 		if err := r.persistStatus(ctx, q); err != nil {
 			return false, fmt.Errorf("flipping status.placement.current to %s: %w", p.Member, err)
 		}
@@ -554,7 +673,7 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 	// The predecessor is out of raft and the successor gated: delete the
 	// predecessor's Member so its finalizer cleans the data (hostPath
 	// wipe / claim delete — a replacement never retains it).
-	if err := remote.Delete(ctx, pred); err != nil && !apierrors.IsNotFound(err) {
+	if err := predRemote.Delete(ctx, pred); err != nil && !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("deleting predecessor Member %s: %w", pred.Name, err)
 	}
 	r.record(q, "Normal", "MemberRetired", fmt.Sprintf(
@@ -564,32 +683,38 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 }
 
 // createSuccessor starts the next replacement: mint the successor's name
-// (the alternate -a/-b suffix, so it coexists with its predecessor on
-// the plane), issue its serving certificate — the projection copies it,
-// and it must exist before the Member does — and project the successor
-// as a shell on the target image: same plane, same zone, same backing
-// shape, with data dir and claim names derived from the NEW member name
-// so it starts on a fresh directory (the join-time wipe clears anything
-// an earlier incarnation of the suffix left behind).
+// on the given plane (the alternate -a/-b suffix, so it coexists with its
+// predecessor there), issue its serving certificate — the projection
+// copies it, and it must exist before the Member does — and project the
+// successor as a shell on the target image: the same plane and zone as
+// its predecessor for a multi-voter quorum (ND8), another plane for a
+// single-voter one (see startNextReplacement), the same backing shape,
+// with data dir and claim names derived from the NEW member name so it
+// starts on a fresh directory (the join-time wipe clears anything an
+// earlier incarnation of the suffix left behind).
 func (r *EtcdClusterReconciler) createSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	remote client.Client, p memberPlacement, placements []memberPlacement) (bool, error) {
+	plane, zone string, p memberPlacement, placements []memberPlacement) (bool, error) {
 
+	remote, err := r.dataplaneClient(ctx, plane)
+	if err != nil {
+		return false, err
+	}
 	var members memberv1alpha1.MemberList
 	if err := remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
-		return false, fmt.Errorf("listing Members on %s: %w", p.DataPlane, err)
+		return false, fmt.Errorf("listing Members on %s: %w", plane, err)
 	}
 	names := make([]string, 0, len(members.Items))
 	for i := range members.Items {
 		names = append(names, members.Items[i].Name)
 	}
-	successor, err := memberNameFor(q.Name, p.DataPlane, names)
+	successor, err := memberNameFor(q.Name, plane, names)
 	if err != nil {
-		return false, fmt.Errorf("replacing member %s on %s: %w", p.Member, p.DataPlane, err)
+		return false, fmt.Errorf("replacing member %s on %s: %w", p.Member, plane, err)
 	}
 
 	shell := memberPlacement{
-		Quorum: q.Name, Member: successor, DataPlane: p.DataPlane,
-		Zone: p.Zone, SuccessorOf: p.Member,
+		Quorum: q.Name, Member: successor, DataPlane: plane,
+		Zone: zone, SuccessorOf: p.Member,
 	}
 	ready, err := r.successorPKIEnsure(ctx, q, placements, shell)
 	if err != nil {
@@ -599,13 +724,13 @@ func (r *EtcdClusterReconciler) createSuccessor(ctx context.Context, q *etcdclus
 		r.replacing(ctx, q, "issuing the serving certificate of successor %s", successor)
 		return false, nil
 	}
-	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane},
+	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: plane},
 		shell, nil, clusterStateExisting, false, ""); err != nil {
 		return false, fmt.Errorf("projecting successor Member %s: %w", successor, err)
 	}
 	r.record(q, "Normal", "MemberReplacing", fmt.Sprintf(
-		"Member %s is replaced by %s on %s (same plane, same zone)", p.Member, successor, p.DataPlane))
-	r.replacing(ctx, q, "member %s is being replaced by %s on %s", p.Member, successor, p.DataPlane)
+		"Member %s is replaced by %s on %s", p.Member, successor, plane))
+	r.replacing(ctx, q, "member %s is being replaced by %s on %s", p.Member, successor, plane)
 	return false, nil
 }
 
@@ -681,9 +806,14 @@ func currentMemberNames(q *etcdclusterv1alpha1.EtcdCluster) []string {
 // flipPlacementCurrent names the successor as the plane's current
 // member: the one placement write a replacement makes, and it moves no
 // plane — the entry keeps its zone, only the member-name suffix flips.
-func flipPlacementCurrent(q *etcdclusterv1alpha1.EtcdCluster, plane, member string) {
+// flipPlacementCurrent rewrites the current entry on replacePlane to name
+// the successor on plane: the same plane for a same-plane replacement
+// (ND8: no plane moves), the successor's plane for a single-voter
+// quorum's cross-plane replacement.
+func flipPlacementCurrent(q *etcdclusterv1alpha1.EtcdCluster, replacePlane, plane, member string) {
 	for i := range q.Status.Placement.Current {
-		if q.Status.Placement.Current[i].Name == plane {
+		if q.Status.Placement.Current[i].Name == replacePlane {
+			q.Status.Placement.Current[i].Name = plane
 			q.Status.Placement.Current[i].Member = member
 		}
 	}

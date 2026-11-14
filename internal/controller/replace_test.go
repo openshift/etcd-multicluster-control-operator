@@ -116,7 +116,7 @@ func TestFlipPlacementCurrent(t *testing.T) {
 		{Name: fixtureDP1, Member: unitPredName, Zone: zoneAName},
 		{Name: fixtureDP2, Member: unitSecond},
 	}
-	flipPlacementCurrent(q, fixtureDP1, unitSuccName)
+	flipPlacementCurrent(q, fixtureDP1, fixtureDP1, unitSuccName)
 	if q.Status.Placement.Current[0].Member != unitSuccName {
 		t.Errorf("the plane's current member is the successor, got %q", q.Status.Placement.Current[0].Member)
 	}
@@ -125,6 +125,14 @@ func TestFlipPlacementCurrent(t *testing.T) {
 	}
 	if q.Status.Placement.Current[1].Member != unitSecond {
 		t.Error("another plane's current member is untouched")
+	}
+
+	// A single-voter quorum's replacement lands on another plane: the
+	// flip rewrites the predecessor's current entry to the successor's
+	// plane and name (#42; a same-plane learner could never feed).
+	flipPlacementCurrent(q, fixtureDP2, fixtureDP3, unitSuccName)
+	if q.Status.Placement.Current[1].Name != fixtureDP3 || q.Status.Placement.Current[1].Member != unitSuccName {
+		t.Errorf("the cross-plane flip names the successor's plane and member, got %v", q.Status.Placement.Current[1])
 	}
 }
 
@@ -500,6 +508,63 @@ var _ = Describe("replacement update engine (#42)", func() {
 			Expect(pm.Member).To(HaveSuffix(memberSuffixB))
 		}
 		Expect(eventLog()).NotTo(ContainSubstring("PlacementSelected"), "no rotation event — there is no rotation")
+	})
+
+	It("replaces a single-voter quorum's member on another plane (a same-plane learner could never feed)", func() {
+		// A single voter is its successor's only source of entries, and two
+		// peers of one quorum cannot reach each other through their
+		// node-IP peer URLs when they share a node (ADR-0036's address
+		// model): the successor must land on another plane, join-first.
+		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true))
+		newRollPlane(2, true)
+		newRollPlane(3, true)
+		q.Spec.Members = 1
+		current := []etcdclusterv1alpha1.PlacementMember{{Name: plane(1), Member: pred(1)}}
+		persistQuorum(repOldImage, "5.0.0", current, current)
+		// The live reconcile records placement history (rememberMembers):
+		// once the flip removes the predecessor from current, its plane —
+		// where its Member must be deleted from — is attributed through it.
+		q.Status.KnownMembers = []etcdclusterv1alpha1.KnownMember{
+			{MemberName: pred(1), DataPlane: plane(1), PeerURL: peerURL(predIP(1))},
+		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		cross := pred(2) // the first member of plane(2): the -a suffix
+		localSecrets(cross)
+
+		By("pass 1: the successor is created on ANOTHER plane, annotated successor-of")
+		st, res, err := runPass(probe(1, predRaft(1, 1)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(st.AppliedImage).To(BeEmpty())
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "the predecessor stays until the successor is promoted")
+		Expect(memberNamesOnPlane(2)).To(ConsistOf(cross), "the successor lands on another plane")
+		var shell memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: cross}, &shell)).To(Succeed())
+		Expect(shell.Annotations[successorOfAnnotation]).To(Equal(pred(1)))
+		Expect(shell.Spec.Image).To(Equal(repNewImage))
+
+		By("pass 2: the cross-plane successor is driven — current flips to its plane")
+		_, _, err = runPass(probe(1, predRaft(1, 1), predRaft(2, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		live := liveQuorum()
+		Expect(live.Status.Placement.Current).To(Equal([]etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(2), Member: cross},
+		}), "the flip names the successor's plane: placement moves for a single-voter replace")
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "the predecessor's Member stays until it leaves raft")
+
+		By("pass 3: the predecessor is out of raft — gated, then deleted from ITS plane")
+		_, _, err = runPass(probe(11, predRaft(2, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(memberNamesOnPlane(1)).To(BeEmpty(), "the predecessor's Member is deleted so its finalizer cleans the data")
+		Expect(memberNamesOnPlane(2)).To(ConsistOf(cross))
+
+		By("pass 4: the settled successor gates on the target image — the applied state advances")
+		st, _, err = runPass(probe(11, predRaft(2, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.AppliedImage).To(Equal(repNewImage))
+		cond := updating()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("Completed"))
 	})
 
 	It("stops the roll and holds the applied state back when the successor's gate can never pass", func() {
