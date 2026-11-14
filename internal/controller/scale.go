@@ -244,7 +244,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 // adopted peer URL and the Member is re-projected with the real initial
 // cluster, which opens the gate (ADR-0030, ADR-0036).
 func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli clientv3.Cluster, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
+	cli quorumProbe, p *memberPlacement, learnerID uint64, ml *clientv3.MemberListResponse) error {
 
 	member := p.Member
 	ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
@@ -310,6 +310,20 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 				if !m.IsLearner {
 					r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
 					return nil
+				}
+				// A learner feeds from the leader, and two peers of one
+				// quorum cannot reach each other through their node-IP
+				// peer URLs when they share a node (ADR-0036's address
+				// model; a same-plane replacement deliberately co-locates
+				// successor and predecessor, #42 ND8): a leader on the
+				// learner's own plane starves it. Move the leadership to a
+				// voter on another plane so the learner can catch up —
+				// observed live as a learner that never started because
+				// its predecessor led from the same node.
+				if lm := leaderMemberOf(ctx, cli, ml2); lm != nil && lm.Name != "" && lm.Name != member {
+					if plane := planeOfMember(q, lm.Name); plane == p.DataPlane {
+						_ = r.moveLeadershipOff(ctx, q, cli, lm.Name)
+					}
 				}
 				if m.Name != "" {
 					pctx, pcancel := etcdCallCtx(ctx)

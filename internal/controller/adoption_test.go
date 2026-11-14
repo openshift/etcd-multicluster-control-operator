@@ -53,6 +53,16 @@ func (f *fakeCluster) MemberList(context.Context, ...clientv3.OpOption) (*client
 	return &clientv3.MemberListResponse{Members: f.members}, nil
 }
 
+// Close and Status satisfy quorumProbe for the membership engine's
+// leadership helpers: the bare fake carries no per-endpoint health, so
+// they see no leader and no-op (gateProbe overrides both where a
+// leader matters).
+func (f *fakeCluster) Close() error { return nil }
+
+func (f *fakeCluster) Status(context.Context, string) (*clientv3.StatusResponse, error) {
+	return nil, errors.New("no status in the bare fake")
+}
+
 func (f *fakeCluster) MemberAdd(context.Context, []string) (*clientv3.MemberAddResponse, error) {
 	return nil, errors.New("not used")
 }

@@ -542,16 +542,28 @@ func (r *EtcdClusterReconciler) moveLeadershipOff(ctx context.Context, q *etcdcl
 	return false
 }
 
+// leaderMemberOf returns the raft member that currently leads, by asking
+// the quorum for its leader endpoint and matching it to a member (nil
+// when no leader answers).
+func leaderMemberOf(ctx context.Context, cli quorumProbe, ml *clientv3.MemberListResponse) *etcdserverpb.Member {
+	leader := leaderEndpoint(ctx, cli, memberListEndpoints(ml))
+	for _, m := range ml.Members {
+		if slices.Contains(m.ClientURLs, leader) {
+			return m
+		}
+	}
+	return nil
+}
+
 // memberIsLeader reports whether the named member holds the raft
 // leadership: the quorum's leader endpoint against the member's
 // advertised client URLs.
 func memberIsLeader(ctx context.Context, cli quorumProbe, ml *clientv3.MemberListResponse, member string) bool {
-	leader := leaderEndpoint(ctx, cli, memberListEndpoints(ml))
 	m := memberByName(ml.Members, member)
 	if m == nil {
 		return false
 	}
-	return slices.Contains(m.ClientURLs, leader)
+	return slices.Contains(m.ClientURLs, leaderEndpoint(ctx, cli, memberListEndpoints(ml)))
 }
 
 // refuseSpareDataplane reports the gap path's refusal (ND9): the member
