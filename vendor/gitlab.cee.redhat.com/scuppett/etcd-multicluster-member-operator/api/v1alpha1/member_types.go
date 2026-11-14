@@ -228,6 +228,31 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxItems=2
 	VolumeClaimTemplates []MemberVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
 
+	// retainData keeps this member's data alive through the member's own
+	// deletion. It is a one-way latch set by the control operator
+	// immediately before it deletes the member for an in-place update:
+	// while true, deletion retains the data — a PVC-backed member's claims
+	// are stripped of their owner references and annotated, a hostPath
+	// member's data directory is left on its node — so a successor Member
+	// of the same name restarts on it, and a DataRetained event is
+	// recorded. Clearing it is rejected: the successor member adopts the
+	// data. When omitted, deletion cleans the data as usual.
+	//
+	// + ---
+	//
+	// Retention is a delete-time contract, not an immutability carve-out:
+	// spec.image stays frozen for the member's life (the plane cannot
+	// verify a digest-pinned image), and the latch never admits an
+	// in-place image change. A claim left retained by a member that never
+	// comes back is collected by the operator's retention sweep.
+	//
+	// +optional
+	//
+	// A bool on purpose (#42 ND1): the field is a one-way latch with
+	// exactly two states, not an evolving enum — clearing it is rejected
+	// by admission, so no third state can ever be needed.
+	RetainData bool `json:"retainData,omitempty"` //nolint:kubeapilinter // one-way latch, #42 ND1
+
 	// tls references the Secrets holding the member's PKI material: the
 	// quorum CA (ca.crt) and the member serving certificate
 	// (tls.crt/tls.key), the same certificate serving the client and peer
