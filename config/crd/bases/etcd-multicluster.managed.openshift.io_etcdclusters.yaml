@@ -177,15 +177,16 @@ spec:
                   and is compared against the versions the members report. When
                   omitted, no etcd line is declared: classification treats every
                   delivered move except a pure image respin conservatively, and
-                  nothing is compared against observation. When set it must be at
-                  most 32 characters and must match X.Y.Z with three numeric
-                  components, and it may never move backwards (etcd supports
-                  rolling upgrades only).
+                  nothing is compared against observation. When set it must not be
+                  empty, must be at most 32 characters, and must match X.Y.Z with
+                  three numeric components, and it may never move backwards (etcd
+                  supports rolling upgrades only).
 
                   The field is optional since #42: deliveredVersion carries the
                   declared intent; etcdVersion declares the operand line when the
                   owner wants it verified. See ADR-0038 in the design repository.
                 maxLength: 32
+                minLength: 1
                 type: string
                 x-kubernetes-validations:
                 - message: etcdVersion must be three numeric components (X.Y.Z)
@@ -267,9 +268,10 @@ spec:
                 description: |-
                   appliedVersion is the delivered version last rolled successfully;
                   it advances only after every member passed its update gate. When
-                  omitted, no delivered version has been applied yet. It must be at
-                  most 32 characters.
+                  omitted, no delivered version has been applied yet. It must not be
+                  empty and must be at most 32 characters.
                 maxLength: 32
+                minLength: 1
                 type: string
               clientSecretName:
                 description: |-

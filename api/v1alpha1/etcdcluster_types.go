@@ -128,10 +128,10 @@ type EtcdClusterSpec struct {
 	// and is compared against the versions the members report. When
 	// omitted, no etcd line is declared: classification treats every
 	// delivered move except a pure image respin conservatively, and
-	// nothing is compared against observation. When set it must be at
-	// most 32 characters and must match X.Y.Z with three numeric
-	// components, and it may never move backwards (etcd supports
-	// rolling upgrades only).
+	// nothing is compared against observation. When set it must not be
+	// empty, must be at most 32 characters, and must match X.Y.Z with
+	// three numeric components, and it may never move backwards (etcd
+	// supports rolling upgrades only).
 	//
 	// + ---
 	//
@@ -140,6 +140,7 @@ type EtcdClusterSpec struct {
 	// owner wants it verified. See ADR-0038 in the design repository.
 	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
 	EtcdVersion string `json:"etcdVersion,omitempty"`
@@ -290,10 +291,11 @@ type EtcdClusterStatus struct {
 
 	// appliedVersion is the delivered version last rolled successfully;
 	// it advances only after every member passed its update gate. When
-	// omitted, no delivered version has been applied yet. It must be at
-	// most 32 characters.
+	// omitted, no delivered version has been applied yet. It must not be
+	// empty and must be at most 32 characters.
 	//
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	AppliedVersion string `json:"appliedVersion,omitempty"`
 
