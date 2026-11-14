@@ -134,7 +134,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		planes = nil
 		q = &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: metav1.NamespaceDefault, UID: "adq-uid"},
-			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{Image: testMemberImage},
+			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{Image: testMemberImage, DeliveredVersion: fixtureDeliveredVersion},
 		}
 	})
 

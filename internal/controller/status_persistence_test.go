@@ -47,11 +47,12 @@ var _ = Describe("EtcdCluster status persistence", func() {
 		return &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
-				Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
-				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
+				Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 			Status: etcdclusterv1alpha1.EtcdClusterStatus{
 				Conditions: []metav1.Condition{{

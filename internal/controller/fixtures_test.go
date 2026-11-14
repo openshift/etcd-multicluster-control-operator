@@ -13,6 +13,9 @@ const (
 	fixtureImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
 	// fixtureVersion is the etcd version asserted in fixtures and status.
 	fixtureVersion = "3.6.16"
+	// fixtureDeliveredVersion is the delivered rung the fixtures carry:
+	// the OKD origin-etcd 5.1 tag the pinned digest belongs to.
+	fixtureDeliveredVersion = "5.1.0"
 	// fixtureDP1..fixtureDP4 are the data planes the fixtures place quorums
 	// on, named so a list of them reads as placement rather than strings.
 	fixtureDP1 = "dp1"

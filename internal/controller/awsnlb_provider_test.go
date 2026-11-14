@@ -49,9 +49,10 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 		return &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     port,
@@ -178,9 +179,10 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "nlb-external-regression", Namespace: namespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderExternal,
 					Host:     "external-vip.example.test",

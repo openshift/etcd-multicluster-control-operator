@@ -53,7 +53,8 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 		ObjectMeta: metav1.ObjectMeta{Name: pq, Namespace: metav1.NamespaceDefault},
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip, Port: 22379},
-			Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: pplan}},
+			DeliveredVersion: fixtureDeliveredVersion,
+			Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: pplan}},
 		},
 	}
 	scheme := func() *runtime.Scheme {

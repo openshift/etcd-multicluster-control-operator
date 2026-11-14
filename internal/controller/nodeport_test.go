@@ -93,11 +93,12 @@ var _ = Describe("Endpoint port uniqueness", func() {
 		return &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
-				Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
-				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
+				Dataplanes:       []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}

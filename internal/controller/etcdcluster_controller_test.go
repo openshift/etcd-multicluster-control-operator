@@ -47,9 +47,10 @@ var _ = Describe("EtcdCluster aws-nlb endpoint provider", func() {
 			resource := &etcdclusterv1alpha1.EtcdCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: resourceNamespace},
 				Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-					Members:     1,
-					Image:       fixtureImage,
-					EtcdVersion: fixtureVersion,
+					Members:          1,
+					Image:            fixtureImage,
+					EtcdVersion:      fixtureVersion,
+					DeliveredVersion: fixtureDeliveredVersion,
 					Endpoint: etcdclusterv1alpha1.EndpointSpec{
 						Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 						Port:     2379,
@@ -111,9 +112,10 @@ var _ = Describe("EtcdCluster Controller", func() {
 						Namespace: resourceNamespace,
 					},
 					Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-						Members:     3,
-						Image:       fixtureImage,
-						EtcdVersion: fixtureVersion,
+						Members:          3,
+						Image:            fixtureImage,
+						EtcdVersion:      fixtureVersion,
+						DeliveredVersion: fixtureDeliveredVersion,
 						Endpoint: etcdclusterv1alpha1.EndpointSpec{
 							Host: fixtureVIPHost,
 							Port: 22379,

@@ -98,16 +98,48 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
 
-	// etcdVersion is the etcd version the image delivers, in X.Y.Z form.
-	// OpenShift etcd images are tagged by OCP version and pinned by
-	// digest, so the version cannot be parsed from the image reference;
-	// it is stated here and compared by the downgrade guard (etcd
-	// supports rolling upgrades only, so it may never move backwards).
-	// It must not be empty, must be at most 32 characters, and must
-	// match X.Y.Z with three numeric components.
+	// deliveredVersion is the version the operator is asked to deliver,
+	// in X.Y.Z form — the OpenShift or container rung the image belongs
+	// to today. Update classification and forward-only ordering read it:
+	// a patch change is rolled in place, a minor or major change
+	// replaces members, and the value may never move backwards. The
+	// operator validates its shape and ordering only — it cannot verify
+	// a declared version against a digest-pinned image. It must not be
+	// empty, must be at most 32 characters, and must match X.Y.Z with
+	// three numeric components; pre-release strings are rejected.
+	//
+	// + ---
+	//
+	// Raising deliveredVersion requires a new spec.image: a declaration
+	// may not run ahead of its delivery. See ADR-0038 in the design
+	// repository.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=5
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="deliveredVersion must be three numeric components (X.Y.Z); pre-release strings are rejected"
+	DeliveredVersion string `json:"deliveredVersion,omitempty"`
+
+	// etcdVersion is the internal etcd line the image runs, in X.Y.Z
+	// form. OpenShift etcd images are tagged by OCP version and pinned
+	// by digest, so the version cannot be parsed from the image
+	// reference; it is stated here, participates in update
+	// classification (a minor or major line crossing replaces members)
+	// and is compared against the versions the members report. When
+	// omitted, no etcd line is declared: classification treats every
+	// delivered move except a pure image respin conservatively, and
+	// nothing is compared against observation. When set it must be at
+	// most 32 characters and must match X.Y.Z with three numeric
+	// components, and it may never move backwards (etcd supports
+	// rolling upgrades only).
+	//
+	// + ---
+	//
+	// The field is optional since #42: deliveredVersion carries the
+	// declared intent; etcdVersion declares the operand line when the
+	// owner wants it verified. See ADR-0038 in the design repository.
+	//
+	// +optional
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
 	EtcdVersion string `json:"etcdVersion,omitempty"`
@@ -255,6 +287,15 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	AppliedImage string `json:"appliedImage,omitempty"`
+
+	// appliedVersion is the delivered version last rolled successfully;
+	// it advances only after every member passed its update gate. When
+	// omitted, no delivered version has been applied yet. It must be at
+	// most 32 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	AppliedVersion string `json:"appliedVersion,omitempty"`
 
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
@@ -446,6 +487,7 @@ type KnownMember struct {
 // +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.conditions[?(@.type=='PKIReady')].status`,description="Whether all member and client certificates are issued"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`,description="Whether the etcd quorum is healthy with a leader"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`,description="Image every member currently runs"
+// +kubebuilder:printcolumn:name="Version",type=string,JSONPath=`.status.appliedVersion`,description="Delivered version last rolled successfully"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the quorum was created"
 
 // EtcdCluster is the Schema for the etcdclusters API: the service instance

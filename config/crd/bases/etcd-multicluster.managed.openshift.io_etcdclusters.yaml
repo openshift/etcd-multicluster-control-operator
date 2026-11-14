@@ -29,6 +29,10 @@ spec:
       jsonPath: .status.appliedImage
       name: Image
       type: string
+    - description: Delivered version last rolled successfully
+      jsonPath: .status.appliedVersion
+      name: Version
+      type: string
     - description: Time since the quorum was created
       jsonPath: .metadata.creationTimestamp
       name: Age
@@ -95,6 +99,28 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              deliveredVersion:
+                description: |-
+                  deliveredVersion is the version the operator is asked to deliver,
+                  in X.Y.Z form — the OpenShift or container rung the image belongs
+                  to today. Update classification and forward-only ordering read it:
+                  a patch change is rolled in place, a minor or major change
+                  replaces members, and the value may never move backwards. The
+                  operator validates its shape and ordering only — it cannot verify
+                  a declared version against a digest-pinned image. It must not be
+                  empty, must be at most 32 characters, and must match X.Y.Z with
+                  three numeric components; pre-release strings are rejected.
+
+                  Raising deliveredVersion requires a new spec.image: a declaration
+                  may not run ahead of its delivery. See ADR-0038 in the design
+                  repository.
+                maxLength: 32
+                minLength: 5
+                type: string
+                x-kubernetes-validations:
+                - message: deliveredVersion must be three numeric components (X.Y.Z);
+                    pre-release strings are rejected
+                  rule: self.matches(r'^[0-9]+\.[0-9]+\.[0-9]+$')
               endpoint:
                 description: |-
                   endpoint declares the single stable VIP that fronts the members.
@@ -143,15 +169,23 @@ spec:
                     && self.host.size() > 0)
               etcdVersion:
                 description: |-
-                  etcdVersion is the etcd version the image delivers, in X.Y.Z form.
-                  OpenShift etcd images are tagged by OCP version and pinned by
-                  digest, so the version cannot be parsed from the image reference;
-                  it is stated here and compared by the downgrade guard (etcd
-                  supports rolling upgrades only, so it may never move backwards).
-                  It must not be empty, must be at most 32 characters, and must
-                  match X.Y.Z with three numeric components.
+                  etcdVersion is the internal etcd line the image runs, in X.Y.Z
+                  form. OpenShift etcd images are tagged by OCP version and pinned
+                  by digest, so the version cannot be parsed from the image
+                  reference; it is stated here, participates in update
+                  classification (a minor or major line crossing replaces members)
+                  and is compared against the versions the members report. When
+                  omitted, no etcd line is declared: classification treats every
+                  delivered move except a pure image respin conservatively, and
+                  nothing is compared against observation. When set it must be at
+                  most 32 characters and must match X.Y.Z with three numeric
+                  components, and it may never move backwards (etcd supports
+                  rolling upgrades only).
+
+                  The field is optional since #42: deliveredVersion carries the
+                  declared intent; etcdVersion declares the operand line when the
+                  owner wants it verified. See ADR-0038 in the design repository.
                 maxLength: 32
-                minLength: 5
                 type: string
                 x-kubernetes-validations:
                 - message: etcdVersion must be three numeric components (X.Y.Z)
@@ -209,8 +243,8 @@ spec:
                 type: integer
             required:
             - dataplanes
+            - deliveredVersion
             - endpoint
-            - etcdVersion
             - image
             - members
             type: object
@@ -228,6 +262,14 @@ spec:
                   must be at most 512 characters.
                 maxLength: 512
                 minLength: 1
+                type: string
+              appliedVersion:
+                description: |-
+                  appliedVersion is the delivered version last rolled successfully;
+                  it advances only after every member passed its update gate. When
+                  omitted, no delivered version has been applied yet. It must be at
+                  most 32 characters.
+                maxLength: 32
                 type: string
               clientSecretName:
                 description: |-

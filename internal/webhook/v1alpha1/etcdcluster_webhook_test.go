@@ -32,6 +32,9 @@ const (
 	validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
 	// fixtureVersion is the etcd version the accepted quorums carry.
 	fixtureVersion = "3.6.16"
+	// fixtureDeliveredVersion is the delivered rung the accepted quorums
+	// carry: the OKD origin-etcd 5.1 tag behind fixtureVersion.
+	fixtureDeliveredVersion = "5.1.0"
 	// fixtureVIPHost is the declared consumer VIP host.
 	fixtureVIPHost = "cluster1-vip.quorum.local"
 	// fixtureDP1 and fixtureDP4 are data-plane names the transitions use.
@@ -64,11 +67,12 @@ func quorumWithShape(name string, members int32, dps ...string) *etcdclusterv1al
 	return &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-			Members:     members,
-			Image:       validImage,
-			EtcdVersion: fixtureVersion,
-			Dataplanes:  refs,
-			Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
+			Members:          members,
+			Image:            validImage,
+			DeliveredVersion: fixtureDeliveredVersion,
+			EtcdVersion:      fixtureVersion,
+			Dataplanes:       refs,
+			Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
 		},
 	}
 }
@@ -87,11 +91,12 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]any) *unstructured.U
 		"kind":       "EtcdCluster",
 		"metadata":   map[string]any{"name": name, "namespace": "default"},
 		"spec": map[string]any{
-			"members":     int64(3),
-			"image":       validImage,
-			"etcdVersion": fixtureVersion,
-			"dataplanes":  dps,
-			"endpoint":    endpoint,
+			"members":          int64(3),
+			"image":            validImage,
+			"deliveredVersion": fixtureDeliveredVersion,
+			"etcdVersion":      fixtureVersion,
+			"dataplanes":       dps,
+			"endpoint":         endpoint,
 		},
 	}}
 }

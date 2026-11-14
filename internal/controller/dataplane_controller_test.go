@@ -324,6 +324,7 @@ var _ = Describe("Dataplane controller", func() {
 		c.Spec.Members = int32(len(dps))
 		c.Spec.Image = fixtureImage
 		c.Spec.EtcdVersion = fixtureVersion
+		c.Spec.DeliveredVersion = fixtureDeliveredVersion
 		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com", Port: 22379}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		status := metav1.ConditionTrue

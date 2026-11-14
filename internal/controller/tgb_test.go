@@ -109,9 +109,10 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "quorum-a", Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       "image",
-				EtcdVersion: fixtureVersion,
+				Members:          1,
+				Image:            "image",
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     2379,

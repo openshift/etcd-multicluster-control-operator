@@ -10,6 +10,11 @@ spec:
   # Digest-pinned OKD origin-etcd = etcd 3.6.16 (tag 5.1); the
   # tag->digest / tag->version map lives in harness/lib.sh (#16).
   image: quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5
+  # Delivered rung (X.Y.Z): patch moves roll in place, minor/major
+  # replace members, and the value may never move backwards (#42).
+  deliveredVersion: "5.1.0"
+  # Optional internal etcd line, compared against what the members
+  # report; may be cleared or omitted when the line is undeclared.
   etcdVersion: "3.6.16"
   endpoint:
     host: cluster1-vip.quorum.local

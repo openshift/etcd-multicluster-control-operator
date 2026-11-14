@@ -254,7 +254,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 	setup := func(policy string, planes map[string]plane, order ...string) *etcdclusterv1alpha1.EtcdCluster {
 		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "zq", Namespace: metav1.NamespaceDefault},
-			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{FailureDomain: policy},
+			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{FailureDomain: policy, DeliveredVersion: fixtureDeliveredVersion},
 		}
 		for _, name := range order {
 			p := planes[name]
