@@ -202,9 +202,29 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		status.AppliedVersion = q.Spec.DeliveredVersion
 	}
 
-	// Refresh health and versions after the roll.
-	snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), status.Endpoints)
+	// Refresh health and versions after the roll, against the members'
+	// LIVE endpoints: every replacement moved a client NodePort, so the
+	// status snapshot this pass started from is stale.
+	eps := r.liveMemberEndpoints(ctx, q, placements)
+	if len(eps) == 0 {
+		eps = status.Endpoints
+	}
+	snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), eps)
 	if err != nil || !snap.Healthy {
+		// The roll succeeded — every member gated in one pass — so the
+		// applied state must be recorded even when the refresh cannot
+		// reach the quorum: the caller returns early on a requeue and
+		// would otherwise drop it, re-classifying the completed move and
+		// rolling again (observed live: a patch roll that completed and
+		// then rolled the quorum over and over without ever advancing
+		// appliedImage). Only the applied fields are persisted — the
+		// status under construction is not the phase's to write here.
+		updated := q.DeepCopy()
+		updated.Status.AppliedImage = status.AppliedImage
+		updated.Status.AppliedVersion = status.AppliedVersion
+		if perr := r.persistStatus(ctx, updated); perr != nil {
+			return ctrl.Result{}, perr
+		}
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 	for i := range status.MemberStatuses {
@@ -241,7 +261,7 @@ const reasonSpareDataplaneRequired = "SpareDataplaneRequired"
 func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
 
-	cli, err := r.updateProbe(ctx, q)
+	cli, err := r.updateProbeFor(ctx, q, r.liveMemberEndpoints(ctx, q, placements))
 	if err != nil {
 		return false, err
 	}
@@ -744,7 +764,7 @@ func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) 
 func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
-	cli, err := r.updateProbe(ctx, q)
+	cli, err := r.updateProbeFor(ctx, q, r.liveMemberEndpoints(ctx, q, placements))
 	if err != nil {
 		return err
 	}
@@ -905,21 +925,30 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	return nil
 }
 
-// refreshProbeEndpoints repins the roll's quorum probe to the members'
-// live client endpoints, read fresh from their Member statuses: every
-// in-place replacement recreates the member's Service, moving its client
-// NodePort, so the endpoint list the probe was built from (the pre-roll
-// status) is dead once the last not-yet-rolled member is replaced — the
-// gate and the next re-adoption would then have no reachable endpoint at
-// all. The live client (clientv3.Client) implements SetEndpoints; test
-// fakes keep their fixed membership and ignore the refresh.
-func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, placements []memberPlacement) {
+// updateProbeFor is updateProbe pinned to the given endpoints: the
+// update engine must not read the persisted status, whose endpoints go
+// stale the moment a roll moves a member's client NodePort (an empty
+// list falls back to the persisted ones).
+func (r *EtcdClusterReconciler) updateProbeFor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	endpoints []string) (quorumProbe, error) {
 
-	setter, ok := cli.(interface{ SetEndpoints(...string) })
-	if !ok {
-		return
+	if r.buildQuorumProbe != nil {
+		return r.buildQuorumProbe(ctx, q)
 	}
+	if len(endpoints) == 0 {
+		endpoints = q.Status.Endpoints
+	}
+	return r.quorumClientFor(ctx, q, endpoints)
+}
+
+// liveMemberEndpoints returns the members' live client endpoints, read
+// fresh from their Member statuses: an in-place roll moves every client
+// NodePort, so the update engine's probes must read the members, never a
+// status snapshot — the persisted one can lag by whole passes, and the
+// in-pass one predates the roll.
+func (r *EtcdClusterReconciler) liveMemberEndpoints(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) []string {
+
 	var eps []string
 	for _, p := range placements {
 		if p.Retiring {
@@ -937,7 +966,25 @@ func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *et
 			eps = append(eps, fmt.Sprintf("https://%s:%d", qm.Spec.Advertisement.Address, qm.Status.ClientNodePort))
 		}
 	}
-	if len(eps) > 0 {
+	return eps
+}
+
+// refreshProbeEndpoints repins the roll's quorum probe to the members'
+// live client endpoints (liveMemberEndpoints): every in-place
+// replacement recreates the member's Service, moving its client
+// NodePort, so the endpoint list the probe was built from is dead once
+// the last not-yet-rolled member is replaced — the gate and the next
+// re-adoption would then have no reachable endpoint at all. The live
+// client (clientv3.Client) implements SetEndpoints; test fakes keep
+// their fixed membership and ignore the refresh.
+func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, placements []memberPlacement) {
+
+	setter, ok := cli.(interface{ SetEndpoints(...string) })
+	if !ok {
+		return
+	}
+	if eps := r.liveMemberEndpoints(ctx, q, placements); len(eps) > 0 {
 		setter.SetEndpoints(eps...)
 	}
 }

@@ -588,7 +588,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(cond.Reason).To(Equal("Completed"))
-			Expect(live.Status.AppliedImage).To(Equal(oldImage), "the caller persists the status; the phase only builds it")
+			// The post-roll refresh cannot reach the fake endpoints, so the
+			// pass returns on the requeue path — and the phase itself
+			// persists the applied fields there: a completed roll whose
+			// record is dropped would be re-classified and rolled again
+			// (observed live before the fix).
+			Expect(live.Status.AppliedImage).To(Equal(newImage), "a completed roll's applied state is recorded even on the requeue path")
 
 			for i := 1; i <= 3; i++ {
 				m := memberAt(i)

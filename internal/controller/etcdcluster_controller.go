@@ -129,16 +129,6 @@ func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdc
 	return r.ensurePKI(ctx, q, all)
 }
 
-// updateProbe returns the update phase's quorum probe: the injected
-// builder when set, else the clientv3 client built from the quorum's
-// client Secret.
-func (r *EtcdClusterReconciler) updateProbe(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
-	if r.buildQuorumProbe != nil {
-		return r.buildQuorumProbe(ctx, q)
-	}
-	return r.quorumClient(ctx, q)
-}
-
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/finalizers,verbs=update
