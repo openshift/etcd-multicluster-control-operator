@@ -166,6 +166,26 @@ type placementVerdict struct {
 	message string
 }
 
+// replacingMembers is the set of members evaluatePlacement must exempt
+// from the strict checks: the members being retired, plus the
+// predecessors of in-flight successors — during a same-plane replacement
+// the successor and its predecessor legitimately share a plane (and a
+// zone under clusterZone) until the roll retires the predecessor (#42,
+// ND8/ND11), and that overlap reports as Replacing, never as a
+// collision.
+func replacingMembers(placements []memberPlacement) map[string]bool {
+	exempt := map[string]bool{}
+	for _, p := range placements {
+		if p.Retiring {
+			exempt[p.Member] = true
+		}
+		if p.SuccessorOf != "" {
+			exempt[p.SuccessorOf] = true
+		}
+	}
+	return exempt
+}
+
 // evaluatePlacement checks the observed placement against the policy.
 // Under cluster every member must sit on a distinct Dataplane. Under
 // clusterZone additionally every member's observed pod zone must be known

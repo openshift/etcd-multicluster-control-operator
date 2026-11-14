@@ -289,7 +289,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		"All projected members are running the desired image")
 
 	// Health gate: probe every member with the quorum client certificate.
-	snap, err := r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
+	// The expected count carries a same-plane replacement's overlap (#42).
+	snap, err := r.probeHealth(ctx, &quorum, expectedMemberCount(&quorum, placements), status.Endpoints)
 	if err != nil {
 		log.Error(err, "Failed to probe quorum health")
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
@@ -444,9 +445,13 @@ func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *et
 // statuses, endpoints and readiness the quorum converges on, and from
 // status.placement.current: a member leaves current only once its Member
 // object is gone, which the membership engine arranges after it is out of
-// the raft member list. An unreachable plane keeps the member's previous
-// current entry: a plane that cannot be read is not a placement gap.
-// observed is the full per-member state, retiring members included.
+// the raft member list. An in-flight successor is excluded the same way
+// (#42, ND8): current lists settled members and stays at spec.members —
+// the Member object is the in-flight record — and its readiness is the
+// replacement gate's business, never the quorum's. An unreachable plane
+// keeps the member's previous current entry: a plane that cannot be read
+// is not a placement gap. observed is the full per-member state, retiring
+// members and successors included.
 func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, policy string, status *etcdclusterv1alpha1.EtcdClusterStatus,
 	anchors map[string]string) ([]etcdclusterv1alpha1.MemberStatus, bool) {
@@ -468,12 +473,15 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 		if err == nil {
 			readErr = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: m.Name}, &qm)
 		}
+		// settled: a member the quorum converges on — neither retiring nor
+		// an in-flight successor.
+		settled := !p.Retiring && p.SuccessorOf == ""
 		switch {
 		case err != nil || (readErr != nil && !apierrors.IsNotFound(readErr)):
 			// The plane or the Member cannot be read: not ready, and the
 			// previous current observation stands (dropping it would read
 			// as a gap and move a healthy member).
-			if !p.Retiring {
+			if settled {
 				allReady = false
 				if prev, ok := previous[p.DataPlane]; ok {
 					status.Placement.Current = append(status.Placement.Current, prev)
@@ -483,13 +491,13 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 			// The Member object is gone: the member has left (a retired
 			// member whose projection was cleaned, or a member not yet
 			// projected).
-			if !p.Retiring {
+			if settled {
 				allReady = false
 			}
 		default:
 			m.PodStatus = memberPodStatus(&qm)
 			m.Zone, anchors[m.Name] = observeZones(ctx, remote, &qm, policy)
-			if !p.Retiring {
+			if settled {
 				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
 					allReady = false
 				}
@@ -572,13 +580,7 @@ func (r *EtcdClusterReconciler) verifyPlacement(q *etcdclusterv1alpha1.EtcdClust
 	status *etcdclusterv1alpha1.EtcdClusterStatus, policy string, anchors map[string]string,
 	observed []etcdclusterv1alpha1.MemberStatus, placements []memberPlacement) {
 
-	retiring := map[string]bool{}
-	for _, p := range placements {
-		if p.Retiring {
-			retiring[p.Member] = true
-		}
-	}
-	v := evaluatePlacement(policy, observed, anchors, retiring)
+	v := evaluatePlacement(policy, observed, anchors, replacingMembers(placements))
 	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type: etcdclusterv1alpha1.ConditionPlacementVerified, Status: v.status,

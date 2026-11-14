@@ -204,7 +204,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 			if err := r.growMember(ctx, q, cli, p, id, ml); err != nil {
 				return err
 			}
-		} else if containsPlacement(drift.toAdd, p.DataPlane) {
+		} else if driftAdds(drift.toAdd, p.Member) {
 			if err := r.growMember(ctx, q, cli, p, 0, ml); err != nil {
 				return err
 			}
@@ -507,13 +507,14 @@ func placementEndpoints(placements []memberPlacement) []string {
 	return eps
 }
 
-// containsPlacement reports whether the drift's to-add set holds a
-// placement of the plane: a plane hosts at most one member of a quorum
-// except during a replacement, and the grow loop must not re-add the
-// successor it has already classified.
-func containsPlacement(placements []memberPlacement, dataPlane string) bool {
-	for _, p := range placements {
-		if p.DataPlane == dataPlane {
+// driftAdds reports whether the drift's to-add set holds the named
+// member: during a same-plane replacement a plane legitimately hosts two
+// members of one quorum (#42, ND8), so the grow loop must match the
+// member it grows, never the plane — matching the plane would re-add the
+// predecessor the successor is replacing.
+func driftAdds(toAdd []memberPlacement, member string) bool {
+	for _, p := range toAdd {
+		if p.Member == member {
 			return true
 		}
 	}

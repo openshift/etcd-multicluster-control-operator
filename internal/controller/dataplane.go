@@ -80,6 +80,15 @@ type memberPlacement struct {
 	// excluded from the statuses and projections the quorum converges on.
 	Retiring bool
 
+	// SuccessorOf names the member this placement replaces (#42, ND8): set
+	// for the in-flight successor of a same-plane replacement, which is a
+	// Member object rather than a placement entry — current lists settled
+	// members and target does not move, so the successor joins the
+	// placements here, derived from its successor-of annotation, until the
+	// roll flips current to name it. Empty for every settled member,
+	// including a successor whose predecessor is gone.
+	SuccessorOf string
+
 	// Exists reports that the Member CR is present on the plane. Bootstrapped
 	// that its spec already carries the bootstrap member list (founding
 	// adoption or learner join done), State its initialClusterState, and
@@ -620,6 +629,7 @@ type planeState struct {
 	entry   etcdclusterv1alpha1.PlacementMember
 	dp      *etcdclusterv1alpha1.Dataplane
 	current *memberv1alpha1.Member
+	remote  client.Client
 }
 
 // placementOf reads a live Member into a placement: the adopted node and
@@ -685,7 +695,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if err != nil {
 			return nil, fmt.Errorf("reading Member on %s: %w", e.Name, err)
 		}
-		planes = append(planes, planeState{entry: e, dp: dp, current: current})
+		planes = append(planes, planeState{entry: e, dp: dp, current: current, remote: remote})
 	}
 
 	// Zones the cluster's existing members hold: a new member must avoid
@@ -724,5 +734,50 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		}
 		placements = append(placements, p)
 	}
+
+	// In-flight successors (#42, ND8): a same-plane replacement's successor
+	// is a Member object, not a placement entry — current lists settled
+	// members and target does not move. The membership engine must still
+	// converge on it (learner add, catch up, promote), so every Member
+	// annotated successor-of in the quorum's namespace on the planes it
+	// uses joins the placements here, derived from the objects themselves
+	// rather than a new API field.
+	placed := map[string]bool{}
+	for _, p := range placements {
+		placed[p.Member] = true
+	}
+	for _, ps := range planes {
+		var members memberv1alpha1.MemberList
+		if err := ps.remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
+			return nil, fmt.Errorf("listing Members on %s: %w", ps.entry.Name, err)
+		}
+		for i := range members.Items {
+			m := &members.Items[i]
+			pred := m.Annotations[successorOfAnnotation]
+			if pred == "" || placed[m.Name] {
+				continue
+			}
+			p := placementOf(etcdclusterv1alpha1.PlacementMember{Name: ps.entry.Name, Member: m.Name}, m)
+			p.SuccessorOf = pred
+			placements = append(placements, p)
+			placed[m.Name] = true
+		}
+	}
 	return placements, nil
+}
+
+// expectedMemberCount is the quorum size the health gate expects in the
+// raft member list: spec.members, plus one per in-flight successor — a
+// same-plane replacement deliberately holds the successor and its
+// predecessor together until the roll retires the predecessor (#42,
+// ND8), and that overlap is the mechanic working, not a membership
+// failure.
+func expectedMemberCount(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) int {
+	expected := int(q.Spec.Members)
+	for _, p := range placements {
+		if p.SuccessorOf != "" {
+			expected++
+		}
+	}
+	return expected
 }

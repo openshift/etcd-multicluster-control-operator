@@ -52,6 +52,16 @@ const (
 // of the Member it replaced (#42 ND2).
 const replacedFromAnnotation = "etcd-multicluster.managed.openshift.io/replaced-from"
 
+// successorOfAnnotation marks a replacement successor Member with the
+// name of the member it replaces (#42, ND8): the successor lands on the
+// SAME Dataplane, in the same zone, as its predecessor, so the two
+// coexist there for the learner catch-up. The Member object carrying
+// this annotation is the in-flight record of a replacement — it is not
+// added to status.placement.current (which lists settled members and
+// stays at spec.members) or target (which does not move); the placement
+// resolver derives placements from it instead.
+const successorOfAnnotation = "etcd-multicluster.managed.openshift.io/successor-of"
+
 // observedOf builds the observed side of the update classification from
 // the quorum's recorded state: the delivered version and image of the
 // last successful roll, and the etcd line the members actually report.
