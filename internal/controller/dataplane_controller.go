@@ -377,13 +377,10 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	return ""
 }
 
-// Reasons an evacuation can be blocked for a cluster (the
-// EvacuationBlocked condition's reason).
-const (
-	reasonNoSpare               = "NoSpareDataplane"
-	reasonNoZoneCompatibleSpare = "NoZoneCompatibleSpare"
-	reasonNotBlocked            = "NotBlocked"
-)
+// reasonNotBlocked is the EvacuationBlocked condition's healthy value;
+// the blocking reasons (NoSpareDataplane, NoZoneCompatibleSpare) live
+// with the placement selector in placement.go.
+const reasonNotBlocked = "NotBlocked"
 
 // spareChoice is pickSpare's verdict: the chosen plane, or why none was.
 type spareChoice struct {
