@@ -349,30 +349,36 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 	cli quorumProbe, dps []etcdclusterv1alpha1.Dataplane, placements []memberPlacement) (bool, error) {
 
 	target := q.Spec.Image
+
+	// A retiring member whose Member object still exists is a gap
+	// replacement in flight (the selector admitted another plane for it):
+	// wait for its retirement — its replacement is gated in phase 1 —
+	// before the roll starts anything else. One replacement at a time.
+	for _, p := range placements {
+		if !p.Retiring {
+			continue
+		}
+		if !planeExists(dps, p.DataPlane) {
+			continue // the plane object is gone: its member leaves with it
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return false, err
+		}
+		var qm memberv1alpha1.Member
+		err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm)
+		switch {
+		case apierrors.IsNotFound(err):
+			continue // retired and cleaned: its replacement is a settled member
+		case err != nil:
+			return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+		}
+		r.replacing(ctx, q, "waiting for member %s to leave the deleted, not-Ready or missing plane %s", p.Member, p.DataPlane)
+		return false, nil
+	}
+
 	order := orderLeaderLast(settledPlacements(placements), leaderEndpoint(ctx, cli, placementEndpoints(placements)))
 	for _, p := range order {
-		if p.Retiring {
-			// A gap replacement is in flight (the selector admitted
-			// another plane for this member): wait for its retirement —
-			// the replacement itself is gated in phase 1.
-			if !planeExists(dps, p.DataPlane) {
-				continue // the plane object is gone: its member leaves with it
-			}
-			remote, err := r.dataplaneClient(ctx, p.DataPlane)
-			if err != nil {
-				return false, err
-			}
-			var qm memberv1alpha1.Member
-			err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm)
-			switch {
-			case apierrors.IsNotFound(err):
-				continue // retired and cleaned: its replacement is a settled member
-			case err != nil:
-				return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
-			}
-			r.replacing(ctx, q, "waiting for member %s to leave the deleted, not-Ready or missing plane %s", p.Member, p.DataPlane)
-			return false, nil
-		}
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
 			return false, err
