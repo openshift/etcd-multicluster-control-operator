@@ -204,10 +204,18 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 
 	// Refresh health and versions after the roll, against the members'
 	// LIVE endpoints: every replacement moved a client NodePort, so the
-	// status snapshot this pass started from is stale.
+	// status snapshot this pass started from is stale. The live list is
+	// written back into the status under construction, so the caller's
+	// persist publishes endpoints that answer — a status naming dead
+	// ports starves every reader (clients, the VIP retarget, the next
+	// pass) until a later full pass catches up (observed live: the
+	// suite's etcdctl hit connection-refused on the pre-roll ports the
+	// moment the roll completed).
 	eps := r.liveMemberEndpoints(ctx, q, placements)
 	if len(eps) == 0 {
 		eps = status.Endpoints
+	} else {
+		status.Endpoints = eps
 	}
 	snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), eps)
 	if err != nil || !snap.Healthy {
@@ -217,11 +225,13 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		// would otherwise drop it, re-classifying the completed move and
 		// rolling again (observed live: a patch roll that completed and
 		// then rolled the quorum over and over without ever advancing
-		// appliedImage). Only the applied fields are persisted — the
-		// status under construction is not the phase's to write here.
+		// appliedImage). Only the applied fields and the live endpoints
+		// are persisted — the rest of the status under construction is
+		// not the phase's to write here.
 		updated := q.DeepCopy()
 		updated.Status.AppliedImage = status.AppliedImage
 		updated.Status.AppliedVersion = status.AppliedVersion
+		updated.Status.Endpoints = status.Endpoints
 		if perr := r.persistStatus(ctx, updated); perr != nil {
 			return ctrl.Result{}, perr
 		}
