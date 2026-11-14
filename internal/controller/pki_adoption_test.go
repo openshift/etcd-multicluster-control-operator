@@ -89,7 +89,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 
 	It("re-issues for the new node when the member moved", func() {
 		cert := issue(memberPlacement{
-			Quorum: pq, DataPlane: pplan, NodeName: node(1), NodeIP: addr(1),
+			Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan, NodeName: node(1), NodeIP: addr(1),
 			ObservedNodeName: node(2), ObservedNodeIP: addr(2), PVCBacked: true,
 		})
 		Expect(cert.Spec.IPAddresses).To(ConsistOf(addr(2)))
@@ -98,7 +98,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 
 	It("keeps the adopted node's names for a hostPath member observed elsewhere", func() {
 		cert := issue(memberPlacement{
-			Quorum: pq, DataPlane: pplan, NodeName: node(1), NodeIP: addr(1),
+			Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan, NodeName: node(1), NodeIP: addr(1),
 			ObservedNodeName: node(2), ObservedNodeIP: addr(2),
 		})
 		Expect(cert.Spec.IPAddresses).To(ConsistOf(addr(1)))

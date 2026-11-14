@@ -57,7 +57,7 @@ var _ = Describe("member read-back ports", func() {
 			placement(fixtureDP1, "10.0.0.1", 31001, 32001),
 			placement(fixtureDP2, "10.0.0.2", 0, 0), // not projected/reconciled yet
 		}
-		peers, ready := bootstrapPeerList(q, partial)
+		peers, ready := bootstrapPeerList(partial)
 		Expect(ready).To(BeFalse())
 		Expect(peers).To(BeNil(), "no member may start against an incomplete member list")
 
@@ -66,7 +66,7 @@ var _ = Describe("member read-back ports", func() {
 			placement(fixtureDP2, "10.0.0.2", 31002, 32002),
 			placement(fixtureDP3, "10.0.0.3", 31003, 32003),
 		}
-		peers, ready = bootstrapPeerList(q, full)
+		peers, ready = bootstrapPeerList(full)
 		Expect(ready).To(BeTrue())
 		Expect(peers).To(HaveLen(3))
 		Expect(peers[1].Name).To(Equal("c-dp2"))

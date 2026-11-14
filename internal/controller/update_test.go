@@ -517,7 +517,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 	}
 
 	persistApplied := func(image, delivered string) {
+		// The placement target is restored after the create: the
+		// apiserver returns a created object with an empty status, which
+		// would otherwise wipe it.
+		target := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Target...)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 		if image != "" {
 			q.Status.AppliedImage = image

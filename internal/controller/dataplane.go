@@ -151,7 +151,7 @@ func (p *memberPlacement) adopt() {
 // then it returns (nil, false) and the control operator withholds
 // spec.initialCluster so no member starts against an incomplete member list
 // (ADR-0030, ADR-0036).
-func bootstrapPeerList(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) ([]memberv1alpha1.MemberPeer, bool) {
+func bootstrapPeerList(placements []memberPlacement) ([]memberv1alpha1.MemberPeer, bool) {
 	peers := make([]memberv1alpha1.MemberPeer, 0, len(placements))
 	for _, p := range placements {
 		if p.PeerNodePort == 0 || !p.adopted() {

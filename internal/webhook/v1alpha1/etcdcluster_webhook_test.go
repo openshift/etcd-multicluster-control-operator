@@ -77,6 +77,13 @@ func quorumWithShape(name string, members int32) *etcdclusterv1alpha1.EtcdCluste
 	}
 }
 
+// Unstructured manifest keys the raw-quorum probes write.
+const (
+	keyName = "name"
+	keyHost = "host"
+	keyPort = "port"
+)
+
 // rawQuorumWithEndpoint builds an unstructured quorum carrying the
 // endpoint verbatim: values the typed API cannot express (an explicit
 // port 0 is dropped by omitempty before the schema ever sees it) must
@@ -85,7 +92,7 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]any) *unstructured.U
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",
 		"kind":       "EtcdCluster",
-		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"metadata":   map[string]any{keyName: name, "namespace": "default"},
 		"spec": map[string]any{
 			"members":          int64(3),
 			"image":            validImage,
@@ -459,11 +466,11 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			// silently stripped — which is the no-migration decision's
 			// visible surface.
 			raw := rawQuorumWithEndpoint("quorum-no-planes",
-				map[string]any{"host": fixtureVIPHost, "port": int64(22379)})
+				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(22379)})
 			raw.Object["spec"].(map[string]any)["dataplanes"] = []any{
-				map[string]any{"name": fixtureDP1},
-				map[string]any{"name": fixtureDP2},
-				map[string]any{"name": fixtureDP3},
+				map[string]any{keyName: fixtureDP1},
+				map[string]any{keyName: fixtureDP2},
+				map[string]any{keyName: fixtureDP3},
 			}
 			Expect(k8sClient.Create(ctx, raw)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, raw) })
@@ -527,7 +534,9 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			q.Spec.Members = 2
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("quorum size must be 1 or 3"))
+			// The CRD's enum (1;3) rejects the value at the schema, before
+			// the webhook's grammar check is reached.
+			Expect(err.Error()).To(ContainSubstring("spec.members"))
 		})
 	})
 
@@ -542,7 +551,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 		It("rejects a create with endpoint port 0", func() {
 			q := rawQuorumWithEndpoint("quorum-port-zero",
-				map[string]any{"host": fixtureVIPHost, "port": int64(0)})
+				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(0)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
@@ -550,7 +559,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 		It("rejects a create with endpoint port 65536", func() {
 			q := rawQuorumWithEndpoint("quorum-port-high",
-				map[string]any{"host": fixtureVIPHost, "port": int64(65536)})
+				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(65536)})
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))

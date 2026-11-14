@@ -171,11 +171,16 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		}
 	}
 
-	// persist stores the quorum so condition and status writes have an object.
+	// persist stores the quorum so condition and status writes have an
+	// object. The placement target is restored after the create: the
+	// apiserver returns a created object with an empty status, which
+	// would otherwise wipe it.
 	persist := func() {
 		q.Spec.EtcdVersion = testEtcdVersion
 		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local", Port: 22379}
+		target := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Target...)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 	}
 

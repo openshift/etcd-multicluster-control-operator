@@ -174,6 +174,50 @@ var _ = Describe("placement verification", func() {
 		Expect(v.reason).To(Equal(reasonPlaneCollision))
 	})
 
+	Context("a member being retired (#42, ND8/ND11)", func() {
+		// A same-plane replacement: the successor c-dp1-b and its
+		// predecessor c-dp1-a share plane dp1 and zone a for the duration
+		// of the learner catch-up.
+		overlap := []etcdclusterv1alpha1.MemberStatus{
+			member("c-dp1-a", "dp1", zoneAName), member("c-dp1-b", "dp1", zoneAName), member("c-dp2", "dp2", zoneBName),
+		}
+		retiringA := map[string]bool{"c-dp1-a": true}
+
+		It("reports the overlap as Replacing, naming the pair", func() {
+			v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, overlap, nil, retiringA)
+			Expect(v.status).To(Equal(metav1.ConditionTrue))
+			Expect(v.reason).To(Equal(reasonReplacing))
+			Expect(v.message).To(ContainSubstring("c-dp1-a is being replaced by c-dp1-b"))
+		})
+
+		It("reports a cross-plane replacement sharing only the zone as Replacing too", func() {
+			v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, []etcdclusterv1alpha1.MemberStatus{
+				member("c-dp1-a", "dp1", zoneAName), member("c-dp4-b", "dp4", zoneAName), member("c-dp2", "dp2", zoneBName),
+			}, nil, map[string]bool{"c-dp1-a": true})
+			Expect(v.status).To(Equal(metav1.ConditionTrue))
+			Expect(v.reason).To(Equal(reasonReplacing))
+			Expect(v.message).To(ContainSubstring("c-dp1-a is being replaced by c-dp4-b"))
+		})
+
+		It("still fails a duplicate that is not a replacement", func() {
+			// Two members nothing is retiring share a plane: the
+			// collision is a policy violation, not an overlap.
+			v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainCluster, []etcdclusterv1alpha1.MemberStatus{
+				member("c-dp1-a", "dp1", ""), member("c-dp1-b", "dp1", ""), member("c-dp2", "dp2", ""),
+			}, nil, map[string]bool{"c-dp2": true})
+			Expect(v.status).To(Equal(metav1.ConditionFalse))
+			Expect(v.reason).To(Equal(reasonPlaneCollision))
+		})
+
+		It("excludes the retiring member from the strict zone checks", func() {
+			// The predecessor holds zone a; the successor is observed in
+			// zone a as well (the catch-up overlap) and a third member
+			// holds b - clean once the predecessor is excluded.
+			v := evaluatePlacement(etcdclusterv1alpha1.FailureDomainClusterZone, overlap, nil, retiringA)
+			Expect(v.reason).To(Equal(reasonReplacing), "not a ZoneCollision")
+		})
+	})
+
 	Context("conditions and events", func() {
 		var (
 			r      *EtcdClusterReconciler

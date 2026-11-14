@@ -318,18 +318,23 @@ var _ = Describe("Dataplane controller", func() {
 
 	// newCluster creates an EtcdCluster on the named planes and reports it
 	// settled and healthy for its current generation.
+	// newCluster creates an EtcdCluster on the named planes and reports it
+	// settled and healthy for its current generation. The placement is
+	// written after the create: the apiserver returns a created object
+	// with an empty status, which would otherwise wipe it.
 	newCluster := func(name string, healthy bool, dps ...string) *etcdclusterv1alpha1.EtcdCluster {
-		c := clusterOn(dps...)
-		c.Name = name
-		for i := range c.Status.Placement.Current {
-			c.Status.Placement.Current[i].Member = memberName(name, c.Status.Placement.Current[i].Name)
-		}
+		c := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace}}
 		c.Spec.Members = int32(len(dps))
 		c.Spec.Image = fixtureImage
 		c.Spec.EtcdVersion = fixtureVersion
 		c.Spec.DeliveredVersion = fixtureDeliveredVersion
 		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com", Port: 22379}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+		for _, dp := range dps {
+			c.Status.Placement.Current = append(c.Status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
+				Name: dp, Member: memberName(name, dp),
+			})
+		}
 		status := metav1.ConditionTrue
 		if !healthy {
 			status = metav1.ConditionFalse
@@ -342,16 +347,16 @@ var _ = Describe("Dataplane controller", func() {
 		return c
 	}
 
-	// moveCluster simulates the cluster controller's re-selection: the
-	// member leaves the retiring plane for its replacement, in both the
-	// observed and the target placement.
-	moveCluster := func(name, from, to string) {
+	// moveCluster simulates the cluster controller's re-selection off the
+	// draining evac-dp1: the member leaves the retiring plane for its
+	// replacement, in both the observed and the target placement.
+	moveCluster := func(name, to string) {
 		var c etcdclusterv1alpha1.EtcdCluster
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: fixtureNamespace, Name: name}, &c)).To(Succeed())
 		replace := func(entries []etcdclusterv1alpha1.PlacementMember) []etcdclusterv1alpha1.PlacementMember {
 			out := make([]etcdclusterv1alpha1.PlacementMember, 0, len(entries))
 			for _, pm := range entries {
-				if pm.Name != from {
+				if pm.Name != fixtureEvacDP1 {
 					out = append(out, pm)
 				}
 			}
@@ -566,7 +571,7 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(blocked.Status).To(Equal(metav1.ConditionFalse))
 
 		By("releasing once the cluster's members have left the plane and no projection remains")
-		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
+		moveCluster("evac-c1", fixtureEvacDP4)
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = getDP(fixtureEvacDP1)
@@ -589,7 +594,7 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(currentPlanes("evac-c1")).To(Equal([]string{fixtureEvacDP1}), "nothing moves until the cluster re-selects")
 
 		By("the cluster controller settling on the new placement without a history entry for evac-dp1")
-		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
+		moveCluster("evac-c1", fixtureEvacDP4)
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = getDP(fixtureEvacDP1)
@@ -747,12 +752,12 @@ var _ = Describe("Dataplane controller", func() {
 			"each cluster is reported on its own")
 
 		By("each cluster leaving on its own schedule")
-		moveCluster("evac-c1", fixtureEvacDP1, fixtureEvacDP4)
+		moveCluster("evac-c1", fixtureEvacDP4)
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred(), "a cluster still placed holds the finalizer")
-		moveCluster("evac-c2", fixtureEvacDP1, "evac-dp5")
+		moveCluster("evac-c2", "evac-dp5")
 		_, err = reconcileDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = getDP(fixtureEvacDP1)

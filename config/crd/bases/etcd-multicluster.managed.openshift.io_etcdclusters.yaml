@@ -511,6 +511,7 @@ spec:
                   reports of a control decision, never owner declarations: the spec
                   says how many members the quorum has, not which planes host them
                   (#42, ND3'). When omitted, no placement has been selected yet.
+                minProperties: 1
                 properties:
                   current:
                     description: |-
@@ -556,6 +557,7 @@ spec:
                       - name
                       type: object
                     maxItems: 3
+                    minItems: 1
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
@@ -606,6 +608,7 @@ spec:
                       - name
                       type: object
                     maxItems: 3
+                    minItems: 1
                     type: array
                     x-kubernetes-list-map-keys:
                     - name

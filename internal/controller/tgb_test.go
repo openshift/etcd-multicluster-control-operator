@@ -174,7 +174,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 				Data:       map[string][]byte{"ca.crt": []byte("ca"), "tls.crt": []byte("crt"), "tls.key": []byte("key")},
 			})).To(Succeed())
 		}
-		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.2"},
+		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", Member: "quorum-external-dp1", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.2"},
 			nil, clusterStateNew, false, "", nil)).To(Succeed())
 		_, err = getTGB(ctx, remote, "quorum-external", "quorum-external-dp1")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())

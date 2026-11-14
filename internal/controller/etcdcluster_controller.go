@@ -453,7 +453,7 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 
 	previous := placementPlaneEntries(q.Status.Placement.Current)
 	allReady := true
-	var observed []etcdclusterv1alpha1.MemberStatus
+	observed := make([]etcdclusterv1alpha1.MemberStatus, 0, len(placements))
 	for _, p := range placements {
 		m := etcdclusterv1alpha1.MemberStatus{
 			Name:              p.Member,

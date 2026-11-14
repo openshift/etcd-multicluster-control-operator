@@ -89,7 +89,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault},
 		}
 		placement := memberPlacement{
-			Quorum: q.Name, Member: memberName(q.Name, name + "-plane"), DataPlane: name + "-plane", NodeIP: "10.0.0.1",
+			Quorum: q.Name, Member: memberName(q.Name, name+"-plane"), DataPlane: name + "-plane", NodeIP: "10.0.0.1",
 		}
 		placement.NodeName = placement.DataPlane + "-node"
 		hubSecrets(q.Name, memberName(q.Name, placement.DataPlane))

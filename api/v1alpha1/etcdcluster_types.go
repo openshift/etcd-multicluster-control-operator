@@ -450,7 +450,10 @@ type MemberStatus struct {
 // converging on (target) — the StatefulSet current/target reporting
 // pattern. The control operator owns both and never writes the quorum's
 // spec (#42, ND3'). A settled quorum's target equals its current; a
-// version update never changes placement (#42, ND8).
+// version update never changes placement (#42, ND8). At least one of
+// the two sets is set whenever the placement is.
+//
+// +kubebuilder:validation:MinProperties=1
 type PlacementStatus struct {
 	// current is the observed placement: one entry per member whose
 	// Member object exists on its plane. A member being retired leaves it
@@ -460,6 +463,7 @@ type PlacementStatus struct {
 	// +optional
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
 	Current []PlacementMember `json:"current,omitempty"`
 
@@ -473,6 +477,7 @@ type PlacementStatus struct {
 	// +optional
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
 	Target []PlacementMember `json:"target,omitempty"`
 }

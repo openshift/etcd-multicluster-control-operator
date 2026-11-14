@@ -147,7 +147,7 @@ var _ = Describe("EtcdCluster status persistence", func() {
 
 		var live etcdclusterv1alpha1.EtcdCluster
 		Expect(server.Get(ctx, key, &live)).To(Succeed())
-		Expect(live.Spec.Image).To(Equal(fixtureImage + "-repinned"),
+		Expect(live.Spec.Image).To(Equal(fixtureImage+"-repinned"),
 			"the status retry must not revert the spec")
 		Expect(meta.FindStatusCondition(live.Status.Conditions, conditionUpdating).Status).
 			To(Equal(metav1.ConditionFalse))

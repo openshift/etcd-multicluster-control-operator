@@ -96,7 +96,7 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 					placements[i].adopt()
 				}
 			}
-			initialCluster, _ = bootstrapPeerList(q, activePlacements(placements))
+			initialCluster, _ = bootstrapPeerList(activePlacements(placements))
 		}
 	}
 
