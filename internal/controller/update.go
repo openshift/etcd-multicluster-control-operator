@@ -785,6 +785,12 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 			if err := r.replaceMemberForPatch(ctx, q, remote, member, q.Spec.Image); err != nil {
 				return fmt.Errorf("replacing Member %s: %w", member, err)
 			}
+			// The replacement moved the member's client NodePort: repin the
+			// probe to the live member endpoints before re-adopting the peer
+			// port, or the LAST replacement leaves the probe with no
+			// reachable endpoint at all (the list it was built from is the
+			// pre-roll status).
+			r.refreshProbeEndpoints(ctx, q, cli, placements)
 			// ND2: the successor's recreated Service has NEW NodePorts —
 			// re-adopt the peer port into the raft before the next member
 			// is rolled, while the survivors can commit the conf change.
@@ -897,6 +903,43 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	r.record(q, "Normal", "MemberReplacedInPlace", fmt.Sprintf(
 		"Member %s replaced in place on %s, data retained (predecessor UID %s)", member, targetImage, live.UID))
 	return nil
+}
+
+// refreshProbeEndpoints repins the roll's quorum probe to the members'
+// live client endpoints, read fresh from their Member statuses: every
+// in-place replacement recreates the member's Service, moving its client
+// NodePort, so the endpoint list the probe was built from (the pre-roll
+// status) is dead once the last not-yet-rolled member is replaced — the
+// gate and the next re-adoption would then have no reachable endpoint at
+// all. The live client (clientv3.Client) implements SetEndpoints; test
+// fakes keep their fixed membership and ignore the refresh.
+func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, placements []memberPlacement) {
+
+	setter, ok := cli.(interface{ SetEndpoints(...string) })
+	if !ok {
+		return
+	}
+	var eps []string
+	for _, p := range placements {
+		if p.Retiring {
+			continue // a retiring member's endpoint is going away
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			continue
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			continue
+		}
+		if qm.Status.ClientNodePort != 0 && qm.Spec.Advertisement.Address != "" {
+			eps = append(eps, fmt.Sprintf("https://%s:%d", qm.Spec.Advertisement.Address, qm.Status.ClientNodePort))
+		}
+	}
+	if len(eps) > 0 {
+		setter.SetEndpoints(eps...)
+	}
 }
 
 // readoptSuccessorPort re-adopts an in-place successor's new peer NodePort
