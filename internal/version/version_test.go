@@ -74,3 +74,41 @@ var _ = Describe("String", func() {
 		Expect(version.Version{3, 6, 16}.String()).To(Equal("3.6.16"))
 	})
 })
+
+var _ = Describe("Line", func() {
+	DescribeTable("rendering the major.minor line",
+		func(v version.Version, expected string) {
+			Expect(v.Line()).To(Equal(expected))
+		},
+		Entry("etcd line", version.Version{3, 6, 16}, "3.6"),
+		Entry("OCP line", version.Version{4, 22, 19}, "4.22"),
+		Entry("zero version", version.Version{}, "0.0"),
+	)
+})
+
+var _ = Describe("Delta", func() {
+	DescribeTable("classifying the move to the target side",
+		func(a, b version.Version, expected version.Kind) {
+			Expect(version.Delta(a, b)).To(Equal(expected))
+		},
+		// 4.22.19 -> 5.0.0 crosses the major component (the plan's table
+		// calls it a delivered-minor move; the rung crossing is what
+		// matters, and both Minor and Major route to a replacement).
+		Entry("delivered major 4.22.19 -> 5.0.0", version.Version{4, 22, 19}, version.Version{5, 0, 0}, version.Major),
+		Entry("etcd minor 3.6.16 -> 3.7.0", version.Version{3, 6, 16}, version.Version{3, 7, 0}, version.Minor),
+		Entry("delivered patch 4.22.8 -> 4.22.13", version.Version{4, 22, 8}, version.Version{4, 22, 13}, version.Patch),
+		Entry("etcd patch 3.6.13 -> 3.6.16", version.Version{3, 6, 13}, version.Version{3, 6, 16}, version.Patch),
+		Entry("same 3.6.16 -> 3.6.16", version.Version{3, 6, 16}, version.Version{3, 6, 16}, version.Same),
+		Entry("major 3.6.16 -> 4.0.0", version.Version{3, 6, 16}, version.Version{4, 0, 0}, version.Major),
+		Entry("unset source side", version.Version{}, version.Version{3, 6, 16}, version.Unknown),
+		Entry("unset target side", version.Version{3, 6, 16}, version.Version{}, version.Unknown),
+	)
+
+	It("renders kinds for update reasons and conditions", func() {
+		Expect(version.Same.String()).To(Equal("same"))
+		Expect(version.Patch.String()).To(Equal("patch"))
+		Expect(version.Minor.String()).To(Equal("minor"))
+		Expect(version.Major.String()).To(Equal("major"))
+		Expect(version.Unknown.String()).To(Equal("unknown"))
+	})
+})

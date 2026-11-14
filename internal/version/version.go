@@ -70,3 +70,61 @@ func (v Version) Before(o Version) bool {
 func (v Version) String() string {
 	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
 }
+
+// Line renders the major.minor line of v — the unit an etcd WAL format
+// belongs to ("3.6" for 3.6.16).
+func (v Version) Line() string {
+	return fmt.Sprintf("%d.%d", v.Major, v.Minor)
+}
+
+// Kind classifies the distance between two versions by the most
+// significant component that differs.
+type Kind int
+
+const (
+	// Unknown means one side is unset or was never parsed; the caller
+	// decides, and every caller in this operator fails closed.
+	Unknown Kind = iota
+	// Same means the versions are equal.
+	Same
+	// Patch means only the patch component differs.
+	Patch
+	// Minor means the minor component differs within one major line.
+	Minor
+	// Major means the major component differs.
+	Major
+)
+
+// String renders the kind for update reasons and conditions.
+func (k Kind) String() string {
+	switch k {
+	case Same:
+		return "same"
+	case Patch:
+		return "patch"
+	case Minor:
+		return "minor"
+	case Major:
+		return "major"
+	default:
+		return "unknown"
+	}
+}
+
+// Delta classifies the move from a to b; b is the target side. A zero
+// (unset or never-parsed) side yields Unknown so the caller can fail
+// closed rather than guess a distance.
+func Delta(a, b Version) Kind {
+	if a == (Version{}) || b == (Version{}) {
+		return Unknown
+	}
+	switch {
+	case a.Major != b.Major:
+		return Major
+	case a.Minor != b.Minor:
+		return Minor
+	case a.Patch != b.Patch:
+		return Patch
+	}
+	return Same
+}
