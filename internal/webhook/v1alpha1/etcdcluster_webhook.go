@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -50,11 +51,16 @@ func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
 
 // +kubebuilder:webhook:path=/validate-etcd-multicluster-managed-openshift-io-v1alpha1-etcdcluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=create;update,versions=v1alpha1,name=vetcdcluster-v1alpha1.kb.io,admissionReviewVersions=v1
 
-// EtcdClusterCustomValidator validates EtcdCluster resources: spec.etcdVersion
-// must be a comparable X.Y.Z core, and the desired etcd version may never
-// move backwards (ADR-0018, amended by ADR-0025: the comparison uses the
-// explicit version field because digest-pinned images carry no parseable
-// tag). Every newly referenced Dataplane must exist and must not be
+// EtcdClusterCustomValidator validates EtcdCluster resources: the
+// declared versions must be comparable X.Y.Z cores
+// (spec.deliveredVersion always, spec.etcdVersion when set), the
+// delivered version may never move backwards and may not be raised
+// without a new spec.image (#42, ADR-0038: a declaration may not run
+// ahead of its delivery), and the optional etcd line, when set from
+// empty, may not sit below the versions the members report
+// (ADR-0018, amended by ADR-0025: the comparison uses the explicit
+// version fields because digest-pinned images carry no parseable tag).
+// Every newly referenced Dataplane must exist and must not be
 // deleting (ADR-0027), and under failureDomain clusterZone must have
 // reconciled zones; failureDomain itself is immutable (#8, ADR-0036).
 type EtcdClusterCustomValidator struct {
@@ -65,6 +71,9 @@ type EtcdClusterCustomValidator struct {
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
 func (v *EtcdClusterCustomValidator) ValidateCreate(ctx context.Context, obj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
 	etcdclusterlog.Info("Validation for EtcdCluster upon creation", "name", obj.GetName())
+	if err := validateDeliveredVersion(obj); err != nil {
+		return nil, err
+	}
 	if err := validateEtcdVersion(obj); err != nil {
 		return nil, err
 	}
@@ -78,6 +87,9 @@ func (v *EtcdClusterCustomValidator) ValidateCreate(ctx context.Context, obj *et
 func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
 	etcdclusterlog.Info("Validation for EtcdCluster upon update", "name", newObj.GetName())
 
+	if err := validateDeliveredVersion(newObj); err != nil {
+		return nil, err
+	}
 	if err := validateEtcdVersion(newObj); err != nil {
 		return nil, err
 	}
@@ -93,27 +105,13 @@ func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 	if err := v.validateDataplaneReferences(ctx, oldObj, newObj); err != nil {
 		return nil, err
 	}
-	if oldObj.Spec.EtcdVersion == newObj.Spec.EtcdVersion {
-		return nil, nil
+	if err := validateDeliveredForwardOnly(oldObj, newObj); err != nil {
+		return nil, err
 	}
-
-	// Downgrade guard (ADR-0018/0025): compare the explicit version
-	// fields. An old object without an etcdVersion (pre-ADR-0025) cannot
-	// be compared; the new field itself was already checked above.
-	oldV, ok := version.Parse(oldObj.Spec.EtcdVersion)
-	if !ok {
-		return nil, nil
+	if err := validateDeliveredImageMove(oldObj, newObj); err != nil {
+		return nil, err
 	}
-	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
-	if newV.Before(oldV) {
-		return nil, apierrors.NewInvalid(
-			etcdClusterGroupKind,
-			newObj.Name, field.ErrorList{
-				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
-					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
-			})
-	}
-	return nil, nil
+	return nil, validateEtcdVersionTransition(oldObj, newObj)
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type EtcdCluster.
@@ -122,10 +120,30 @@ func (v *EtcdClusterCustomValidator) ValidateDelete(_ context.Context, obj *etcd
 	return nil, nil
 }
 
-// validateEtcdVersion requires a parseable X.Y.Z core so every admitted
-// quorum participates in downgrade ordering (ADR-0018/0025). The image
-// reference itself is not parsed: digest pins carry no version.
+// validateDeliveredVersion requires a parseable X.Y.Z core so every
+// admitted quorum participates in delivered ordering (#42). Pre-release
+// strings are rejected by shape: they carry no ordering the operator
+// could rely on. The image reference itself is not parsed: digest pins
+// carry no version.
+func validateDeliveredVersion(obj *etcdclusterv1alpha1.EtcdCluster) error {
+	if _, ok := version.Parse(obj.Spec.DeliveredVersion); ok {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		etcdClusterGroupKind,
+		obj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "deliveredVersion"), obj.Spec.DeliveredVersion,
+				"deliveredVersion must be an X.Y.Z version (for example 5.1.0); pre-release strings are rejected"),
+		})
+}
+
+// validateEtcdVersion requires a parseable X.Y.Z core whenever the
+// optional etcd line is declared (ADR-0018/0025, #42). An omitted line
+// is admitted: deliveredVersion carries the declared intent.
 func validateEtcdVersion(obj *etcdclusterv1alpha1.EtcdCluster) error {
+	if obj.Spec.EtcdVersion == "" {
+		return nil
+	}
 	if _, ok := version.Parse(obj.Spec.EtcdVersion); ok {
 		return nil
 	}
@@ -133,8 +151,119 @@ func validateEtcdVersion(obj *etcdclusterv1alpha1.EtcdCluster) error {
 		etcdClusterGroupKind,
 		obj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "etcdVersion"), obj.Spec.EtcdVersion,
-				"etcdVersion must be an X.Y.Z version core (for example 3.6.16)"),
+				"etcdVersion must be an X.Y.Z version core (for example 3.6.16) when set"),
 		})
+}
+
+// validateDeliveredForwardOnly rejects a delivered version below the
+// floor of what the quorum has already declared or applied (#42): the
+// floor is the maximum of the old spec and the old
+// status.appliedVersion, each when parseable. A pre-#42 object without
+// a parseable floor cannot be compared; the new field itself was
+// already shape-checked.
+func validateDeliveredForwardOnly(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	floor, haveFloor := version.Parse(oldObj.Spec.DeliveredVersion)
+	if applied, ok := version.Parse(oldObj.Status.AppliedVersion); ok && (!haveFloor || floor.Before(applied)) {
+		floor, haveFloor = applied, true
+	}
+	if !haveFloor {
+		return nil
+	}
+	newV, _ := version.Parse(newObj.Spec.DeliveredVersion)
+	if newV.Before(floor) {
+		return apierrors.NewInvalid(
+			etcdClusterGroupKind,
+			newObj.Name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deliveredVersion"), newObj.Spec.DeliveredVersion,
+					fmt.Sprintf("delivered version may never move backwards (was %s, applied %s, requested %s)",
+						oldObj.Spec.DeliveredVersion, oldObj.Status.AppliedVersion, newObj.Spec.DeliveredVersion)),
+			})
+	}
+	return nil
+}
+
+// validateDeliveredImageMove rejects raising deliveredVersion without
+// changing spec.image (ND4, #42): a declaration may not run ahead of
+// its delivery. A respin — the image changes while the delivered
+// version stays — remains legal.
+func validateDeliveredImageMove(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	oldV, oldOK := version.Parse(oldObj.Spec.DeliveredVersion)
+	newV, newOK := version.Parse(newObj.Spec.DeliveredVersion)
+	if !oldOK || !newOK || newV.Before(oldV) {
+		// A backwards move is the forward-only rule's to reject; an
+		// unparseable side belongs to a pre-#42 object.
+		return nil
+	}
+	if oldV == newV || newObj.Spec.Image != oldObj.Spec.Image {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		etcdClusterGroupKind,
+		newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "deliveredVersion"), newObj.Spec.DeliveredVersion,
+				"raising deliveredVersion requires a new spec.image: a declaration may not run ahead of its delivery"),
+		})
+}
+
+// validateEtcdVersionTransition enforces the ordering rules of the
+// optional etcd line (ADR-0018/0025, #42): clearing the line is
+// admitted; setting it from empty is admitted only at or above the
+// versions the members report; and the set-to-set case may never move
+// backwards (etcd supports rolling upgrades only). An old object
+// without a parseable line (pre-ADR-0025) cannot be compared; the new
+// field itself was already shape-checked.
+func validateEtcdVersionTransition(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	switch {
+	case newObj.Spec.EtcdVersion == "":
+		return nil
+	case oldObj.Spec.EtcdVersion == "":
+		return validateEtcdVersionAboveObserved(oldObj, newObj)
+	}
+	oldV, ok := version.Parse(oldObj.Spec.EtcdVersion)
+	if !ok {
+		return nil
+	}
+	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
+	if newV.Before(oldV) {
+		return apierrors.NewInvalid(
+			etcdClusterGroupKind,
+			newObj.Name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
+					fmt.Sprintf("etcd version downgrade from %s to %s is not allowed: etcd supports rolling upgrades only", oldV, newV)),
+			})
+	}
+	return nil
+}
+
+// validateEtcdVersionAboveObserved rejects setting the etcd line from
+// empty below the highest version any member reports through its
+// health probe (#42): the fleet's observed state is the floor the
+// declaration must meet. Unparseable reports are not floors.
+func validateEtcdVersionAboveObserved(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	newV, _ := version.Parse(newObj.Spec.EtcdVersion)
+	var highest version.Version
+	var observed []string
+	found := false
+	for i := range oldObj.Status.MemberStatuses {
+		reported := oldObj.Status.MemberStatuses[i].ServerVersion
+		if reported == "" {
+			continue
+		}
+		observed = append(observed, reported)
+		if v, ok := version.Parse(reported); ok && (!found || highest.Before(v)) {
+			highest, found = v, true
+		}
+	}
+	if found && newV.Before(highest) {
+		return apierrors.NewInvalid(
+			etcdClusterGroupKind,
+			newObj.Name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "etcdVersion"), newObj.Spec.EtcdVersion,
+					fmt.Sprintf("etcdVersion may not be set below the versions the members run (%s)",
+						strings.Join(observed, ", "))),
+			})
+	}
+	return nil
 }
 
 // validateShape enforces the size grammar (ADR-0019): members is 1 or 3,

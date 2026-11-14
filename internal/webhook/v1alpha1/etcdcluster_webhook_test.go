@@ -127,9 +127,9 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			},
 			Entry("admits a core version", fixtureVersion, true),
 			Entry("admits a v-prefixed core", "v3.6.16", true),
+			Entry("admits an omitted line since #42", "", true),
 			Entry("rejects an OCP-style tag", "5.1", false),
 			Entry("rejects :latest-style text", "latest", false),
-			Entry("rejects an empty version", "", false),
 		)
 
 		DescribeTable("ValidateUpdate",
@@ -179,6 +179,131 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("X.Y.Z"))
+		})
+	})
+
+	Context("validating the delivered version (#42)", func() {
+		DescribeTable("ValidateCreate shape",
+			func(delivered string, admitted bool) {
+				obj.Spec.DeliveredVersion = delivered
+				_, err := validator.ValidateCreate(ctx, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("deliveredVersion"))
+			},
+			Entry("admits a delivered rung", "5.1.0", true),
+			Entry("rejects an OCP-style tag", "5.1", false),
+			Entry("rejects a pre-release string", "5.1.0-rc.1", false),
+			Entry("rejects an empty value", "", false),
+		)
+
+		It("names the pre-release rejection in the message", func() {
+			obj.Spec.DeliveredVersion = "5.1.0-rc.1"
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("pre-release strings are rejected"))
+		})
+
+		DescribeTable("ValidateUpdate forward-only ordering",
+			func(oldSpec, oldApplied, newDelivered, newImage string, admitted bool) {
+				oldObj.Spec.DeliveredVersion = oldSpec
+				oldObj.Status.AppliedVersion = oldApplied
+				obj.Spec.DeliveredVersion = newDelivered
+				if newImage != "" {
+					obj.Spec.Image = newImage
+				}
+				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("may never move backwards"))
+			},
+			Entry("admits an advance with a new image", "5.0.0", "5.0.0", "5.1.0", "img@2", true),
+			Entry("admits holding the applied version", "5.0.0", "5.1.0", "5.1.0", "img@2", true),
+			Entry("rejects a move below the old spec", "5.1.0", "", "5.0.0", "img@2", false),
+			Entry("rejects a move below the applied version", "5.0.0", "5.1.0", "5.0.9", "img@2", false),
+			Entry("admits a pre-#42 object without a floor", "", "", "4.20.0", "img@2", true),
+		)
+
+		It("names was, applied and requested in the backwards message", func() {
+			oldObj.Spec.DeliveredVersion = "5.0.0"
+			oldObj.Status.AppliedVersion = "5.1.0"
+			obj.Spec.DeliveredVersion = "5.0.9"
+			obj.Spec.Image = "img@2"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("was 5.0.0, applied 5.1.0, requested 5.0.9"))
+		})
+
+		It("rejects raising deliveredVersion without a new image (ND4)", func() {
+			oldObj.Spec.DeliveredVersion = "5.0.0"
+			obj.Spec.DeliveredVersion = "5.1.0"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("raising deliveredVersion requires a new spec.image"))
+			Expect(err.Error()).To(ContainSubstring("may not run ahead of its delivery"))
+		})
+
+		It("admits raising deliveredVersion with a new image", func() {
+			oldObj.Spec.DeliveredVersion = "5.0.0"
+			obj.Spec.DeliveredVersion = "5.1.0"
+			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("admits a respin: new image at the same delivered version", func() {
+			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+	})
+
+	Context("validating the optional etcd line (#42)", func() {
+		It("admits clearing the line", func() {
+			oldObj.Spec.EtcdVersion = fixtureVersion
+			obj.Spec.EtcdVersion = ""
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		DescribeTable("setting the line from empty against the observed members",
+			func(observed []string, set string, admitted bool) {
+				oldObj.Spec.EtcdVersion = ""
+				for _, v := range observed {
+					oldObj.Status.MemberStatuses = append(oldObj.Status.MemberStatuses,
+						etcdclusterv1alpha1.MemberStatus{Name: "m", ServerVersion: v})
+				}
+				obj.Spec.EtcdVersion = set
+				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+				if admitted {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("below the versions the members run"))
+			},
+			Entry("admits at the observed version", []string{"3.6.16"}, "3.6.16", true),
+			Entry("admits above the observed version", []string{"3.6.5", "3.6.16"}, "3.7.0", true),
+			Entry("admits with no observed versions", nil, "3.5.0", true),
+			Entry("rejects below the observed version", []string{"3.6.5", "3.6.16"}, "3.5.0", false),
+		)
+
+		It("names the observed versions in the rejection", func() {
+			oldObj.Spec.EtcdVersion = ""
+			oldObj.Status.MemberStatuses = []etcdclusterv1alpha1.MemberStatus{
+				{Name: "m1", ServerVersion: "3.6.5"},
+				{Name: "m2", ServerVersion: "3.6.16"},
+			}
+			obj.Spec.EtcdVersion = "3.5.0"
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("3.6.5, 3.6.16"))
 		})
 	})
 
@@ -480,6 +605,38 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			swap := quorumWithShape("quorum-scale-lifecycle", 1, "dp9")
 			swap.ResourceVersion = q.ResourceVersion
 			Expect(k8sClient.Update(ctx, swap)).To(Succeed())
+		})
+
+		It("rejects a delivered downgrade through the API server", func() {
+			q := quorumWithImage("quorum-delivered-down")
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.DeliveredVersion = "5.0.0"
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("may never move backwards"))
+		})
+
+		It("rejects raising deliveredVersion without a new image through the API server", func() {
+			q := quorumWithImage("quorum-delivered-ahead")
+			q.Spec.DeliveredVersion = "5.0.0"
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.DeliveredVersion = "5.1.0"
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("may not run ahead of its delivery"))
+		})
+
+		It("admits clearing the etcd line through the API server", func() {
+			q := quorumWithImage("quorum-etcd-clear")
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.EtcdVersion = ""
+			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 
 		It("rejects growing through the API server when the founder is dropped", func() {
