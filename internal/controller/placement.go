@@ -414,9 +414,15 @@ func placementPlaneSet(entries []etcdclusterv1alpha1.PlacementMember) map[string
 	return set
 }
 
-// memberNamesOn returns the member names the quorum has ever used on a
-// plane — current, target and remembered history — so a minted name
-// never collides with a live or remembered member.
+// memberNamesOn returns the member names the quorum currently has on a
+// plane: current and target placements, the live members the selector
+// sees. Remembered history (KnownMembers) is deliberately NOT consulted:
+// it is append-only attribution for cleanup (ADR-0019) and never forgets,
+// while ND11's alternation must flip back to -a once -a is gone — a
+// plane that has hosted both suffixes stays placeable for the quorum. A
+// retired Member still being cleaned up on the plane is a transient the
+// projection requeue absorbs (the join-time wipe clears the earlier
+// incarnation's data directory).
 func memberNamesOn(q *etcdclusterv1alpha1.EtcdCluster, plane string) []string {
 	var names []string
 	for _, pm := range q.Status.Placement.Current {
@@ -427,11 +433,6 @@ func memberNamesOn(q *etcdclusterv1alpha1.EtcdCluster, plane string) []string {
 	for _, pm := range q.Status.Placement.Target {
 		if pm.Name == plane {
 			names = append(names, pm.Member)
-		}
-	}
-	for _, km := range q.Status.KnownMembers {
-		if km.DataPlane == plane {
-			names = append(names, km.MemberName)
 		}
 	}
 	return names

@@ -133,6 +133,24 @@ var _ = Describe("member name minting (ND11)", func() {
 		_, err := memberNameFor("quorum", long, nil)
 		Expect(err).To(MatchError(ContainSubstring("at most 63")))
 	})
+
+	It("does not mint against remembered history: a plane that hosted both suffixes stays placeable", func() {
+		// KnownMembers is append-only attribution (ADR-0019): once a plane
+		// has cycled through -a and -b, consulting it would refuse a third
+		// name forever. The liveness signal is the placement the selector
+		// sees — with nothing current or target on the plane, -a is minted
+		// again (ND11 flip-back; the join-time wipe clears the earlier
+		// incarnation's data).
+		q := clusterOn("dp1", "dp2", "dp3")
+		q.Status.KnownMembers = []etcdclusterv1alpha1.KnownMember{
+			{MemberName: "q-dp4-a", DataPlane: "dp4", PeerURL: "https://10.0.0.1:30000"},
+			{MemberName: "q-dp4-b", DataPlane: "dp4", PeerURL: "https://10.0.0.2:30001"},
+		}
+		Expect(memberNamesOn(q, "dp4")).To(BeEmpty())
+		name, err := memberNameFor("q", "dp4", memberNamesOn(q, "dp4"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("q-dp4-a"))
+	})
 })
 
 var _ = Describe("placement selection (#42)", func() {
