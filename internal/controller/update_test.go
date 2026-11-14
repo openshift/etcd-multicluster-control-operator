@@ -19,10 +19,151 @@ package controller
 import (
 	"testing"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
+
+// gatedMember builds the Member CR side of one gate observation.
+func gatedMember(statusImage string, ready metav1.ConditionStatus) *memberv1alpha1.Member {
+	m := &memberv1alpha1.Member{}
+	m.Status.Image = statusImage
+	if ready != metav1.ConditionUnknown {
+		m.Status.Conditions = []metav1.Condition{{
+			Type: "PodRunning", Status: ready, Reason: "Running", LastTransitionTime: metav1.Now(),
+		}}
+	}
+	return m
+}
+
+// gatedSnapshot builds the quorum side of one gate observation: healthy,
+// with a leader, every endpoint answering, and the given versions.
+func gatedSnapshot(versions map[string]string, healthy bool) *healthSnapshot {
+	snap := &healthSnapshot{Versions: versions, Healthy: healthy, HasLeader: healthy}
+	if !healthy {
+		snap.Versions = map[string]string{}
+		snap.Errors = map[string]string{"https://gone": "unreachable"}
+	}
+	return snap
+}
+
+func TestGateSatisfied(t *testing.T) {
+	const (
+		target = "img-new"
+		ep     = "https://10.0.0.1:30001"
+	)
+	raft := &etcdserverpb.Member{ID: 1, Name: "q-dp1", ClientURLs: []string{ep}}
+	baseline := []uint64{1, 2, 3}
+	ready := metav1.ConditionTrue
+
+	tests := []struct {
+		name            string
+		member          *memberv1alpha1.Member
+		raft            *etcdserverpb.Member
+		snap            *healthSnapshot
+		ids             []uint64
+		versionBaseline string
+		wantOK          bool
+		wantObserved    string
+	}{
+		{
+			name:         "member not on the target image yet",
+			member:       gatedMember("img-old", ready),
+			raft:         raft,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          baseline,
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:         "pod not ready",
+			member:       gatedMember(target, metav1.ConditionFalse),
+			raft:         raft,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          baseline,
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:         "no raft entry for the member",
+			member:       gatedMember(target, ready),
+			raft:         nil,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          baseline,
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:         "raft entry is a learner",
+			member:       gatedMember(target, ready),
+			raft:         &etcdserverpb.Member{ID: 9, IsLearner: true, ClientURLs: []string{ep}},
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          baseline,
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:         "quorum unhealthy",
+			member:       gatedMember(target, ready),
+			raft:         raft,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, false),
+			ids:          baseline,
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:         "member set changed mid-roll",
+			member:       gatedMember(target, ready),
+			raft:         raft,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          []uint64{1, 2, 3, 4},
+			wantOK:       false,
+			wantObserved: "",
+		},
+		{
+			name:            "observed version disagrees with the established baseline",
+			member:          gatedMember(target, ready),
+			raft:            raft,
+			snap:            gatedSnapshot(map[string]string{ep: "3.7.0"}, true),
+			ids:             baseline,
+			versionBaseline: "3.6.16",
+			wantOK:          false,
+			wantObserved:    "",
+		},
+		{
+			name:         "first mover: no baseline yet, the observation becomes it",
+			member:       gatedMember(target, ready),
+			raft:         raft,
+			snap:         gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:          baseline,
+			wantOK:       true,
+			wantObserved: "3.6.16",
+		},
+		{
+			name:            "later mover matches the baseline",
+			member:          gatedMember(target, ready),
+			raft:            raft,
+			snap:            gatedSnapshot(map[string]string{ep: "3.6.16"}, true),
+			ids:             baseline,
+			versionBaseline: "3.6.16",
+			wantOK:          true,
+			wantObserved:    "3.6.16",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ok, observed := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.versionBaseline)
+			if ok != tt.wantOK {
+				t.Errorf("gateSatisfied() ok = %v, want %v", ok, tt.wantOK)
+			}
+			if observed != tt.wantObserved {
+				t.Errorf("gateSatisfied() observed = %q, want %q", observed, tt.wantObserved)
+			}
+		})
+	}
+}
 
 func TestObservedEtcdVersion(t *testing.T) {
 	tests := []struct {

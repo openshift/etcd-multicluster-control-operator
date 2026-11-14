@@ -49,6 +49,10 @@ const (
 	conditionQuorumHealthy = "QuorumHealthy"
 	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
+	// conditionEtcdVersionMismatch reports D9: the operand version the
+	// members observe against the declared spec.etcdVersion. Reported,
+	// never enforced — it changes no update decision.
+	conditionEtcdVersionMismatch = "EtcdVersionMismatch"
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
@@ -88,6 +92,12 @@ type EtcdClusterReconciler struct {
 	// two quorums reconciling at once must create one NLB, not race two
 	// create calls (ADR-0031).
 	awsnlbMu sync.Mutex
+
+	// updateGateTimeout and updateGateInterval bound one member's health
+	// gate during a controlled update. Zero uses the package defaults;
+	// tests shrink them so a failing gate returns quickly.
+	updateGateTimeout  time.Duration
+	updateGateInterval time.Duration
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete

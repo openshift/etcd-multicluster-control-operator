@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"time"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -100,7 +101,14 @@ func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv
 		return nil, err
 	}
 	defer func() { _ = cli.Close() }()
+	return snapshotOf(ctx, cli, expectedMembers, endpoints)
+}
 
+// snapshotOf gathers the quorum snapshot through an explicit probe:
+// membership plus every endpoint's status and server version. Split from
+// probeHealth so the update engine can probe through its own client (and
+// tests through a fake).
+func snapshotOf(ctx context.Context, cli quorumProbe, expectedMembers int, endpoints []string) (*healthSnapshot, error) {
 	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
 
 	cctx, cancel := etcdCallCtx(ctx)
@@ -152,3 +160,32 @@ func (s *healthSnapshot) healthFor(endpoint string) string {
 }
 
 func (s *healthSnapshot) versionFor(endpoint string) string { return s.Versions[endpoint] }
+
+// versionOfMember returns the server version the snapshot observed for a
+// raft member, across its advertised client URLs ("" when none answered).
+func (s *healthSnapshot) versionOfMember(m *etcdserverpb.Member) string {
+	for _, ep := range m.ClientURLs {
+		if v, ok := s.Versions[ep]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// memberListEndpoints renders the client URLs etcd itself advertises for
+// its members — fresh truth, unlike status endpoints, which a replaced
+// member's recreated Service may have already moved (ADR-0030).
+func memberListEndpoints(ml *clientv3.MemberListResponse) []string {
+	seen := map[string]bool{}
+	eps := make([]string, 0, len(ml.Members))
+	for _, m := range ml.Members {
+		for _, u := range m.ClientURLs {
+			if seen[u] {
+				continue
+			}
+			seen[u] = true
+			eps = append(eps, u)
+		}
+	}
+	return eps
+}

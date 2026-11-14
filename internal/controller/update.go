@@ -25,6 +25,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -86,6 +87,32 @@ func observedEtcdVersion(status *etcdclusterv1alpha1.EtcdClusterStatus) string {
 	return best.String()
 }
 
+// quorumProbe is the etcd surface the update engine reads: membership
+// and per-endpoint status. *clientv3.Client satisfies it; tests inject a
+// fake so the roll and its gate run without a live quorum.
+type quorumProbe interface {
+	clientv3.Cluster
+	Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error)
+	Close() error
+}
+
+// gateCadence bounds one member's health gate: the reconciler's fields
+// when set (tests shrink them so a failing gate returns quickly), the
+// package defaults otherwise.
+func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) {
+	if r.updateGateTimeout > 0 {
+		timeout = r.updateGateTimeout
+	} else {
+		timeout = updateGateTimeout
+	}
+	if r.updateGateInterval > 0 {
+		interval = r.updateGateInterval
+	} else {
+		interval = updateGateInterval
+	}
+	return timeout, interval
+}
+
 // rollUpdate moves the quorum to spec.image one member at a time,
 // leader last, with a quorum-health gate between steps (ADR-0017).
 // Membership is never mutated: the gate fails if the member list changes.
@@ -119,7 +146,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 		}
 	}
 
-	targetVersion := imageVersion(q.Spec.EtcdVersion)
+	versionBaseline := ""
 	for _, p := range order {
 		member := memberName(q.Name, p.DataPlane)
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
@@ -139,7 +166,7 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 		}
 		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
 
-		if err := r.gateMember(ctx, q, cli, remote, p, baseline, targetVersion); err != nil {
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image, &versionBaseline); err != nil {
 			return fmt.Errorf("health gate failed for %s: %w", member, err)
 		}
 		r.record(q, "Normal", "MemberUpdated", fmt.Sprintf("Member %s is healthy on %s", member, q.Spec.Image))
@@ -148,59 +175,123 @@ func (r *EtcdClusterReconciler) rollUpdate(ctx context.Context, q *etcdclusterv1
 }
 
 // gateMember waits until the rolled member is back and the quorum is
-// healthy again: pod ready on the new image, all endpoints answering, a
-// leader present, the member list unchanged, and the rolled member
-// reporting the target etcd version.
+// healthy again. The gate reads only observed state: the member's status
+// reports the target image with a ready pod, its raft entry is a voting
+// member, the quorum is healthy with a leader and an unchanged member
+// set, and the member reports the same operand version as the members
+// already rolled — the first mover sets that baseline through
+// versionBaseline. The expected version never comes from a spec field
+// (#42): an image that does not deliver what it claims cannot pass the
+// gate silently.
 func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli *clientv3.Client, remote client.Client, p memberPlacement,
-	baseline []uint64, targetVersion string) error {
+	cli quorumProbe, remote client.Client, p memberPlacement,
+	baseline []uint64, targetImage string, versionBaseline *string) error {
 
 	member := memberName(q.Name, p.DataPlane)
-	ep := memberEndpoint(p)
-	deadline := time.Now().Add(updateGateTimeout)
+	timeout, interval := r.gateCadence()
+	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
-		// Member status on the data plane.
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil ||
-			memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != q.Spec.Image {
-			time.Sleep(updateGateInterval)
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
+			time.Sleep(interval)
 			continue
 		}
 
-		// Quorum health, membership invariance, and target version.
-		snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), q.Status.Endpoints)
-		ids, idErr := memberIDs(ctx, cli)
-		if err == nil && snap.Healthy && idErr == nil && idsEqual(ids, baseline) &&
-			(targetVersion == "" || snap.versionFor(ep) == targetVersion) {
-			return nil
+		cctx, cancel := etcdCallCtx(ctx)
+		ml, err := cli.MemberList(cctx)
+		cancel()
+		if err != nil {
+			time.Sleep(interval)
+			continue
 		}
-		time.Sleep(updateGateInterval)
+		ids := memberIDsOf(ml.Members)
+		snap, err := snapshotOf(ctx, cli, int(q.Spec.Members), memberListEndpoints(ml))
+		if err != nil {
+			time.Sleep(interval)
+			continue
+		}
+
+		ok, observed := gateSatisfied(&qm, memberByName(ml.Members, member), snap, ids, baseline, targetImage, *versionBaseline)
+		if !ok {
+			time.Sleep(interval)
+			continue
+		}
+		if *versionBaseline == "" {
+			*versionBaseline = observed // the first mover sets the baseline
+		}
+		r.reportEtcdVersion(ctx, q, observed)
+		return nil
 	}
-	return fmt.Errorf("member %s did not become healthy on %s within %s",
-		member, q.Spec.Image, updateGateTimeout)
+	return fmt.Errorf("member %s did not become healthy on %s within %s", member, targetImage, timeout)
 }
 
-func memberIDs(ctx context.Context, cli *clientv3.Client) ([]uint64, error) {
+// gateSatisfied evaluates one observation of the member gate, in order:
+// the member's status reports the target image with a ready pod; its
+// raft entry exists and is a voting member; the quorum is healthy with a
+// leader and an unchanged member set; and the member reports the same
+// operand version as the members already rolled (an empty versionBaseline
+// means this member is the first mover and sets it). observed is the
+// member's reported server version, empty when the gate does not pass.
+func gateSatisfied(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
+	ids, baseline []uint64, targetImage, versionBaseline string) (satisfied bool, observed string) {
+	if qm == nil || qm.Status.Image != targetImage || memberReady(qm) != metav1.ConditionTrue {
+		return false, ""
+	}
+	if raft == nil || raft.IsLearner {
+		return false, ""
+	}
+	if !snap.Healthy || !snap.HasLeader || !idsEqual(ids, baseline) {
+		return false, ""
+	}
+	v := snap.versionOfMember(raft)
+	if versionBaseline != "" && v != versionBaseline {
+		return false, ""
+	}
+	return true, v
+}
+
+// reportEtcdVersion surfaces D9: a member whose observed operand version
+// disagrees with the declared spec.etcdVersion changes no update
+// decision — the disagreement is reported, never enforced.
+func (r *EtcdClusterReconciler) reportEtcdVersion(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, observed string) {
+	if q.Spec.EtcdVersion == "" {
+		return
+	}
+	if observed == q.Spec.EtcdVersion {
+		setCondition(ctx, r, q, conditionEtcdVersionMismatch, metav1.ConditionTrue, "DeclaredVersionMatches",
+			fmt.Sprintf("Members report the declared operand version %s", observed))
+		return
+	}
+	setCondition(ctx, r, q, conditionEtcdVersionMismatch, metav1.ConditionFalse, "DeclaredVersionDiffers",
+		fmt.Sprintf("Members report operand version %s; spec.etcdVersion declares %s", observed, q.Spec.EtcdVersion))
+}
+
+func memberIDs(ctx context.Context, cli quorumProbe) ([]uint64, error) {
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("listing members: %w", err)
 	}
-	ids := make([]uint64, 0, len(ml.Members))
-	for _, m := range ml.Members {
+	return memberIDsOf(ml.Members), nil
+}
+
+// memberIDsOf renders a member list as its sorted ID set.
+func memberIDsOf(members []*etcdserverpb.Member) []uint64 {
+	ids := make([]uint64, 0, len(members))
+	for _, m := range members {
 		ids = append(ids, m.ID)
 	}
 	slices.Sort(ids)
-	return ids, nil
+	return ids
 }
 
 // leaderEndpoint returns the current leader's first client URL ("" when
 // no leader is found — the roll then proceeds in placement order). An
 // unreachable endpoint is skipped, never an error: the roll is safe in
 // placement order.
-func leaderEndpoint(ctx context.Context, cli *clientv3.Client, endpoints []string) string {
+func leaderEndpoint(ctx context.Context, cli quorumProbe, endpoints []string) string {
 	for _, ep := range endpoints {
 		cctx, cancel := etcdCallCtx(ctx)
 		st, err := cli.Status(cctx, ep)
@@ -239,17 +330,4 @@ func idsEqual(a, b []uint64) bool {
 		}
 	}
 	return true
-}
-
-// imageVersion normalizes spec.etcdVersion into the form etcd reports as
-// its server version ("3.6.16"); empty when the field carries no
-// parseable core, which skips the version check. The version comes from
-// the explicit spec field, not the image reference — digest-pinned
-// OpenShift etcd images carry no parseable tag (ADR-0025).
-func imageVersion(etcdVersion string) string {
-	v, ok := version.Parse(etcdVersion)
-	if !ok {
-		return ""
-	}
-	return v.String()
 }
