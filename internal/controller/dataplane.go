@@ -93,6 +93,15 @@ type memberPlacement struct {
 	// including a successor whose predecessor is gone.
 	SuccessorOf string
 
+	// Replaced names the predecessor of a settled member whose
+	// replacement has flipped but not finished (#42, ND8): current names
+	// this member, its successor-of record is live, and the predecessor's
+	// Member still exists — it must leave raft and be deleted before the
+	// replacement is done. SuccessorOf (pre-flip) and Replaced (post-flip)
+	// together are the whole in-flight life of a replacement record; a
+	// spent record (see replacedPredecessor) sets neither.
+	Replaced string
+
 	// Exists reports that the Member CR is present on the plane. Bootstrapped
 	// that its spec already carries the bootstrap member list (founding
 	// adoption or learner join done), State its initialClusterState, and
@@ -724,6 +733,9 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if ps.current != nil {
 			p := placementOf(ps.entry, ps.current)
 			p.Retiring = !targetMembers[ps.entry.Member]
+			if !p.Retiring {
+				p.Replaced = r.replacedPredecessor(ctx, q, ps.entry.Name, ps.current)
+			}
 			placements = append(placements, p)
 			continue
 		}
@@ -781,6 +793,47 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		}
 	}
 	return placements, nil
+}
+
+// replacedPredecessor derives the post-flip state of a settled member's
+// successor-of record (#42, ND8): the predecessor it names, while that
+// predecessor's Member still exists and the replacement has therefore
+// not finished; "" otherwise. A record is spent — it sets nothing — when
+// its predecessor is gone (a finished replacement whose record clear was
+// interrupted), or when the member carrying it is not on the
+// target image: a roll's own successor always is, so a settled member on
+// an older image finished an EARLIER roll, and the -a/-b alternation
+// makes the name it points at exist again as this roll's in-flight
+// successor (observed live: update act A6). The predecessor is read
+// where it runs — the member's own plane for a same-plane replacement,
+// its remembered plane for a single-voter quorum's cross-plane one. A
+// predecessor that cannot be read fails closed to "in flight": the
+// classifier must never act on a replacement it cannot see the end of.
+func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	plane string, m *memberv1alpha1.Member) string {
+
+	pred := m.Annotations[successorOfAnnotation]
+	if pred == "" || m.Spec.Image != q.Spec.Image {
+		return ""
+	}
+	if pp := planeOfMember(q, pred); pp != "" {
+		plane = pp
+	}
+	remote, err := r.dataplaneClient(ctx, plane)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "" // the plane object is gone: its members left with it
+	case err != nil:
+		return pred
+	}
+	existing, err := currentMember(ctx, remote, q.Name, pred)
+	switch {
+	case err != nil:
+		return pred
+	case existing == nil:
+		return ""
+	}
+	return pred
 }
 
 // expectedMemberCount is the quorum size the health gate expects in the

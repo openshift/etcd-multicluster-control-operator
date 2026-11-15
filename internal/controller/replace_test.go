@@ -716,6 +716,89 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(cond.Message).To(ContainSubstring(pred(1) + " is being replaced by " + succ(1)))
 	})
 
+	It("derives the post-flip state of a live record, and nothing from a spent or finished one", func() {
+		// rdp1: post-flip — current names the successor, its record is
+		// live and the predecessor's Member still exists.
+		flipped := rollMemberCR(succ(1), 1, repNewImage, true)
+		flipped.Annotations = map[string]string{successorOfAnnotation: pred(1)}
+		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true), flipped)
+		// rdp2: a settled member on the OLD image carries a spent record
+		// naming the next roll's in-flight successor (the act A6 shape).
+		spent := rollMemberCR(pred(2), 2, repOldImage, true)
+		spent.Annotations = map[string]string{successorOfAnnotation: succ(2)}
+		next := rollMemberCR(succ(2), 2, repNewImage, true)
+		next.Annotations = map[string]string{successorOfAnnotation: pred(2)}
+		newRollPlane(2, true, spent, next)
+		// rdp3: a finished replacement whose record clear was interrupted:
+		// the predecessor is gone.
+		finished := rollMemberCR(succ(3), 3, repNewImage, true)
+		finished.Annotations = map[string]string{successorOfAnnotation: pred(3)}
+		newRollPlane(3, true, finished)
+		current := []etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: succ(3)},
+		}
+		persistQuorum(repOldImage, "5.0.0", current, current)
+
+		ps, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		byName := map[string]memberPlacement{}
+		for _, p := range ps {
+			byName[p.Member] = p
+		}
+		Expect(byName[succ(1)].Replaced).To(Equal(pred(1)), "post-flip: the predecessor must still leave")
+		Expect(byName[succ(1)].SuccessorOf).To(BeEmpty(), "a flipped successor is settled")
+		Expect(byName[pred(2)].Replaced).To(BeEmpty(), "a spent record on an older image is not a live replacement")
+		Expect(byName[succ(2)].SuccessorOf).To(Equal(pred(2)), "the real in-flight successor is pre-flip")
+		Expect(byName[succ(3)].Replaced).To(BeEmpty(), "a record whose predecessor is gone is spent")
+		Expect(successorInFlight(ps)).To(BeTrue())
+		Expect(successorInFlight([]memberPlacement{byName[pred(2)], byName[succ(3)]})).To(BeFalse(),
+			"spent and finished records hold nothing")
+	})
+
+	It("finishes the last member's replacement on the post-flip pass whose leftover distance classifies in place (F5.2)", func() {
+		// The last flip has happened: current names three successors, the
+		// third's predecessor has left raft but its Member still exists.
+		// Every settled member reports the declared operand and the
+		// delivered move is patch-only, so the classifier alone says in
+		// place — and an in-place pass skips the post-flip work, orphaning
+		// the predecessor's Member on a plane that stays in target.
+		for i := 1; i <= 2; i++ {
+			newRollPlane(i, true, rollMemberCR(succ(i), i, repNewImage, true))
+		}
+		last := rollMemberCR(succ(3), 3, repNewImage, true)
+		last.Annotations = map[string]string{successorOfAnnotation: pred(3)}
+		newRollPlane(3, true, rollMemberCR(pred(3), 3, repOldImage, true), last)
+		q.Spec.DeliveredVersion = "5.0.19" // patch-only delivered move
+		current := []etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: succ(2)}, {Name: plane(3), Member: succ(3)},
+		}
+		persistQuorum(repOldImage, "5.0.0", current, current)
+		leftover, _ := classifyUpdate(observedOf(q, &etcdclusterv1alpha1.EtcdClusterStatus{
+			MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
+		}), declaredOf(q))
+		Expect(leftover).To(Equal(inPlace), "the precondition: the leftover distance alone classifies in place")
+
+		_, res, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(memberNamesOnPlane(3)).To(ConsistOf(succ(3)), "the predecessor's Member is deleted, never orphaned")
+		var settled memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(3)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(3)}, &settled)).To(Succeed())
+		Expect(settled.Annotations).NotTo(HaveKey(successorOfAnnotation), "the record is cleared on completion")
+		Expect(updating().Reason).To(Equal(reasonReplacing), "the post-flip pass is driven as a replacement")
+		Expect(eventLog()).To(ContainSubstring("MemberRetired"))
+
+		By("the next pass has nothing in flight and records the applied state")
+		// The leftover patch distance rolls in place, which re-projects
+		// each member's bootstrap list (the PKI copies come with it) and
+		// restarts nothing: every member already runs the target image.
+		localSecrets(succ(1), succ(2), succ(3))
+		st, _, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.AppliedImage).To(Equal(repNewImage))
+		Expect(updating().Reason).To(Equal("Completed"))
+	})
+
 	It("reuses the freed suffix on the next update", func() {
 		for i := 1; i <= 3; i++ {
 			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))

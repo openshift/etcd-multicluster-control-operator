@@ -264,12 +264,14 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 // needs no spare at all.
 const reasonSpareDataplaneRequired = "SpareDataplaneRequired"
 
-// successorInFlight reports whether any placement is an in-flight
-// replacement successor (#42, ND8): a Member annotated successor-of that
-// the placement resolver derived, not yet settled into current.
+// successorInFlight reports whether any replacement record is live (#42,
+// ND8): a successor not yet settled into current (SuccessorOf, pre-flip),
+// or a settled successor whose predecessor's Member still exists
+// (Replaced, post-flip). Both states are derived by the placement
+// resolver; a spent record is neither.
 func successorInFlight(placements []memberPlacement) bool {
 	for _, p := range placements {
-		if p.SuccessorOf != "" {
+		if p.SuccessorOf != "" || p.Replaced != "" {
 			return true
 		}
 	}
@@ -353,42 +355,25 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		}
 	}
 
-	// Phase 2 — drive the one replacement that may be in flight: a Member
-	// annotated successor-of whose predecessor Member still exists. At
-	// most one is ever created, so the first found is the roll's whole
-	// obligation this pass.
+	// Phase 2 — drive the one replacement that may be in flight: its
+	// record is live pre-flip (SuccessorOf) or post-flip (Replaced), as
+	// the placement resolver derived it — a spent record is neither (the
+	// resolver's replacedPredecessor). At most one is ever created, so the
+	// first found is the roll's whole obligation this pass.
 	for _, p := range placements {
 		if p.Retiring {
+			continue
+		}
+		predecessor := p.SuccessorOf
+		if predecessor == "" {
+			predecessor = p.Replaced
+		}
+		if predecessor == "" {
 			continue
 		}
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
 			return false, err
-		}
-		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
-		}
-		predecessor := qm.Annotations[successorOfAnnotation]
-		if predecessor == "" {
-			continue
-		}
-		if p.SuccessorOf == "" && qm.Spec.Image != target {
-			// A settled member can still carry the record of a
-			// replacement that FINISHED — the record is cleared on
-			// completion, but a roll interrupted before that leaves it
-			// behind. The -a/-b name alternation then makes the named
-			// predecessor exist again as the NEXT roll's in-flight
-			// successor, and driving the stale claim waits for that
-			// successor to leave the raft it just joined — forever
-			// (observed live: update act A6 stalled exactly so). A
-			// settled member this roll is converging runs the target
-			// image; one on an older image finished an earlier roll and
-			// its record is spent.
-			continue
 		}
 		// The predecessor runs on the successor's plane (ND8) or, for a
 		// single-voter quorum's cross-plane replacement, on its own
