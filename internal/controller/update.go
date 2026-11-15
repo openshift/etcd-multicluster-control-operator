@@ -142,6 +142,18 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	}
 
 	mech, reason := classifyUpdate(observedOf(q, status), declaredOf(q))
+	if successorInFlight(placements) {
+		// A replacement is in flight: its mechanic is not re-classified
+		// while it runs. The classifier's observed etcd line is the
+		// members' leading edge (ND5) — a promoted successor has already
+		// moved it — so a line-crossing move whose delivered dimension is
+		// patch-only would re-classify as in-place MID-ROLL, abort the
+		// successor, and patch-restart the old member across the WAL line
+		// (the exact hazard the classifier exists to prevent). The roll
+		// drives to completion; classification resumes once nothing is in
+		// flight.
+		mech, reason = replace, "a replacement is in flight"
+	}
 	switch mech {
 	case noUpdate:
 		// A successor left over from a roll the classifier no longer
@@ -251,6 +263,18 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 // about planes — with same-plane replacement a routine version move
 // needs no spare at all.
 const reasonSpareDataplaneRequired = "SpareDataplaneRequired"
+
+// successorInFlight reports whether any placement is an in-flight
+// replacement successor (#42, ND8): a Member annotated successor-of that
+// the placement resolver derived, not yet settled into current.
+func successorInFlight(placements []memberPlacement) bool {
+	for _, p := range placements {
+		if p.SuccessorOf != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // rollReplace is the line-crossing update mechanic (#42, ND8): each
 // member still on the old image is replaced by a successor on the SAME

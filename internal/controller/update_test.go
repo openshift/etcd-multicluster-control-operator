@@ -858,5 +858,47 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(live.Status.AppliedImage).To(Equal(oldImage))
 			Expect(live.Status.Placement.Target).To(Equal(q.Status.Placement.Target), "placement does not move")
 		})
+
+		It("keeps driving an in-flight replacement whose leftover distance classifies in place", func() {
+			// The hazard: a line-crossing move with a patch-only delivered
+			// dimension, mid-replacement. The successor already reports the
+			// declared operand version while the applied delivered version
+			// lags, so the classifier alone sees a patch move and would
+			// abort the successor — patch-restarting the old member across
+			// the WAL line. The in-flight guard holds the replace mechanic
+			// until the roll is done.
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+			// Patch-only delivered move, etcd dimension already satisfied
+			// by the members' reports: in place, says the classifier.
+			q.Spec.DeliveredVersion = patchDelivered
+
+			By("an in-flight successor exists on the first member's plane")
+			successor := liveMember(1, newImage, true)
+			successor.Name = member(1) + memberSuffixA
+			successor.Spec.MemberName = successor.Name
+			successor.UID = "uid-successor"
+			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
+			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
+			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the roll keeps driving its successor")
+
+			By("the successor is NOT aborted by an in-place re-classification")
+			var shell memberv1alpha1.Member
+			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
+			Expect(shell.Annotations[successorOfAnnotation]).To(Equal(member(1)))
+			Expect(st.AppliedImage).To(BeEmpty(), "the applied state advances only when the replacement completes")
+			live := liveQuorum()
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(reasonReplacing), "the in-flight roll is driven as a replacement, not re-classified")
+		})
 	})
 })
