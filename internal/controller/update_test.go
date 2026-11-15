@@ -592,15 +592,33 @@ var _ = Describe("in-place update engine (#42)", func() {
 		return st
 	}
 
-	runUpdate := func(probe *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
+	// runUpdateWith runs one update pass whose roll probes through roll
+	// and whose post-roll refresh probes through refresh.
+	runUpdateWith := func(roll, refresh *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
+		calls := 0
 		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
-			return probe, nil
+			calls++
+			if calls > 1 {
+				return refresh, nil
+			}
+			return roll, nil
 		}
 		ps, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
 		st := buildStatus()
 		res, err := r.reconcileUpdate(ctx, q, ps, st)
 		return st, res, err
+	}
+
+	runUpdate := func(probe *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
+		return runUpdateWith(probe, probe)
+	}
+
+	// unreachable answers the membership but no endpoint's status.
+	unreachable := func() *gateProbe {
+		g := healthyProbe(3)
+		g.statuses = map[string]*clientv3.StatusResponse{}
+		return g
 	}
 
 	liveQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
@@ -646,7 +664,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			}
 			persistApplied(oldImage, oldDelivered)
 
-			st, _, err := runUpdate(healthyProbe(3))
+			st, _, err := runUpdateWith(healthyProbe(3), unreachable())
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(st.AppliedImage).To(Equal(newImage))
@@ -657,8 +675,8 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(cond.Reason).To(Equal("Completed"))
-			// The post-roll refresh cannot reach the fake endpoints, so the
-			// pass returns on the requeue path — and the phase itself
+			// The post-roll refresh cannot reach the quorum, so the pass
+			// returns on the requeue path — and the phase itself
 			// persists the applied fields there: a completed roll whose
 			// record is dropped would be re-classified and rolled again
 			// (observed live before the fix).
@@ -674,6 +692,41 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
 				[]string{actPatch, actDelete, actCreate}))
 			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
+		})
+
+		It("publishes the members' live endpoints, health and versions after a roll that moved their ports", func() {
+			// Every successor's Service is recreated with new NodePorts.
+			// The status the pass started from names the pre-roll ports;
+			// keyed by them, every member would publish dead endpoints,
+			// Health=Unknown and an empty serverVersion until the next pass.
+			movedClient := func(i int) int32 { return 32000 + int32(i) }
+			movedPeer := func(i int) int32 { return 31000 + int32(i) }
+			movedEp := func(i int) string { return fmt.Sprintf("https://%s:%d", ip(i), movedClient(i)) }
+			for i := 1; i <= 3; i++ {
+				settle := func(m *memberv1alpha1.Member) {
+					settleOnImage(newImage)(m)
+					m.Status.ClientNodePort, m.Status.PeerNodePort = movedClient(i), movedPeer(i)
+				}
+				newPlane(i, settle, liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+			probe := healthyProbe(3)
+			for i := 1; i <= 3; i++ {
+				probe.statuses[movedEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: 3}
+			}
+
+			st, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}), "the refresh reaches the quorum on its live endpoints")
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(st.Endpoints).To(Equal([]string{movedEp(1), movedEp(2), movedEp(3)}))
+			for i := 1; i <= 3; i++ {
+				ms := st.MemberStatuses[i-1]
+				Expect(ms.ClientEndpoint).To(Equal(movedEp(i)), "member %d publishes its new client endpoint", i)
+				Expect(ms.PeerEndpoint).To(Equal(fmt.Sprintf("https://%s:%d", ip(i), movedPeer(i))))
+				Expect(ms.ServerVersion).To(Equal(fixtureVersion), "member %d reports its operand version", i)
+				Expect(ms.Health).To(Equal("Healthy"))
+			}
 		})
 
 		It("refreshes every rolled member's bootstrap list from the live membership (#42, ND2)", func() {

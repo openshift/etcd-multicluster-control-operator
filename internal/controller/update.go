@@ -258,22 +258,37 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		recordApplied(q, status)
 	}
 
-	// Refresh health and versions after the roll, against the members'
-	// LIVE endpoints: every replacement moved a client NodePort, so the
-	// status snapshot this pass started from is stale. The live list is
-	// written back into the status under construction, so the caller's
-	// persist publishes endpoints that answer — a status naming dead
-	// ports starves every reader (clients, the VIP retarget, the next
-	// pass) until a later full pass catches up (observed live: the
-	// suite's etcdctl hit connection-refused on the pre-roll ports the
-	// moment the roll completed).
-	eps := r.liveMemberEndpoints(ctx, q, placements)
-	if len(eps) == 0 {
-		eps = status.Endpoints
-	} else {
-		status.Endpoints = eps
+	// Rebuild the published member state after the roll from the
+	// members' LIVE endpoints: every replacement moved both NodePorts, so
+	// the status snapshot this pass started from names dead ports. Each
+	// member status takes its live client and peer URL, the endpoint list
+	// is rebuilt from them, and health and versions are probed there — so
+	// the caller's persist publishes endpoints that answer (observed live:
+	// the suite's etcdctl hit connection-refused on the pre-roll ports the
+	// moment the roll completed) and reports every member's health and
+	// operand version. Keyed by the pre-roll ports instead, every member
+	// read Unknown with an empty serverVersion until the next pass —
+	// a window in which admission found no observed floor for
+	// spec.etcdVersion (D3).
+	live := map[string]liveEndpoint{}
+	for _, e := range r.liveMemberEndpoints(ctx, q, placements) {
+		live[e.Member] = e
 	}
-	snap, err := r.probeHealth(ctx, q, int(q.Spec.Members), eps)
+	eps := make([]string, 0, len(status.MemberStatuses))
+	for i := range status.MemberStatuses {
+		ms := &status.MemberStatuses[i]
+		if e, ok := live[ms.Name]; ok {
+			ms.ClientEndpoint = e.Client
+			if e.Peer != "" {
+				ms.PeerEndpoint = e.Peer
+			}
+		}
+		if ms.ClientEndpoint != "" {
+			eps = append(eps, ms.ClientEndpoint)
+		}
+	}
+	status.Endpoints = eps
+	snap, err := r.postRollSnapshot(ctx, q, eps)
 	if err != nil || !snap.Healthy {
 		// The roll succeeded — every member gated in one pass — so the
 		// applied state must be recorded even when the refresh cannot
@@ -342,7 +357,7 @@ func successorInFlight(placements []memberPlacement) bool {
 func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
 
-	cli, err := r.updateProbeFor(ctx, q, r.liveMemberEndpoints(ctx, q, placements))
+	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
 	if err != nil {
 		return false, err
 	}
@@ -995,7 +1010,7 @@ func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) 
 func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
-	cli, err := r.updateProbeFor(ctx, q, r.liveMemberEndpoints(ctx, q, placements))
+	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
 	if err != nil {
 		return err
 	}
@@ -1176,6 +1191,20 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	return nil
 }
 
+// postRollSnapshot probes the quorum's health and versions at the given
+// endpoints through the update engine's probe (a test fake when one is
+// injected).
+func (r *EtcdClusterReconciler) postRollSnapshot(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	endpoints []string) (*healthSnapshot, error) {
+
+	cli, err := r.updateProbeFor(ctx, q, endpoints)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cli.Close() }()
+	return snapshotOf(ctx, cli, int(q.Spec.Members), endpoints)
+}
+
 // updateProbeFor is updateProbe pinned to the given endpoints: the
 // update engine must not read the persisted status, whose endpoints go
 // stale the moment a roll moves a member's client NodePort (an empty
@@ -1192,15 +1221,31 @@ func (r *EtcdClusterReconciler) updateProbeFor(ctx context.Context, q *etcdclust
 	return r.quorumClientFor(ctx, q, endpoints)
 }
 
-// liveMemberEndpoints returns the members' live client endpoints, read
-// fresh from their Member statuses: an in-place roll moves every client
-// NodePort, so the update engine's probes must read the members, never a
-// status snapshot — the persisted one can lag by whole passes, and the
-// in-pass one predates the roll.
-func (r *EtcdClusterReconciler) liveMemberEndpoints(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) []string {
+// liveEndpoint is one member's client and peer URL as its Member object
+// reports them now: the adopted address and the NodePorts its current
+// Service was assigned (Peer is empty until the peer port is published).
+type liveEndpoint struct {
+	Member, Client, Peer string
+}
 
-	var eps []string
+// liveClientURLs renders live endpoints as their client URLs, in order.
+func liveClientURLs(live []liveEndpoint) []string {
+	eps := make([]string, 0, len(live))
+	for _, e := range live {
+		eps = append(eps, e.Client)
+	}
+	return eps
+}
+
+// liveMemberEndpoints returns the members' live endpoints, read fresh
+// from their Member objects: an in-place roll moves every member's
+// NodePorts, so the update engine's probes and its post-roll publication
+// must read the members, never a status snapshot — the persisted one can
+// lag by whole passes, and the in-pass one predates the roll.
+func (r *EtcdClusterReconciler) liveMemberEndpoints(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) []liveEndpoint {
+
+	var live []liveEndpoint
 	for _, p := range placements {
 		if p.Retiring {
 			continue // a retiring member's endpoint is going away
@@ -1213,11 +1258,17 @@ func (r *EtcdClusterReconciler) liveMemberEndpoints(ctx context.Context,
 		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
 			continue
 		}
-		if qm.Status.ClientNodePort != 0 && qm.Spec.Advertisement.Address != "" {
-			eps = append(eps, fmt.Sprintf("https://%s:%d", qm.Spec.Advertisement.Address, qm.Status.ClientNodePort))
+		addr := qm.Spec.Advertisement.Address
+		if qm.Status.ClientNodePort == 0 || addr == "" {
+			continue
 		}
+		e := liveEndpoint{Member: p.Member, Client: fmt.Sprintf("https://%s:%d", addr, qm.Status.ClientNodePort)}
+		if qm.Status.PeerNodePort != 0 {
+			e.Peer = fmt.Sprintf("https://%s:%d", addr, qm.Status.PeerNodePort)
+		}
+		live = append(live, e)
 	}
-	return eps
+	return live
 }
 
 // refreshProbeEndpoints repins the roll's quorum probe to the members'
@@ -1235,8 +1286,8 @@ func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *et
 	if !ok {
 		return
 	}
-	if eps := r.liveMemberEndpoints(ctx, q, placements); len(eps) > 0 {
-		setter.SetEndpoints(eps...)
+	if live := r.liveMemberEndpoints(ctx, q, placements); len(live) > 0 {
+		setter.SetEndpoints(liveClientURLs(live)...)
 	}
 }
 
