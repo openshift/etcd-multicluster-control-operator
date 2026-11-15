@@ -218,6 +218,24 @@ spec:
             description: status defines the observed state of EtcdCluster
             minProperties: 1
             properties:
+              appliedEtcdVersion:
+                description: |-
+                  appliedEtcdVersion is the spec.etcdVersion last rolled
+                  successfully: it advances only after every member was restarted or
+                  replaced under that declaration and passed its update gate. It
+                  records the declaration, not an observation — the versions the
+                  members report are in memberStatuses, and a disagreement between
+                  the two is reported through the EtcdVersionMismatch condition.
+                  When omitted, no etcd line has been rolled under a declaration (the
+                  line is undeclared, or was never rolled). It must not be empty and
+                  must be at most 32 characters.
+
+                  #42: changing spec.etcdVersion alone rolls every member once; this
+                  record is what lets the next pass settle. See ADR-0040 in the
+                  design repository.
+                maxLength: 32
+                minLength: 1
+                type: string
               appliedImage:
                 description: |-
                   appliedImage is the image every member currently runs; it advances

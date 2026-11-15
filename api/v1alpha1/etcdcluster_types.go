@@ -281,6 +281,27 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxLength=32
 	AppliedVersion string `json:"appliedVersion,omitempty"`
 
+	// appliedEtcdVersion is the spec.etcdVersion last rolled
+	// successfully: it advances only after every member was restarted or
+	// replaced under that declaration and passed its update gate. It
+	// records the declaration, not an observation — the versions the
+	// members report are in memberStatuses, and a disagreement between
+	// the two is reported through the EtcdVersionMismatch condition.
+	// When omitted, no etcd line has been rolled under a declaration (the
+	// line is undeclared, or was never rolled). It must not be empty and
+	// must be at most 32 characters.
+	//
+	// + ---
+	//
+	// #42: changing spec.etcdVersion alone rolls every member once; this
+	// record is what lets the next pass settle. See ADR-0040 in the
+	// design repository.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	AppliedEtcdVersion string `json:"appliedEtcdVersion,omitempty"`
+
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
 	// must not be empty and must be at most 253 characters.
