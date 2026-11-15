@@ -198,7 +198,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// PKI: per-quorum CA + per-member serving certs (node-IP SANs) +
+	// PKI: per-quorum CA + per-member serving certs (node IP, node name,
+	// VIP and pod IP SANs — ADR-0041) +
 	// consumer client cert, all issued by cert-manager on this cluster.
 	ready, err := r.ensurePKI(ctx, &quorum, placements)
 	if err != nil {
