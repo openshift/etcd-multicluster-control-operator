@@ -446,9 +446,21 @@ func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context,
 	if transferee == 0 {
 		return fmt.Errorf("no surviving voter to transfer leadership to")
 	}
-	mctx, mcancel := etcdCallCtx(ctx)
-	_, err = cli.MoveLeader(mctx, transferee)
-	mcancel()
+	// MoveLeader must reach the leader's endpoint; clientv3 balances
+	// RPCs across the client's endpoints, so a follower answers "not
+	// leader" — retryable, not failed (the update engine's
+	// moveLeadershipOff retries the same way; observed live: a quorum's
+	// evacuation stalled on exactly this answer and lost its retry
+	// window to an unrelated finalizer release).
+	for range 3 {
+		mctx, mcancel := etcdCallCtx(ctx)
+		_, err = cli.MoveLeader(mctx, transferee)
+		mcancel()
+		if err == nil {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
 	return err
 }
 
