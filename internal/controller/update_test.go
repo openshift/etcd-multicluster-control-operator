@@ -263,37 +263,40 @@ func TestObservedOf(t *testing.T) {
 
 func TestOrderLeaderLast(t *testing.T) {
 	placement := func(i int, plane string) memberPlacement {
-		return memberPlacement{Quorum: "q", DataPlane: plane, NodeIP: fmt.Sprintf("10.0.0.%d", i), ClientNodePort: 30001}
+		return memberPlacement{Quorum: "q", Member: "q-" + plane, DataPlane: plane,
+			NodeIP: fmt.Sprintf("10.0.0.%d", i), ClientNodePort: 30001}
 	}
 	ps := []memberPlacement{placement(1, fixtureDP1), placement(2, fixtureDP2), placement(3, fixtureDP3)}
-	ep := func(i int, plane string) string { return memberEndpoint(placement(i, plane)) }
 
 	tests := []struct {
-		name     string
-		leaderEp string
-		want     []string
+		name   string
+		leader string
+		want   []string
 	}{
 		{
-			name:     "the leader rolls last",
-			leaderEp: ep(2, fixtureDP2),
-			want:     []string{fixtureDP1, fixtureDP3, fixtureDP2},
+			name:   "the leader rolls last",
+			leader: "q-" + fixtureDP2,
+			want:   []string{fixtureDP1, fixtureDP3, fixtureDP2},
 		},
 		{
-			name:     "no leader found keeps the placement order",
-			leaderEp: "",
-			want:     []string{fixtureDP1, fixtureDP2, fixtureDP3},
+			name:   "no leader found keeps the placement order",
+			leader: "",
+			want:   []string{fixtureDP1, fixtureDP2, fixtureDP3},
 		},
 		{
-			name:     "the first placement leading still rolls last",
-			leaderEp: ep(1, fixtureDP1),
-			want:     []string{fixtureDP2, fixtureDP3, fixtureDP1},
+			name:   "the first placement leading still rolls last",
+			leader: "q-" + fixtureDP1,
+			want:   []string{fixtureDP2, fixtureDP3, fixtureDP1},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got []string
-			for _, p := range orderLeaderLast(ps, tt.leaderEp) {
+			for _, p := range orderLeaderLast(ps, tt.leader) {
 				got = append(got, p.DataPlane)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("orderLeaderLast() = %v, want %v", got, tt.want)
 			}
 			for i := range tt.want {
 				if got[i] != tt.want[i] {

@@ -49,7 +49,7 @@ var _ = Describe("member read-back ports", func() {
 		p := placement(fixtureDP2, "10.0.0.2", 31234, 31876)
 		Expect(memberPeerURL(p)).To(Equal("https://10.0.0.2:31876"))
 		Expect(memberEndpoint(p)).To(Equal("https://10.0.0.2:31234"))
-		Expect(placementEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
+		Expect(passEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
 	})
 
 	It("dials only this pass's settled, adopted members", func() {

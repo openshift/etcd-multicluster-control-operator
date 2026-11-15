@@ -311,20 +311,10 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 					r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
 					return nil
 				}
-				// A learner feeds from the leader, and two peers of one
-				// quorum cannot reach each other through their node-IP
-				// peer URLs when they share a node (ADR-0036's address
-				// model; a same-plane replacement deliberately co-locates
-				// successor and predecessor, #42 ND8): a leader on the
-				// learner's own plane starves it. Move the leadership to a
-				// voter on another plane so the learner can catch up —
-				// observed live as a learner that never started because
-				// its predecessor led from the same node.
-				if lm := leaderMemberOf(ctx, cli, ml2); lm != nil && lm.Name != "" && lm.Name != member {
-					if plane := planeOfMember(q, lm.Name); plane == p.DataPlane {
-						_ = r.moveLeadershipOff(ctx, q, cli, lm.Name)
-					}
-				}
+				// The learner catches up from whichever member leads,
+				// wherever it runs: same-plane peers reach each other
+				// pod-to-pod, their certificates naming their pod IPs
+				// (#42, ND12). No leadership is moved here (ADR-0040).
 				if m.Name != "" {
 					pctx, pcancel := etcdCallCtx(ctx)
 					_, err := cli.MemberPromote(pctx, learnerID)
@@ -344,20 +334,31 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 }
 
 // shrinkMember removes one member: leadership is moved off it first if
-// needed (etcd refuses leader removal), then it is removed from etcd and
-// its data-plane projection (namespace, cascading the Member, pod,
-// and copied Secrets) is deleted. Gated on the remaining quorum being
-// healthy with a leader.
+// needed (etcd refuses leader removal) — to a voter the placements still
+// carry — then it is removed from etcd and its data-plane projection
+// (namespace, cascading the Member, pod, and copied Secrets) is deleted.
+// Gated on the remaining quorum being healthy with a leader.
 func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli *clientv3.Client, m *etcdserverpb.Member, placements []memberPlacement) error {
+	cli quorumProbe, m *etcdserverpb.Member, placements []memberPlacement) error {
 
 	name := m.Name
 	if name == "" {
 		name = fmt.Sprintf("unnamed member %d", m.ID)
 	}
 
-	if leaderID, err := currentLeader(ctx, cli, placementEndpoints(placements)); err == nil && leaderID == m.ID {
-		if err := r.moveLeadership(ctx, cli, placements, m.ID); err != nil {
+	if lm, err := leaderOf(ctx, cli); err == nil && lm != nil && lm.ID == m.ID {
+		survivor := func(c *etcdserverpb.Member) bool {
+			if c.ID == m.ID {
+				return false
+			}
+			for _, p := range placements {
+				if p.Member == c.Name {
+					return true
+				}
+			}
+			return false
+		}
+		if _, err := transferLeadership(ctx, cli, survivor); err != nil {
 			return fmt.Errorf("moving leadership off %s: %w", name, err)
 		}
 	}
@@ -411,7 +412,7 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 				}
 			}
 			if drift.learnerCount == 0 && started {
-				if _, err := currentLeader(ctx, cli, placementEndpoints(placements)); err == nil {
+				if lm, err := leaderOf(ctx, cli); err == nil && lm != nil {
 					return nil
 				}
 			}
@@ -419,49 +420,6 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 		time.Sleep(scaleGateInterval)
 	}
 	return fmt.Errorf("quorum did not stabilize after removing %s within %s", name, scaleGateTimeout)
-}
-
-// moveLeadership transfers leadership to a surviving voter. MoveLeader
-// must reach the current leader, so it runs on a one-endpoint client.
-func (r *EtcdClusterReconciler) moveLeadership(ctx context.Context,
-	cli *clientv3.Client, placements []memberPlacement, leaderID uint64) error {
-
-	cctx, cancel := etcdCallCtx(ctx)
-	ml, err := cli.MemberList(cctx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("listing members: %w", err)
-	}
-	var transferee uint64
-	for _, m := range ml.Members {
-		if m.IsLearner || m.ID == leaderID || m.Name == "" {
-			continue
-		}
-		for _, p := range placements {
-			if m.Name == p.Member {
-				transferee = m.ID
-			}
-		}
-	}
-	if transferee == 0 {
-		return fmt.Errorf("no surviving voter to transfer leadership to")
-	}
-	// MoveLeader must reach the leader's endpoint; clientv3 balances
-	// RPCs across the client's endpoints, so a follower answers "not
-	// leader" — retryable, not failed (the update engine's
-	// moveLeadershipOff retries the same way; observed live: a quorum's
-	// evacuation stalled on exactly this answer and lost its retry
-	// window to an unrelated finalizer release).
-	for range 3 {
-		mctx, mcancel := etcdCallCtx(ctx)
-		_, err = cli.MoveLeader(mctx, transferee)
-		mcancel()
-		if err == nil {
-			return nil
-		}
-		time.Sleep(time.Second)
-	}
-	return err
 }
 
 // memberReachable reports whether a live member answers Status on any of
@@ -476,18 +434,6 @@ func memberReachable(ctx context.Context, cli *clientv3.Client, m *etcdserverpb.
 		}
 	}
 	return false
-}
-
-func currentLeader(ctx context.Context, cli *clientv3.Client, endpoints []string) (uint64, error) {
-	for _, ep := range endpoints {
-		cctx, cancel := etcdCallCtx(ctx)
-		st, err := cli.Status(cctx, ep)
-		cancel()
-		if err == nil && st.Leader != 0 {
-			return st.Leader, nil
-		}
-	}
-	return 0, fmt.Errorf("no leader found")
 }
 
 func findMemberByID(members []*etcdserverpb.Member, id uint64) *etcdserverpb.Member {
@@ -521,16 +467,6 @@ func voterPeers(members []*etcdserverpb.Member) []memberv1alpha1.MemberPeer {
 		peers = append(peers, memberv1alpha1.MemberPeer{Name: m.Name, PeerURL: m.PeerURLs[0]})
 	}
 	return peers
-}
-
-// placementEndpoints renders the placements' client endpoints — fresh
-// data, unlike possibly-stale status endpoints mid-scale.
-func placementEndpoints(placements []memberPlacement) []string {
-	eps := make([]string, 0, len(placements))
-	for _, p := range placements {
-		eps = append(eps, memberEndpoint(p))
-	}
-	return eps
 }
 
 // driftAdds reports whether the drift's to-add set holds the named

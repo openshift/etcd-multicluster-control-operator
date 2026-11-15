@@ -498,8 +498,8 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 		return false, nil
 	}
 
-	order := orderLeaderLast(settledPlacements(placements), leaderEndpoint(ctx, cli, placementEndpoints(placements)))
-	leader := leaderEndpoint(ctx, cli, placementEndpoints(placements))
+	leader := leaderName(ctx, cli)
+	order := orderLeaderLast(settledPlacements(placements), leader)
 	for _, p := range order {
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
@@ -549,7 +549,7 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			}
 			return r.createSuccessor(ctx, q, choice.name, choice.zone, p, placements)
 		}
-		if memberEndpoint(p) == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member) {
+		if p.Member == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member) {
 			// The leadership must sit elsewhere before the successor is
 			// created: the flip at the end of this replacement removes the
 			// predecessor's raft seat, and the successor's catch-up is
@@ -566,82 +566,29 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 }
 
 // moveLeadershipOff transfers the raft leadership off the member about to
-// be replaced (#42, ND8 — worked example A: "leadership moved first"), so
-// the successor's catch-up is fed by a member the roll is not retiring:
-// the flip at the end of the replacement removes the predecessor's raft
-// seat, and a quorum led by the member losing it serves the catch-up
-// poorly. (Same-plane peers reach each other since their certificates
-// carry their pod IPs, #42 ND12; the transfer predates that and stays.)
-// The transfer must reach the
-// leader's endpoint; clientv3 balances RPCs across the client's
-// endpoints, so a follower answering "not leader" is retried, not
-// failed. Reports whether the leadership is off the member (a quorum
-// with no other voter, or a probe without leadership, counts as moved).
+// be replaced (#42, ND8 — worked example A: "leadership moved first") to
+// any other voter, so the successor's catch-up is fed by a member the
+// roll is not retiring: the flip at the end of the replacement removes
+// the predecessor's raft seat, and a quorum led by the member losing it
+// serves the catch-up poorly. Reports whether the leadership is off the
+// member (a quorum with no other voter, or a probe without leadership,
+// counts as moved); a failed transfer is reported through Updating and
+// retried next pass.
 func (r *EtcdClusterReconciler) moveLeadershipOff(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, member string) bool {
 
-	mover, ok := cli.(interface {
-		MoveLeader(ctx context.Context, transfereeID uint64) error
-	})
-	if !ok {
-		return true // test fakes carry no leadership
-	}
-	cctx, cancel := etcdCallCtx(ctx)
-	ml, err := cli.MemberList(cctx)
-	cancel()
-	if err != nil {
-		r.replacing(ctx, q, "moving the leadership off %s: listing members: %v", member, err)
-		return false
-	}
-	var transferee uint64
-	for _, m := range ml.Members {
-		if !m.IsLearner && m.Name != member {
-			transferee = m.ID
-			break
-		}
-	}
-	if transferee == 0 {
+	to, err := transferLeadership(ctx, cli, func(m *etcdserverpb.Member) bool { return m.Name != member })
+	switch {
+	case errors.Is(err, errNoTransferee):
 		return true // no other voter to receive it
-	}
-	var errLast error
-	for range 3 {
-		cctx, cancel := etcdCallCtx(ctx)
-		err := mover.MoveLeader(cctx, transferee)
-		cancel()
-		if err == nil {
-			r.record(q, "Normal", "LeadershipMoved", fmt.Sprintf(
-				"Leadership moved off %s before its replacement", member))
-			return true
-		}
-		errLast = err
-		time.Sleep(time.Second)
-	}
-	r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", member, errLast)
-	return false
-}
-
-// leaderMemberOf returns the raft member that currently leads, by asking
-// the quorum for its leader endpoint and matching it to a member (nil
-// when no leader answers).
-func leaderMemberOf(ctx context.Context, cli quorumProbe, ml *clientv3.MemberListResponse) *etcdserverpb.Member {
-	leader := leaderEndpoint(ctx, cli, memberListEndpoints(ml))
-	for _, m := range ml.Members {
-		if slices.Contains(m.ClientURLs, leader) {
-			return m
-		}
-	}
-	return nil
-}
-
-// memberIsLeader reports whether the named member holds the raft
-// leadership: the quorum's leader endpoint against the member's
-// advertised client URLs.
-func memberIsLeader(ctx context.Context, cli quorumProbe, ml *clientv3.MemberListResponse, member string) bool {
-	m := memberByName(ml.Members, member)
-	if m == nil {
+	case err != nil:
+		r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", member, err)
 		return false
+	case to != nil:
+		r.record(q, "Normal", "LeadershipMoved", fmt.Sprintf(
+			"Leadership moved off %s to %s before its replacement", member, to.Name))
 	}
-	return slices.Contains(m.ClientURLs, leaderEndpoint(ctx, cli, memberListEndpoints(ml)))
+	return true
 }
 
 // refuseSpareDataplane reports the gap path's refusal (ND9): the member
@@ -690,7 +637,7 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			// live, before the pod-IP SANs of ND12: a leader's own successor
 			// starved for its whole gate budget while same-plane peers could
 			// not reach each other at all).
-			if memberIsLeader(ctx, cli, ml, pred.Name) && !r.moveLeadershipOff(ctx, q, cli, pred.Name) {
+			if leaderName(ctx, cli) == pred.Name && !r.moveLeadershipOff(ctx, q, cli, pred.Name) {
 				return false, nil
 			}
 			r.replacing(ctx, q, "waiting for successor %s to join and be promoted", p.Member)
@@ -1026,7 +973,7 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 		return err
 	}
 
-	order := orderLeaderLast(placements, leaderEndpoint(ctx, cli, placementEndpoints(placements)))
+	order := orderLeaderLast(placements, leaderName(ctx, cli))
 
 	versionBaseline := ""
 	for _, p := range order {
@@ -1091,17 +1038,19 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 }
 
 // orderLeaderLast returns the placements in roll order: non-leaders in
-// placement order first, then the leader. An empty leader endpoint (no
-// leader found) keeps the placement order.
-func orderLeaderLast(placements []memberPlacement, leaderEp string) []memberPlacement {
+// placement order first, then the leader, identified by member name (no
+// endpoint matching: an endpoint snapshot goes stale the moment a roll
+// moves a NodePort). An empty leader name (no leader found) keeps the
+// placement order.
+func orderLeaderLast(placements []memberPlacement, leader string) []memberPlacement {
 	order := make([]memberPlacement, 0, len(placements))
 	for _, p := range placements {
-		if memberEndpoint(p) != leaderEp {
+		if leader == "" || p.Member != leader {
 			order = append(order, p)
 		}
 	}
 	for _, p := range placements {
-		if memberEndpoint(p) == leaderEp {
+		if leader != "" && p.Member == leader {
 			order = append(order, p)
 		}
 	}
@@ -1570,33 +1519,6 @@ func memberIDsOf(members []*etcdserverpb.Member) []uint64 {
 	}
 	slices.Sort(ids)
 	return ids
-}
-
-// leaderEndpoint returns the current leader's first client URL ("" when
-// no leader is found — the roll then proceeds in placement order). An
-// unreachable endpoint is skipped, never an error: the roll is safe in
-// placement order.
-func leaderEndpoint(ctx context.Context, cli quorumProbe, endpoints []string) string {
-	for _, ep := range endpoints {
-		cctx, cancel := etcdCallCtx(ctx)
-		st, err := cli.Status(cctx, ep)
-		cancel()
-		if err != nil || st.Leader == 0 {
-			continue
-		}
-		cctx, cancel = etcdCallCtx(ctx)
-		ml, err := cli.MemberList(cctx)
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, m := range ml.Members {
-			if m.ID == st.Leader && len(m.ClientURLs) > 0 {
-				return m.ClientURLs[0]
-			}
-		}
-	}
-	return ""
 }
 
 // memberEndpoint is the member's advertised client URL: the node IP and
