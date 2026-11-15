@@ -28,10 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 // fakeZoneResolver stands in for awssts.ResolveZones.
@@ -787,6 +789,57 @@ var _ = Describe("Dataplane controller", func() {
 		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
 		Expect(evacuating.Reason).To(Equal("CleaningUp"))
 		Expect(evacuating.Message).To(ContainSubstring("cannot yet verify"))
+	})
+
+	It("holds the finalizer while the plane still hosts another hub's members (shared Dataplanes)", func() {
+		// Dataplanes are cluster-scoped and shared: a namespaced control
+		// operator (a second hub on the same fleet) lists only its own
+		// namespaces' clusters, so its per-cluster view of a draining
+		// plane can be empty while the plane still carries another hub's
+		// Members. The release condition must hold on what the plane
+		// ITSELF hosts (observed live: the second hub's operator released
+		// dp3's finalizer the moment its own quorum left, and the first
+		// hub's evacuations deadlocked on the vanished Dataplane).
+		remote := map[string]client.Client{}
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
+			c, ok := remote[cfg.ClusterName]
+			if !ok {
+				return nil, "", errors.New("no such plane " + cfg.ClusterName)
+			}
+			return c, "https://" + cfg.ClusterName, nil
+		}
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+		foreign := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "other-hub-quorum", Name: "foreign-dp1-a"},
+		}
+		remote["eqo-"+fixtureEvacDP1] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(foreign).Build()
+		dp := &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: fixtureEvacDP1},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + fixtureEvacDP1, RoleARN: testRoleARN},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+
+		_, err := reconcileDP(fixtureEvacDP1) // finalizer registered
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, dp)).To(Succeed())
+
+		res, err := reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueEvacuating), "the other hub's member keeps the finalizer")
+		dp, err = getDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
+		Expect(evacuating.Message).To(ContainSubstring("member projection"))
+
+		By("the foreign member leaving the plane releases it")
+		Expect(remote["eqo-"+fixtureEvacDP1].Delete(ctx, foreign)).To(Succeed())
+		_, err = reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = getDP(fixtureEvacDP1)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the object is gone once the plane hosts nothing")
 	})
 
 	It("lets a cluster that is itself being deleted tear down its own projection", func() {

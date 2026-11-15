@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 const (
@@ -330,23 +331,35 @@ func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1
 // projectionResidue names the clusters that used the Dataplane and still
 // have their projection namespace on it. Retired planes are cleaned by
 // the EtcdCluster controller through the Dataplane object, so it must
-// stay resolvable until that is done. An unverifiable plane returns an
-// error and keeps the finalizer: blocking is safe, guessing is not.
+// stay resolvable until that is done. A plane a KNOWN cluster used but
+// that cannot be verified returns an error and keeps the finalizer:
+// blocking is safe, guessing is not.
+//
+// The per-cluster view is not the whole plane: Dataplanes are
+// cluster-scoped and shared, and a namespaced control operator (a second
+// hub on the same fleet) lists only its own namespaces' EtcdClusters.
+// When the plane's API resolves, the release condition therefore also
+// holds on what the plane ITSELF hosts — any Member of any quorum still
+// projected there keeps the finalizer, whoever owns it (observed live:
+// the second hub's operator released dp3's finalizer the moment its own
+// quorum left, while the first hub's quorums were still placed on the
+// plane; their reconciles then failed on the vanished Dataplane and the
+// evacuation deadlocked).
 func (r *DataplaneReconciler) projectionResidue(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane,
 	all []etcdclusterv1alpha1.EtcdCluster) ([]string, error) {
 
+	remote, remoteErr := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	var residue []string
-	var remote client.Client
 	for i := range all {
 		c := &all[i]
 		if !knowsDataplane(c, dp.Name) {
 			continue
 		}
-		if remote == nil {
-			var err error
-			if remote, err = r.dataplane.dpClient(ctx, r.freshReader(), dp); err != nil {
-				return nil, err
-			}
+		if remoteErr != nil {
+			// A cluster this operator knows still has its projection
+			// namespace on a plane that cannot be verified: not guessed
+			// clean.
+			return nil, remoteErr
 		}
 		cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 		var ns corev1.Namespace
@@ -359,6 +372,24 @@ func (r *DataplaneReconciler) projectionResidue(ctx context.Context, dp *etcdclu
 		default:
 			residue = append(residue, clusterKey(c))
 		}
+	}
+	if remoteErr != nil {
+		// No cluster this operator can see used the plane, and the plane
+		// itself is unverifiable: nothing more to check here.
+		return residue, nil
+	}
+	// The plane-wide member check: namespace-agnostic truth about what is
+	// still projected on the plane, beyond the clusters this operator can
+	// see.
+	var members memberv1alpha1.MemberList
+	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	err := remote.List(cctx, &members)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("listing members on %s: %w", dp.Name, err)
+	}
+	if len(members.Items) > 0 {
+		residue = append(residue, fmt.Sprintf("%d member projection(s) on %s", len(members.Items), dp.Name))
 	}
 	return residue, nil
 }
