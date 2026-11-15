@@ -183,8 +183,6 @@ func (s *healthSnapshot) healthFor(endpoint string) string {
 	return "Unknown"
 }
 
-func (s *healthSnapshot) versionFor(endpoint string) string { return s.Versions[endpoint] }
-
 // versionOfMember returns the server version the snapshot observed for a
 // raft member, across its advertised client URLs ("" when none answered).
 func (s *healthSnapshot) versionOfMember(m *etcdserverpb.Member) string {

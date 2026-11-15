@@ -111,7 +111,6 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            "image",
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,

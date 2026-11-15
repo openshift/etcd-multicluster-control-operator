@@ -275,15 +275,6 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 		// record the placement resolver derives placements from.
 		desired.Annotations = map[string]string{successorOfAnnotation: placement.SuccessorOf}
 	}
-	if q.Spec.EtcdVersion != "" {
-		// Every member records the etcd line it is created under (#42):
-		// the etcd dimension's per-member progress (etcdVersionAnnotation).
-		// Like successor-of it is written on create only.
-		if desired.Annotations == nil {
-			desired.Annotations = map[string]string{}
-		}
-		desired.Annotations[etcdVersionAnnotation] = q.Spec.EtcdVersion
-	}
 	var existing memberv1alpha1.Member
 	err := remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 	switch {

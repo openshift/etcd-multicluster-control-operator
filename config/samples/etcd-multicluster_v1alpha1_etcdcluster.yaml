@@ -13,9 +13,6 @@ spec:
   # Delivered rung (X.Y.Z): patch moves roll in place, minor/major
   # replace members, and the value may never move backwards (#42).
   deliveredVersion: "5.1.0"
-  # Optional internal etcd line, compared against what the members
-  # report; may be cleared or omitted when the line is undeclared.
-  etcdVersion: "3.6.16"
   endpoint:
     host: cluster1-vip.quorum.local
     port: 22379

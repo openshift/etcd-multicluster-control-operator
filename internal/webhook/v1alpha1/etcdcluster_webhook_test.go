@@ -29,16 +29,12 @@ import (
 
 const (
 	validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
-	// fixtureVersion is the etcd version the accepted quorums carry.
-	fixtureVersion = "3.6.16"
 	// fixtureDeliveredVersion is the delivered rung the accepted quorums
-	// carry: the OKD origin-etcd 5.1 tag behind fixtureVersion.
+	// carry: the OKD origin-etcd 5.1 tag behind the pinned digest.
 	fixtureDeliveredVersion = "5.1.0"
 	// fixtureDeliveredPrior is the rung one line below
 	// fixtureDeliveredVersion; the ordering rows move between them.
 	fixtureDeliveredPrior = "5.0.0"
-	// fixtureEtcdPrior is the etcd line below fixtureVersion.
-	fixtureEtcdPrior = "3.6.5"
 	// fixtureImageRepinned is a second digest re-pin the image rows move
 	// to (the 4.22 origin-etcd pin).
 	fixtureImageRepinned = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
@@ -55,12 +51,6 @@ func quorumWithImage(name string) *etcdclusterv1alpha1.EtcdCluster {
 	return quorumWithShape(name, 3)
 }
 
-func quorumWithVersion(name, etcdVersion string) *etcdclusterv1alpha1.EtcdCluster {
-	q := quorumWithShape(name, 3)
-	q.Spec.EtcdVersion = etcdVersion
-	return q
-}
-
 // quorumWithShape builds a quorum of the given size, fronted by the
 // standard test VIP. The spec names no Dataplane (#42, ND3'): placement
 // is the control operator's, reported in status.placement.
@@ -71,7 +61,6 @@ func quorumWithShape(name string, members int32) *etcdclusterv1alpha1.EtcdCluste
 			Members:          members,
 			Image:            validImage,
 			DeliveredVersion: fixtureDeliveredVersion,
-			EtcdVersion:      fixtureVersion,
 			Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
 		},
 	}
@@ -97,7 +86,6 @@ func rawQuorumWithEndpoint(name string, endpoint map[string]any) *unstructured.U
 			"members":          int64(3),
 			"image":            validImage,
 			"deliveredVersion": fixtureDeliveredVersion,
-			"etcdVersion":      fixtureVersion,
 			"endpoint":         endpoint,
 		},
 	}}
@@ -117,70 +105,14 @@ var _ = Describe("EtcdCluster Webhook", func() {
 	})
 
 	Context("validating individual functions", func() {
-		DescribeTable("ValidateCreate",
-			func(etcdVersion string, admitted bool) {
-				obj.Spec.EtcdVersion = etcdVersion
-				_, err := validator.ValidateCreate(ctx, obj)
-				if admitted {
-					Expect(err).NotTo(HaveOccurred())
-				} else {
-					Expect(err).To(HaveOccurred())
-				}
-			},
-			Entry("admits a core version", fixtureVersion, true),
-			Entry("admits a v-prefixed core", "v3.6.16", true),
-			Entry("admits an omitted line since #42", "", true),
-			Entry("rejects an OCP-style tag", "5.1", false),
-			Entry("rejects :latest-style text", "latest", false),
-		)
-
-		DescribeTable("ValidateUpdate",
-			func(oldVersion, newVersion string, admitted bool) {
-				oldObj.Spec.EtcdVersion = oldVersion
-				obj.Spec.EtcdVersion = newVersion
-				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-				if admitted {
-					Expect(err).NotTo(HaveOccurred())
-				} else {
-					Expect(err).To(HaveOccurred())
-				}
-			},
-			Entry("admits an upgrade", "3.5.35", fixtureVersion, true),
-			Entry("admits the same version", fixtureVersion, fixtureVersion, true),
-			Entry("admits a patch bump", fixtureVersion, "3.6.17", true),
-			Entry("admits when the old object predates the field", "", fixtureVersion, true),
-			Entry("rejects a patch downgrade", "3.5.35", "3.5.34", false),
-			Entry("rejects a minor downgrade with the same major", fixtureVersion, "3.5.35", false),
-			Entry("rejects a major downgrade", "4.1.2", "3.9.9", false),
-			Entry("rejects an unparseable new version", "3.5.35", "latest", false),
-		)
-
-		It("admits a digest re-pin at the same version", func() {
-			// Same etcdVersion, different image: the hotfix-swap shape
-			// ADR-0018 preserved through suffix truncation now arrives
-			// as an image-only change (ADR-0025).
+		It("admits a digest re-pin at the same delivered version", func() {
+			// A same-delivered-version image re-pin (a respin) is always
+			// allowed: the image is the delivery, the delivered rung the
+			// declaration (ADR-0038).
 			oldObj.Spec.Image = fixtureImageRepinned
 			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6"
-			oldObj.Spec.EtcdVersion = fixtureVersion
-			obj.Spec.EtcdVersion = fixtureVersion
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("names both versions in the downgrade message", func() {
-			oldObj.Spec.EtcdVersion = fixtureVersion
-			obj.Spec.EtcdVersion = "3.5.35"
-			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("downgrade from 3.6.16 to 3.5.35"))
-			Expect(err.Error()).To(ContainSubstring("upgrades only"))
-		})
-
-		It("explains the version requirement on an unparseable field", func() {
-			obj.Spec.EtcdVersion = "5.1"
-			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("X.Y.Z"))
 		})
 	})
 
@@ -263,49 +195,6 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			obj.Spec.Image = fixtureImageRepinned
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
-		})
-	})
-
-	Context("validating the optional etcd line (#42)", func() {
-		It("admits clearing the line", func() {
-			oldObj.Spec.EtcdVersion = fixtureVersion
-			obj.Spec.EtcdVersion = ""
-			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		DescribeTable("setting the line from empty against the observed members",
-			func(observed []string, set string, admitted bool) {
-				oldObj.Spec.EtcdVersion = ""
-				for _, v := range observed {
-					oldObj.Status.MemberStatuses = append(oldObj.Status.MemberStatuses,
-						etcdclusterv1alpha1.MemberStatus{Name: "m", ServerVersion: v})
-				}
-				obj.Spec.EtcdVersion = set
-				_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-				if admitted {
-					Expect(err).NotTo(HaveOccurred())
-					return
-				}
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("below the versions the members run"))
-			},
-			Entry("admits at the observed version", []string{fixtureVersion}, fixtureVersion, true),
-			Entry("admits above the observed version", []string{fixtureEtcdPrior, fixtureVersion}, "3.7.0", true),
-			Entry("admits with no observed versions", nil, "3.5.0", true),
-			Entry("rejects below the observed version", []string{fixtureEtcdPrior, fixtureVersion}, "3.5.0", false),
-		)
-
-		It("names the observed versions in the rejection", func() {
-			oldObj.Spec.EtcdVersion = ""
-			oldObj.Status.MemberStatuses = []etcdclusterv1alpha1.MemberStatus{
-				{Name: "m1", ServerVersion: fixtureEtcdPrior},
-				{Name: "m2", ServerVersion: fixtureVersion},
-			}
-			obj.Spec.EtcdVersion = "3.5.0"
-			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("3.6.5, 3.6.16"))
 		})
 	})
 
@@ -414,34 +303,6 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			Expect(k8sClient.Delete(ctx, q)).To(Succeed())
 		})
 
-		It("rejects a create without a version core", func() {
-			q := quorumWithVersion("quorum-reject-create", "5.1")
-			err := k8sClient.Create(ctx, q)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("etcdVersion"))
-		})
-
-		It("rejects a downgrade update", func() {
-			By("creating on 3.6.16, then attempting to update to 3.5.35")
-			q := quorumWithVersion("quorum-reject-update", fixtureVersion)
-			Expect(k8sClient.Create(ctx, q)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
-
-			q.Spec.EtcdVersion = "3.5.35"
-			err := k8sClient.Update(ctx, q)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("downgrade from 3.6.16 to 3.5.35"))
-		})
-
-		It("admits an upgrade update", func() {
-			q := quorumWithVersion("quorum-admit-update", "3.5.35")
-			Expect(k8sClient.Create(ctx, q)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
-
-			q.Spec.EtcdVersion = fixtureVersion
-			Expect(k8sClient.Update(ctx, q)).To(Succeed())
-		})
-
 		It("admits the scale lifecycle: create at 1, grow to 3, shrink to 1", func() {
 			By("creating a single-member quorum")
 			q := quorumWithShape("quorum-scale-lifecycle", 1)
@@ -515,15 +376,6 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			err := k8sClient.Update(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("may not run ahead of its delivery"))
-		})
-
-		It("admits clearing the etcd line through the API server", func() {
-			q := quorumWithImage("quorum-etcd-clear")
-			Expect(k8sClient.Create(ctx, q)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
-
-			q.Spec.EtcdVersion = ""
-			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 
 		It("rejects a members value the grammar refuses through the API server", func() {

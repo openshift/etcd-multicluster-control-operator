@@ -813,7 +813,7 @@ func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcd
 	plane string, m *memberv1alpha1.Member) string {
 
 	pred := m.Annotations[successorOfAnnotation]
-	if pred == "" || !memberAtTarget(m, q.Spec.Image, q.Spec.EtcdVersion) {
+	if pred == "" || !memberAtTarget(m, q.Spec.Image) {
 		return ""
 	}
 	if pp := planeOfMember(q, pred); pp != "" {

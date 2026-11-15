@@ -50,10 +50,6 @@ const (
 	conditionQuorumHealthy = "QuorumHealthy"
 	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
-	// conditionEtcdVersionMismatch reports D9: the operand version the
-	// members observe against the declared spec.etcdVersion. Reported,
-	// never enforced — it changes no update decision.
-	conditionEtcdVersionMismatch = "EtcdVersionMismatch"
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
@@ -312,7 +308,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	for i := range status.MemberStatuses {
 		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
-		status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
 	}
 	if !snap.Healthy {
 		quorum.Status = status
@@ -511,6 +506,7 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 		default:
 			m.PodStatus = memberPodStatus(&qm)
 			m.Zone, anchors[m.Name] = observeZones(ctx, remote, &qm, policy)
+			m.ServerVersion = r.memberVersion(&qm)
 			if settled {
 				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
 					allReady = false
@@ -525,6 +521,35 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 		observed = append(observed, m)
 	}
 	return observed, allReady
+}
+
+// memberVersion returns the etcd version one member runs (#44): the
+// pod-start stamp (Member.status.etcdVersion, written by the member
+// operator's etcd-version init container) when the member's pod has one,
+// else the measured version of the image the member reports — the
+// digest-measurement fallback of ADR-0042 §6.7 part 3, which serves
+// members whose pods predate the stamp.
+func (r *EtcdClusterReconciler) memberVersion(qm *memberv1alpha1.Member) string {
+	if qm.Status.EtcdVersion != "" {
+		return qm.Status.EtcdVersion
+	}
+	if v, ok := r.measuredEtcdVersionOf(qm.Status.Image); ok {
+		return v
+	}
+	return ""
+}
+
+// measuredEtcdVersionOf is the digest-measurement fallback's seam (#44,
+// ADR-0042 §6.7 part 3): measurement is a pure function of the image
+// digest, so a member whose pod predates the stamp can nonetheless have
+// its version answered from the measurement of its own image. TODO(#44):
+// chunk C2's canary machinery fills the digest-keyed measurement cache
+// this reads; until it exists the seam reports not-found and the stamp
+// is the only source.
+//
+//nolint:unparam // the C2 canary cache makes both results vary (#44)
+func (r *EtcdClusterReconciler) measuredEtcdVersionOf(image string) (string, bool) {
+	return "", false
 }
 
 // placementPlaneEntries indexes a placement list by plane name.

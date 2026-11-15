@@ -23,23 +23,23 @@ import (
 )
 
 // declared is the version-bearing intent of an EtcdCluster spec: the
-// delivered version, the optional etcd line, and the image reference.
+// delivered version and the image reference. The etcd line is not
+// declared anymore (#44, ADR-0042): it is measured, so no spec field
+// carries it.
 type declared struct {
 	Delivered string
-	Etcd      string
 	Image     string
 }
 
 // observed is the version-bearing state the classification starts from:
 // what the controller last rolled successfully (status.appliedVersion,
-// status.appliedImage, status.appliedEtcdVersion) and the etcd version
-// the settled members actually run (Etcd: the trailing edge, see
-// trailingEtcdVersion — never a spec field).
+// status.appliedImage) and the etcd version the settled members actually
+// run (Etcd: the trailing edge, see trailingEtcdVersion — never a spec
+// field).
 type observed struct {
-	Delivered   string
-	Image       string
-	EtcdApplied string
-	Etcd        string
+	Delivered string
+	Image     string
+	Etcd      string
 }
 
 // mechanic is the update strategy a (observed, declared) pair selects.
@@ -71,30 +71,26 @@ func (m mechanic) String() string {
 
 // classifyUpdate turns the distance between what the controller applied
 // and what the spec declares into the mechanic the update engine must
-// run (D4, D5, D9 and D10, #42). One rule:
+// run (D4, D5, D9 and D10, #42; amended by #44). One rule:
 //
 //   - An update is in flight iff the applied state differs from the
-//     declaration: image, delivered version, and — when spec.etcdVersion
-//     is declared — the etcd line last rolled. What the members report
+//     declaration: image or delivered version. What the members report
 //     decides nothing here (D9): a finished roll settles even when they
-//     never report the declared line, and the disagreement is reported
-//     through EtcdVersionMismatch. An undeclared etcd line is not part of
-//     the applied state (clearing it rolls nothing).
-//   - In flight, two dimensions are classified and the most conservative
-//     verdict wins: deliveredVersion always (applied to declared), and
-//     etcdVersion when declared, from the trailing edge of the settled
-//     members' reports to the declaration. Any Minor or Major dimension
-//     is a replacement, everything at or below Patch is in place.
-//   - Unknown fails closed to a replacement: an unparseable side, or a
-//     declared etcd line some settled member reports nothing for.
-//   - With the etcd line undeclared only a pure image respin (D10) is
-//     safe in place.
+//     never report the declared line.
+//   - In flight, the delivered dimension is classified (applied to
+//     declared): a Minor or Major move is a replacement, a Patch move is
+//     in place.
+//   - Unknown fails closed to a replacement: an unparseable side.
+//   - The etcd line is not declared anymore (#44, ADR-0042): until
+//     classification keys on the measured line, no to-side exists to
+//     verify the etcd distance of a move against, so only a pure image
+//     respin is safe in place — never a patch restart across an unknown
+//     WAL line.
 //
 // The caller holds the replace mechanic while a replacement record is
 // live (successorInFlight); the classifier is not consulted then.
 func classifyUpdate(obs observed, dec declared) (mechanic, string) {
-	if obs.Delivered == dec.Delivered && obs.Image == dec.Image &&
-		(dec.Etcd == "" || obs.EtcdApplied == dec.Etcd) {
+	if obs.Delivered == dec.Delivered && obs.Image == dec.Image {
 		return noUpdate, "the applied state already matches the declaration"
 	}
 
@@ -102,39 +98,17 @@ func classifyUpdate(obs observed, dec declared) (mechanic, string) {
 	if reason != "" {
 		return replace, reason
 	}
-
-	if dec.Etcd != "" {
-		if obs.Etcd == "" {
-			// The etcd line is declared but a settled member reports no
-			// operand version: the move's etcd distance cannot be
-			// verified, so the conservative verdict wins — never a patch
-			// restart across an unknown WAL line (observed live: one
-			// mid-replacement pass with an unpopulated serverVersion
-			// classified a line-crossing move as in-place).
-			return replace, "spec.etcdVersion is declared but a settled member reports no operand version; the etcd line of the move cannot be verified"
-		}
-		eKind, reason := dimension("etcdVersion", obs.Etcd, dec.Etcd)
-		if reason != "" {
-			return replace, reason
-		}
-		if eKind == version.Minor || eKind == version.Major {
-			return replace, fmt.Sprintf("etcdVersion crosses a line (%s -> %s): %s move", obs.Etcd, dec.Etcd, eKind)
-		}
-	}
 	if dKind == version.Minor || dKind == version.Major {
 		return replace, fmt.Sprintf("deliveredVersion crosses a line (%s -> %s): %s move", obs.Delivered, dec.Delivered, dKind)
 	}
 
-	if dec.Etcd == "" {
-		// The etcd line is undeclared, so the second dimension cannot be
-		// verified. Only a pure image respin (D10) stays in place.
-		if obs.Delivered == dec.Delivered {
-			return inPlace, "image-only respin with the etcd line undeclared"
-		}
-		return replace, "etcdVersion is not declared, so the etcd line of the move cannot be verified"
+	// The etcd line of the move cannot be verified against a declaration
+	// (#44): the conservative verdict wins for anything but a pure image
+	// respin.
+	if obs.Delivered == dec.Delivered {
+		return inPlace, "image-only respin with the etcd line unverified"
 	}
-
-	return inPlace, "every version dimension moved at most a patch"
+	return replace, "the etcd line of the move cannot be verified"
 }
 
 // dimension parses one version dimension and classifies its move. An

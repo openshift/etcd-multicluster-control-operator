@@ -15,9 +15,10 @@ limitations under the License.
 */
 
 // Package version parses and orders etcd versions (ADR-0018, amended by
-// ADR-0025). The version lives in the explicit spec.etcdVersion field —
-// OpenShift etcd images are tagged by OCP version and pinned by digest,
-// so the image reference itself carries no parseable etcd version.
+// ADR-0025 and ADR-0042). OpenShift etcd images are tagged by OCP
+// version and pinned by digest, so the image reference itself carries
+// no parseable etcd version — the version is measured by executing the
+// binary (#44).
 package version
 
 import (
@@ -33,7 +34,7 @@ type Version struct {
 
 // Parse parses a core version string (X.Y.Z; a leading "v" is
 // tolerated). ok is false for anything without exactly three numeric
-// components — the form the CRD pattern on spec.etcdVersion already
+// components — the form the CRD pattern on spec.deliveredVersion already
 // restricts, so the webhook never sees a half-parsed field.
 func Parse(s string) (Version, bool) {
 	s = strings.TrimPrefix(s, "v")
