@@ -46,6 +46,14 @@ type leaderMover interface {
 	MoveLeader(ctx context.Context, transfereeID uint64) (*clientv3.MoveLeaderResponse, error)
 }
 
+// endpointPinner is the endpoint surface of *clientv3.Client: etcd serves
+// MoveLeader only on the leader, so a transfer pins the client to the
+// leader's own client URL for its duration.
+type endpointPinner interface {
+	Endpoints() []string
+	SetEndpoints(...string)
+}
+
 // leaderOf returns the raft member that currently leads: the leader ID
 // the first answering member reports, matched against the member list.
 // nil (and no error) when no member answers with a leader; an error only
@@ -82,12 +90,16 @@ func leaderName(ctx context.Context, cli quorumProbe) string {
 }
 
 // transferLeadership moves the raft leadership to the first started voter
-// that eligible accepts and returns it. MoveLeader must reach the
-// leader's endpoint, and clientv3 balances RPCs across the client's
-// endpoints, so a follower answering "not leader" is retried — three
-// attempts, leadershipRetryInterval apart — not failed (observed live: a
-// quorum's evacuation stalled on exactly that answer). errNoTransferee
-// when no voter qualifies; nil, nil through a probe without leadership.
+// that eligible accepts and returns it. etcd serves MoveLeader only on the
+// leader, and clientv3 balances RPCs across the client's endpoints — which
+// need not include the leader at all: the quorum client dials this pass's
+// settled members, and the member losing the leadership is often the one
+// being retired (observed live: an evacuation answered "not leader" on
+// every attempt, because the retiring leader was in no endpoint list). The
+// client is therefore pinned to the leader's own client URL for the
+// transfer and restored after it; three attempts, leadershipRetryInterval
+// apart, cover a leadership that changes underneath. errNoTransferee when
+// no voter qualifies; nil, nil through a probe without leadership.
 func transferLeadership(ctx context.Context, cli quorumProbe,
 	eligible func(*etcdserverpb.Member) bool) (*etcdserverpb.Member, error) {
 
@@ -110,6 +122,13 @@ func transferLeadership(ctx context.Context, cli quorumProbe,
 	}
 	if transferee == nil {
 		return nil, errNoTransferee
+	}
+	if pinner, ok := cli.(endpointPinner); ok {
+		if lm, err := leaderOf(ctx, cli); err == nil && lm != nil && len(lm.ClientURLs) > 0 {
+			restore := pinner.Endpoints()
+			pinner.SetEndpoints(lm.ClientURLs...)
+			defer pinner.SetEndpoints(restore...)
+		}
 	}
 	for attempt := range 3 {
 		if attempt > 0 {

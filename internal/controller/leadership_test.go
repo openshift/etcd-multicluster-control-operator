@@ -50,6 +50,28 @@ func (m *moverProbe) MoveLeader(_ context.Context, id uint64) (*clientv3.MoveLea
 	return &clientv3.MoveLeaderResponse{}, nil
 }
 
+// pinnedMoverProbe answers MoveLeader the way etcd does: only when the
+// client is pinned to the leader's client URL.
+type pinnedMoverProbe struct {
+	*gateProbe
+	leaderURL string
+	endpoints []string
+	pinnedAt  []string // the endpoints at each MoveLeader
+	movedTo   uint64
+}
+
+func (m *pinnedMoverProbe) Endpoints() []string        { return append([]string{}, m.endpoints...) }
+func (m *pinnedMoverProbe) SetEndpoints(eps ...string) { m.endpoints = append([]string{}, eps...) }
+
+func (m *pinnedMoverProbe) MoveLeader(_ context.Context, id uint64) (*clientv3.MoveLeaderResponse, error) {
+	m.pinnedAt = append(m.pinnedAt, m.endpoints...)
+	if len(m.endpoints) != 1 || m.endpoints[0] != m.leaderURL {
+		return nil, errors.New("etcdserver: not leader")
+	}
+	m.movedTo = id
+	return &clientv3.MoveLeaderResponse{}, nil
+}
+
 // leadershipProbe answers three members on their own client URLs, each
 // reporting the given leader ID.
 func leadershipProbe(leader uint64) *gateProbe {
@@ -101,6 +123,24 @@ func TestTransferLeadership(t *testing.T) {
 		}
 	})
 
+	t.Run("the client is pinned to the leader for the transfer, even one it does not dial", func(t *testing.T) {
+		// The retiring leader m1 is in no endpoint the client dials (the
+		// quorum client dials settled members only): unpinned, every
+		// attempt reaches a follower.
+		p := &pinnedMoverProbe{gateProbe: leadershipProbe(1), leaderURL: "https://10.0.0.1:2379",
+			endpoints: []string{"https://10.0.0.2:2379", "https://10.0.0.3:2379"}}
+		to, err := transferLeadership(ctx, p, notM1)
+		if err != nil || to == nil || p.movedTo != 2 {
+			t.Fatalf("transferLeadership() = %v, %v (movedTo %d); want m2", to, err, p.movedTo)
+		}
+		if len(p.pinnedAt) != 1 || p.pinnedAt[0] != p.leaderURL {
+			t.Errorf("MoveLeader reached %v, want only the leader's URL", p.pinnedAt)
+		}
+		if len(p.endpoints) != 2 || p.endpoints[0] != "https://10.0.0.2:2379" {
+			t.Errorf("endpoints after the transfer = %v, want the client's own restored", p.endpoints)
+		}
+	})
+
 	t.Run("three failures fail the transfer", func(t *testing.T) {
 		p := &moverProbe{gateProbe: leadershipProbe(1), alwaysErr: errors.New("etcdserver: not leader")}
 		if _, err := transferLeadership(ctx, p, notM1); err == nil || p.attempts != 3 {
@@ -132,6 +172,9 @@ func TestTransferLeadership(t *testing.T) {
 		var cli any = (*clientv3.Client)(nil)
 		if _, ok := cli.(leaderMover); !ok {
 			t.Error("*clientv3.Client must implement leaderMover, or every transfer is silently skipped")
+		}
+		if _, ok := cli.(endpointPinner); !ok {
+			t.Error("*clientv3.Client must implement endpointPinner, or a transfer cannot reach a leader it does not dial")
 		}
 	})
 }
