@@ -62,7 +62,7 @@ func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdc
 	if !relevant {
 		return nil
 	}
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.quorumClient(ctx, q, placements)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("Quorum client unavailable; skipping re-advertise", "error", err)
 		return nil

@@ -121,7 +121,7 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) (membershipDrift, error) {
 
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.quorumClient(ctx, q, placements)
 	if err != nil {
 		return membershipDrift{}, err
 	}
@@ -162,7 +162,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		return nil
 	}
 
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.quorumClient(ctx, q, placements)
 	if err != nil {
 		return err
 	}

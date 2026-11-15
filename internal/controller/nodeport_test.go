@@ -52,6 +52,19 @@ var _ = Describe("member read-back ports", func() {
 		Expect(placementEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
 	})
 
+	It("dials only this pass's settled, adopted members", func() {
+		settled := placement(fixtureDP1, "10.0.0.1", 31001, 32001)
+		unadopted := placement(fixtureDP2, "", 31002, 32002)
+		unpublished := placement(fixtureDP3, "10.0.0.3", 0, 0)
+		retiring := placement("dp4", "10.0.0.4", 31004, 32004)
+		retiring.Retiring = true
+		successor := placement("dp5", "10.0.0.5", 31005, 32005)
+		successor.SuccessorOf = settled.Member
+		Expect(passEndpoints([]memberPlacement{settled, unadopted, unpublished, retiring, successor})).To(
+			Equal([]string{"https://10.0.0.1:31001"}),
+			"never https://:0, never a retiree's going-away endpoint, never a learner that may refuse the call")
+	})
+
 	It("withholds the founding initialCluster until every peer NodePort is published", func() {
 		partial := []memberPlacement{
 			placement(fixtureDP1, "10.0.0.1", 31001, 32001),

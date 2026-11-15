@@ -52,9 +52,33 @@ func etcdCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // quorumClient builds a clientv3 connection to the quorum using the
-// consumer client certificate.
-func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (*clientv3.Client, error) {
-	return r.quorumClientFor(ctx, q, q.Status.Endpoints)
+// consumer client certificate, pinned to this pass's endpoints
+// (passEndpoints). The persisted status.endpoints are output only — for
+// consumers and the VIP watch: a pass that has re-resolved its
+// placements never dials the previous pass's view of them, which an
+// in-place roll (every NodePort moved) or a failed gate (status not
+// persisted) leaves naming dead ports.
+func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) (*clientv3.Client, error) {
+	return r.quorumClientFor(ctx, q, passEndpoints(placements))
+}
+
+// passEndpoints is the one definition of "the endpoints of this pass":
+// the client endpoint of every settled member — adopted, published, and
+// neither retiring nor an in-flight successor — read from the Member
+// objects this pass resolved. An unadopted member has no endpoint yet
+// (memberEndpoint would render https://:0), a retiree's is going away,
+// and an in-flight successor may still be a learner, which refuses the
+// linearizable reads the callers make.
+func passEndpoints(placements []memberPlacement) []string {
+	eps := make([]string, 0, len(placements))
+	for _, p := range placements {
+		if !p.adopted() || p.ClientNodePort == 0 || p.Retiring || p.SuccessorOf != "" {
+			continue
+		}
+		eps = append(eps, memberEndpoint(p))
+	}
+	return eps
 }
 
 // quorumClientFor builds a clientv3 connection pinned to the given
