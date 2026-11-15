@@ -49,10 +49,6 @@ const (
 	patchDeleteInterval = 1 * time.Second
 )
 
-// replacedFromAnnotation marks an in-place successor Member with the UID
-// of the Member it replaced (#42 ND2).
-const replacedFromAnnotation = "etcd-multicluster.managed.openshift.io/replaced-from"
-
 // successorOfAnnotation marks a replacement successor Member with the
 // name of the member it replaces (#42, ND8): the successor lands on the
 // SAME Dataplane, in the same zone, as its predecessor, so the two
@@ -1173,7 +1169,7 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        member,
 			Namespace:   q.Name,
-			Annotations: map[string]string{replacedFromAnnotation: string(live.UID)},
+			Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: string(live.UID)},
 		},
 		Spec: savedSpec,
 	}

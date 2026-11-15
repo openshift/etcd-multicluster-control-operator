@@ -40,6 +40,16 @@ func DefaultDataDir(clusterName, memberName string) string {
 	return path.Join(DefaultDataRoot, clusterName, memberName)
 }
 
+// AnnotationReplacedFrom is the Member annotation carrying the UID of the
+// Member this one replaced through the control operator's data-retaining
+// in-place replacement (#42, ADR-0040): the control operator stamps it on
+// the successor, and the member operator hands it to the join wipe, which
+// keeps data marked with that UID — the retained data the successor must
+// restart on. It is a contract between the two operators, so the key is
+// defined once, here, and both reference it: a key that drifted on either
+// side would silently turn the keep into a wipe of retained data.
+const AnnotationReplacedFrom = "etcd-multicluster.managed.openshift.io/replaced-from"
+
 // MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by

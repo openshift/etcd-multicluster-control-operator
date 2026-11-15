@@ -687,7 +687,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 				Expect(m.Spec.Image).To(Equal(newImage))
 				Expect(m.Spec.RetainData).To(BeFalse())
 				Expect(m.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)}))
-				Expect(m.Annotations[replacedFromAnnotation]).To(Equal(string(uid(i))))
+				Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(i))))
 			}
 			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
 				[]string{actPatch, actDelete, actCreate}))
@@ -785,7 +785,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			m := memberAt(1)
 			Expect(m.Spec.Image).To(Equal(oldImage))
 			Expect(m.Spec.RetainData).To(BeFalse())
-			Expect(m.Annotations[replacedFromAnnotation]).NotTo(BeEmpty())
+			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).NotTo(BeEmpty())
 
 			By("the roll stops: the remaining members are untouched")
 			for _, i := range []int{2, 3} {
@@ -879,7 +879,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(got.Spec.PeerPort).To(Equal(m.Spec.PeerPort))
 			Expect(got.Spec.InitialCluster).To(BeEmpty(),
 				"the saved join list is stale by construction (membership moves after a member joins); the roll refreshes it")
-			Expect(got.Annotations[replacedFromAnnotation]).To(Equal(string(m.UID)))
+			Expect(got.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(m.UID)))
 			Expect(got.Annotations[etcdVersionAnnotation]).To(Equal(fixtureVersion),
 				"the successor records the etcd line it restarts under")
 			Expect(got.UID).NotTo(Equal(m.UID))
