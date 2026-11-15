@@ -83,6 +83,17 @@ func classifyUpdate(obs observed, dec declared) (mechanic, string) {
 		return replace, reason
 	}
 
+	if dec.Etcd != "" && obs.Etcd == "" {
+		// The etcd line is declared but no member reports an operand
+		// version: the move's etcd distance cannot be verified, so the
+		// conservative verdict wins — never a patch restart across an
+		// unknown WAL line (observed live: one mid-replacement pass with
+		// an unpopulated serverVersion classified a line-crossing move
+		// as in-place; harmless only because the roll had nothing left
+		// to do).
+		return replace, "spec.etcdVersion is declared but no member reports its operand version; the etcd line of the move cannot be verified"
+	}
+
 	if obs.Etcd != "" && dec.Etcd != "" {
 		eKind, reason := dimension("etcdVersion", obs.Etcd, dec.Etcd)
 		if reason != "" {
