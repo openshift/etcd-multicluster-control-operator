@@ -31,21 +31,21 @@ import (
 
 var _ = Describe("Member serving certificates", func() {
 	placements := []memberPlacement{{
-		Quorum: "cluster1", DataPlane: fixtureDP1, NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
+		Quorum: "cluster1", Member: "cluster1-dp1", DataPlane: fixtureDP1, NodeName: "dp1-control-plane", NodeIP: "172.18.0.2",
 	}}
 
 	quorumWithVIP := func(host string) *etcdclusterv1alpha1.EtcdCluster {
 		return &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Host: host,
 					Port: 22379,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 	}

@@ -62,7 +62,7 @@ func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdc
 	if !relevant {
 		return nil
 	}
-	cli, err := r.quorumClient(ctx, q)
+	cli, err := r.quorumClient(ctx, q, placements)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("Quorum client unavailable; skipping re-advertise", "error", err)
 		return nil
@@ -101,11 +101,14 @@ func (r *EtcdClusterReconciler) readvertise(ctx context.Context, q *etcdclusterv
 
 	for i := range placements {
 		p := &placements[i]
-		m := memberByName(ml.Members, memberName(p.Quorum, p.DataPlane))
+		if p.Retiring {
+			continue // a member on its way out is never re-advertised
+		}
+		m := memberByName(ml.Members, p.Member)
 		if m == nil || m.IsLearner {
 			continue
 		}
-		name := memberName(p.Quorum, p.DataPlane)
+		name := p.Member
 		switch {
 		case p.moved():
 			target := memberTargetPeerURL(*p)

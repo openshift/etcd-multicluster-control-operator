@@ -63,16 +63,21 @@ func (s *EtcdClusterSpec) FailureDomainPolicy() string {
 }
 
 // EtcdClusterSpec defines the desired state of EtcdCluster: an etcd quorum
-// spanning data-plane clusters, one member per data plane.
-//
-// +kubebuilder:validation:XValidation:rule="self.members == self.dataplanes.size()",message="members must equal the number of dataplanes"
+// spanning data-plane clusters, one member per data plane. The spec carries
+// intent only — how many members, which version, which endpoint — never the
+// planes hosting them: placement is the control operator's decision,
+// reported in status.placement (#42, ND3').
 type EtcdClusterSpec struct {
 	// members is the quorum size: exactly one etcd member is placed on
 	// each data plane. When set to 1, the quorum runs a single member,
 	// which can later grow to 3. When set to 3, the quorum runs three
-	// members with quorum-of-two semantics. The value must be 1 or 3,
-	// and must equal the number of dataplanes. The value must be between
-	// 1 and 3, inclusive.
+	// members with quorum-of-two semantics. The value must be 1 or 3.
+	//
+	// + ---
+	//
+	// The planes hosting the members are selected by the control
+	// operator and reported in status.placement (#42, ND3'); this field
+	// says only how many members the quorum has.
 	//
 	// +required
 	// +kubebuilder:validation:Enum=1;3
@@ -98,51 +103,60 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
 
-	// etcdVersion is the etcd version the image delivers, in X.Y.Z form.
-	// OpenShift etcd images are tagged by OCP version and pinned by
-	// digest, so the version cannot be parsed from the image reference;
-	// it is stated here and compared by the downgrade guard (etcd
-	// supports rolling upgrades only, so it may never move backwards).
-	// It must not be empty, must be at most 32 characters, and must
-	// match X.Y.Z with three numeric components.
+	// deliveredVersion is the version the operator is asked to deliver,
+	// in X.Y.Z form — the OpenShift or container rung the image belongs
+	// to today. Update classification and forward-only ordering read it:
+	// a patch change is rolled in place, a minor or major change
+	// replaces members, and the value may never move backwards. The
+	// operator validates its shape and ordering only — it cannot verify
+	// a declared version against a digest-pinned image. It must not be
+	// empty, must be at most 32 characters, and must match X.Y.Z with
+	// three numeric components; pre-release strings are rejected.
+	//
+	// + ---
+	//
+	// Raising deliveredVersion requires a new spec.image: a declaration
+	// may not run ahead of its delivery. See ADR-0038 in the design
+	// repository.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=5
 	// +kubebuilder:validation:MaxLength=32
-	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
-	EtcdVersion string `json:"etcdVersion,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="deliveredVersion must be three numeric components (X.Y.Z); pre-release strings are rejected"
+	DeliveredVersion string `json:"deliveredVersion,omitempty"`
 
-	// dataplanes lists the Dataplane resources where etcd members are
-	// placed, by name. Exactly one etcd member is placed on each; the
-	// count must equal members. Growth must keep every existing dataplane
-	// (superset), shrink must keep only current ones (subset), and at the
-	// same size the set must be unchanged unless performing a member
-	// replacement of one dataplane. The list must contain at least one and
-	// at most three entries.
+	// etcdVersion is the internal etcd line the image runs, in X.Y.Z
+	// form. OpenShift etcd images are tagged by OCP version and pinned
+	// by digest, so the version cannot be parsed from the image
+	// reference; it is stated here, participates in update
+	// classification (a minor or major line crossing replaces members)
+	// and is compared against the versions the members report. When
+	// omitted, no etcd line is declared: classification treats every
+	// delivered move except a pure image respin conservatively, and
+	// nothing is compared against observation. When set it must not be
+	// empty, must be at most 32 characters, and must match X.Y.Z with
+	// three numeric components, and it may never move backwards (etcd
+	// supports rolling upgrades only).
 	//
 	// + ---
 	//
-	// Transition rules are enforced by the validating webhook; see
-	// ADR-0019 and ADR-0021 in the design repository. A Dataplane is
-	// referenced, never owned: no ownerReference points at it, because
-	// garbage collection would then delete this cluster with the
-	// Dataplane (ADR-0027).
+	// The field is optional since #42: deliveredVersion carries the
+	// declared intent; etcdVersion declares the operand line when the
+	// owner wants it verified. See ADR-0038 in the design repository.
 	//
-	// +required
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=3
-	// +listType=map
-	// +listMapKey=name
-	Dataplanes []DataplaneReference `json:"dataplanes,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
+	EtcdVersion string `json:"etcdVersion,omitempty"`
 
 	// failureDomain is the placement policy the control operator must
-	// satisfy for every member, at launch and at every replacement:
+	// satisfy for every member, at selection and at every replacement:
 	//
-	//   - cluster: each member runs on a distinct Dataplane (structural:
-	//     one member per listed plane).
+	//   - cluster: each member runs on a distinct Dataplane.
 	//   - clusterZone: cluster, plus each member runs in a distinct
-	//     availability zone of its plane. Every referenced Dataplane must
-	//     have reconciled zones (status.zones) at admission.
+	//     availability zone of its plane. Every plane the placement
+	//     selector admits must have reconciled zones (status.zones).
 	//
 	// The field is immutable after creation. When omitted, the default is
 	// cluster. Must be cluster or clusterZone.
@@ -206,11 +220,12 @@ type EndpointSpec struct {
 	Provider string `json:"provider,omitempty"`
 }
 
-// DataplaneReference identifies a Dataplane resource.
+// DataplaneReference identifies a Dataplane resource. It appears only in
+// status (the placement history, knownDataplanes) since placement moved out
+// of the spec (#42, ND3').
 type DataplaneReference struct {
-	// name is the name of the Dataplane resource. It also derives the
-	// member name (clusterName-name). It must not be empty and must be at
-	// most 253 characters.
+	// name is the name of the Dataplane resource. It must not be empty
+	// and must be at most 253 characters.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=1
@@ -256,6 +271,37 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxLength=512
 	AppliedImage string `json:"appliedImage,omitempty"`
 
+	// appliedVersion is the delivered version last rolled successfully;
+	// it advances only after every member passed its update gate. When
+	// omitted, no delivered version has been applied yet. It must not be
+	// empty and must be at most 32 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	AppliedVersion string `json:"appliedVersion,omitempty"`
+
+	// appliedEtcdVersion is the spec.etcdVersion last rolled
+	// successfully: it advances only after every member was restarted or
+	// replaced under that declaration and passed its update gate. It
+	// records the declaration, not an observation — the versions the
+	// members report are in memberStatuses, and a disagreement between
+	// the two is reported through the EtcdVersionMismatch condition.
+	// When omitted, no etcd line has been rolled under a declaration (the
+	// line is undeclared, or was never rolled). It must not be empty and
+	// must be at most 32 characters.
+	//
+	// + ---
+	//
+	// #42: changing spec.etcdVersion alone rolls every member once; this
+	// record is what lets the next pass settle. See ADR-0040 in the
+	// design repository.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	AppliedEtcdVersion string `json:"appliedEtcdVersion,omitempty"`
+
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
 	// must not be empty and must be at most 253 characters.
@@ -298,13 +344,22 @@ type EtcdClusterStatus struct {
 	// +listType=atomic
 	MemberStatuses []MemberStatus `json:"memberStatuses,omitempty"`
 
+	// placement is where the quorum's members run (current) and where
+	// the control operator is converging them (target). Both are
+	// reports of a control decision, never owner declarations: the spec
+	// says how many members the quorum has, not which planes host them
+	// (#42, ND3'). When omitted, no placement has been selected yet.
+	//
+	// +optional
+	Placement PlacementStatus `json:"placement,omitzero"`
+
 	// knownDataplanes records every Dataplane this quorum has used.
-	// Shrunk-away and replaced planes leave the spec but still need their
-	// projections cleaned up during member removal, retirement, and
-	// finalization; the Dataplane finalizer holds until that cleanup is
-	// done (ADR-0027), so each name here still resolves to a Dataplane
-	// while it has residue. The list grows with the quorum's history, not
-	// its size: it must contain at least one and at most 32 entries.
+	// Retired planes leave the placement but still need their projections
+	// cleaned up during member removal, retirement, and finalization; the
+	// Dataplane finalizer holds until that cleanup is done (ADR-0027), so
+	// each name here still resolves to a Dataplane while it has residue.
+	// The list grows with the quorum's history, not its size: it must
+	// contain at least one and at most 32 entries.
 	//
 	// +optional
 	// +kubebuilder:validation:MinItems=1
@@ -411,6 +466,78 @@ type MemberStatus struct {
 	Zone string `json:"zone,omitempty"`
 }
 
+// PlacementStatus reports the quorum's placement as two sets: where the
+// members actually run (current) and the set the control operator is
+// converging on (target) — the StatefulSet current/target reporting
+// pattern. The control operator owns both and never writes the quorum's
+// spec (#42, ND3'). A settled quorum's target equals its current; a
+// version update never changes placement (#42, ND8). At least one of
+// the two sets is set whenever the placement is.
+//
+// +kubebuilder:validation:MinProperties=1
+type PlacementStatus struct {
+	// current is the observed placement: one entry per member whose
+	// Member object exists on its plane. A member being retired leaves it
+	// once its projection is gone. The list must contain at most three
+	// entries. When omitted, no member has been placed yet.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	Current []PlacementMember `json:"current,omitempty"`
+
+	// target is the placement the control operator is converging on: the
+	// set every member is moving toward. It changes only on a gap — a
+	// current plane that is deleting, not Ready or missing — and exactly
+	// one plane is admitted per pass; a settled quorum's target equals
+	// its current. The list must contain at most three entries. When
+	// omitted, no placement has been selected yet.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	Target []PlacementMember `json:"target,omitempty"`
+}
+
+// PlacementMember is one member's place: the Dataplane hosting it, the
+// member's name, and its zone under failureDomain clusterZone.
+type PlacementMember struct {
+	// name is the Dataplane hosting the member. It must not be empty and
+	// must be at most 253 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name,omitempty"`
+
+	// member is the member's name (<quorum>-<plane>-a or -b). It drives
+	// the projected Member, its Certificate, its data dir and its claim
+	// name: a member's name is not derived from its plane alone — the
+	// suffix alternates so a successor can coexist with the member it
+	// replaces on the same plane (#42, ND11). It must not be empty and
+	// must be at most 63 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Member string `json:"member,omitempty"`
+
+	// zone is the availability zone of the member under failureDomain
+	// clusterZone: in target, the zone chosen at selection; in current,
+	// the zone the member's pod runs in. When omitted, the quorum runs
+	// under cluster, or the zone is not known yet. It must not be empty
+	// and must be at most 63 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Zone string `json:"zone,omitempty"`
+}
+
 // KnownMember maps a member identity to its placement.
 type KnownMember struct {
 	// memberName is the etcd member name (quorumName-dataPlane). It must
@@ -446,6 +573,7 @@ type KnownMember struct {
 // +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.conditions[?(@.type=='PKIReady')].status`,description="Whether all member and client certificates are issued"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`,description="Whether the etcd quorum is healthy with a leader"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`,description="Image every member currently runs"
+// +kubebuilder:printcolumn:name="Version",type=string,JSONPath=`.status.appliedVersion`,description="Delivered version last rolled successfully"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the quorum was created"
 
 // EtcdCluster is the Schema for the etcdclusters API: the service instance

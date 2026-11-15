@@ -120,13 +120,32 @@ func (r *EtcdClusterReconciler) ensureAWSNLB(ctx context.Context,
 // this covers a provider switch away from aws-nlb, where the namespaces
 // (and the Members) stay.
 func (r *EtcdClusterReconciler) deleteQuorumTargetGroupBindings(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
-	for _, dp := range allDataplaneRefs(q) {
-		remote, err := r.dataplaneClient(ctx, dp.Name)
+	type binding struct{ plane, member string }
+	seen := map[string]bool{}
+	var bindings []binding
+	add := func(plane, member string) {
+		if member == "" || seen[member] {
+			return
+		}
+		seen[member] = true
+		bindings = append(bindings, binding{plane: plane, member: member})
+	}
+	for _, pm := range q.Status.Placement.Current {
+		add(pm.Name, pm.Member)
+	}
+	for _, pm := range q.Status.Placement.Target {
+		add(pm.Name, pm.Member)
+	}
+	for _, km := range q.Status.KnownMembers {
+		add(km.DataPlane, km.MemberName)
+	}
+	for _, b := range bindings {
+		remote, err := r.dataplaneClient(ctx, b.plane)
 		if err != nil {
 			continue
 		}
-		if err := deleteTargetGroupBinding(ctx, remote, q.Name, memberName(q.Name, dp.Name)); err != nil {
-			logf.FromContext(ctx).Error(err, "Failed to delete TargetGroupBinding", "dataPlane", dp.Name)
+		if err := deleteTargetGroupBinding(ctx, remote, q.Name, b.member); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to delete TargetGroupBinding", "dataPlane", b.plane)
 		}
 	}
 }

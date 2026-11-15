@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,6 +50,10 @@ const (
 	conditionQuorumHealthy = "QuorumHealthy"
 	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
+	// conditionEtcdVersionMismatch reports D9: the operand version the
+	// members observe against the declared spec.etcdVersion. Reported,
+	// never enforced — it changes no update decision.
+	conditionEtcdVersionMismatch = "EtcdVersionMismatch"
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
@@ -88,6 +93,40 @@ type EtcdClusterReconciler struct {
 	// two quorums reconciling at once must create one NLB, not race two
 	// create calls (ADR-0031).
 	awsnlbMu sync.Mutex
+
+	// updateGateTimeout and updateGateInterval bound one member's health
+	// gate during a controlled update. Zero uses the package defaults;
+	// tests shrink them so a failing gate returns quickly.
+	updateGateTimeout  time.Duration
+	updateGateInterval time.Duration
+
+	// buildQuorumProbe builds the update phase's etcd probe. Tests inject
+	// a fake so the roll and its gate run without a live quorum; nil
+	// builds the clientv3 client from the quorum's client Secret.
+	buildQuorumProbe func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error)
+
+	// ensureSuccessorPKI issues a replacement successor's serving
+	// certificate and reports whether it is ready to project. Tests
+	// inject a stub so the replacement roll runs without cert-manager;
+	// nil runs the PKI phase over the placements plus the successor's
+	// shell.
+	ensureSuccessorPKI func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+		placements []memberPlacement, successor memberPlacement) (bool, error)
+}
+
+// successorPKIEnsure resolves the successor-certificate hook: the
+// injected one when set, else the PKI phase over the placements plus the
+// successor's shell — the successor is not a placement entry until its
+// Member exists, so the phase must be told about it to issue the
+// certificate the projection then copies (#42, ND8).
+func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, successor memberPlacement) (bool, error) {
+
+	if r.ensureSuccessorPKI != nil {
+		return r.ensureSuccessorPKI(ctx, q, placements, successor)
+	}
+	all := append(append([]memberPlacement{}, placements...), successor)
+	return r.ensurePKI(ctx, q, all)
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters,verbs=get;list;watch;create;update;patch;delete
@@ -128,13 +167,29 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return res, err
 	}
 
+	// Placement (#42, ND3'): the control operator selects the planes and
+	// publishes them in status.placement.target before anything acts on
+	// them. A refusal with no target leaves nothing to converge on; with
+	// one, the quorum keeps serving on the unreplaced planes while the
+	// refusal is reported — never shrink a healthy quorum on a guess.
+	target, _, err := r.selectPlacement(ctx, &quorum)
+	if err != nil {
+		r.record(&quorum, "Warning", "PlacementBlocked", err.Error())
+		if len(target) == 0 {
+			setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "PlacementBlocked", err.Error())
+			return ctrl.Result{RequeueAfter: requeueSteady}, nil
+		}
+	}
+
 	if err := r.rememberDataplanes(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	// Resolve data-plane clients and each member's placement: its plane, its
-	// zone under clusterZone, and the node and address it has adopted so far.
-	// No node is selected here (ADR-0036).
+	// Resolve data-plane clients and each member's placement: its plane,
+	// its member name, its zone under clusterZone, and the node and
+	// address it has adopted so far — the union of what exists (current)
+	// and what is being converged on (target). No node is selected here
+	// (ADR-0036).
 	placements, err := r.resolvePlacements(ctx, &quorum)
 	if err != nil {
 		return r.placementFailed(ctx, &quorum, err), nil
@@ -143,7 +198,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// PKI: per-quorum CA + per-member serving certs (node-IP SANs) +
+	// PKI: per-quorum CA + per-member serving certs (node IP, node name,
+	// VIP and pod IP SANs — ADR-0041) +
 	// consumer client cert, all issued by cert-manager on this cluster.
 	ready, err := r.ensurePKI(ctx, &quorum, placements)
 	if err != nil {
@@ -172,13 +228,13 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// not start before its learner entry exists. An unreachable quorum
 	// (fresh bootstrap or outage) skips this phase; the health gate
 	// surfaces real outages.
-	if drift, err := r.membershipDrift(ctx, &quorum, placements); err != nil {
+	if drift, err := r.membershipDrift(ctx, &quorum, activePlacements(placements)); err != nil {
 		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
 	} else if drift.needsChange() {
 		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "Scaling",
-			fmt.Sprintf("aligning membership with spec: %d to add, %d to remove, %d learners to promote",
+			fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
 				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
-		if err := r.reconcileMembership(ctx, &quorum, placements); err != nil {
+		if err := r.reconcileMembership(ctx, &quorum, activePlacements(placements)); err != nil {
 			if errors.Is(err, errAwaitingScheduling) {
 				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
 					"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
@@ -189,7 +245,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, err
 		}
 		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "Completed",
-			"membership matches spec.dataplanes")
+			"membership matches the target placement")
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
@@ -210,18 +266,24 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 
-	// Build status: members, endpoints, client secret, pod phases.
+	// Build status: members, endpoints, client secret, pod phases, and
+	// the observed placement (status.placement.current, one entry per
+	// member whose Member object exists; a retiring member leaves it once
+	// its projection is gone).
 	status := quorum.Status
 	status.ObservedGeneration = quorum.Generation
 	status.ClientSecretName = clientSecretName(quorum.Name)
 	status.MemberStatuses = nil
 	status.Endpoints = nil
+	status.Placement.Current = nil
 	policy := quorum.Spec.FailureDomainPolicy()
 	anchors := map[string]string{}
-	allReady := r.observeMembers(ctx, &quorum, placements, policy, &status, anchors)
+	observed, allReady := r.observeMembers(ctx, &quorum, placements, policy, &status, anchors)
 
 	// Placement: the observed member placement against spec.failureDomain.
-	r.verifyPlacement(&quorum, &status, policy, anchors)
+	// A member being retired is excluded from the strict checks — the
+	// replacement overlap is the mechanic working, not a violation.
+	r.verifyPlacement(&quorum, &status, policy, anchors, observed, placements)
 
 	// Single stable endpoint: for provider external publish the declared
 	// VIP URL and report its reachability with a TCP probe — the same
@@ -241,7 +303,8 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		"All projected members are running the desired image")
 
 	// Health gate: probe every member with the quorum client certificate.
-	snap, err := r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
+	// The expected count carries a same-plane replacement's overlap (#42).
+	snap, err := r.probeHealth(ctx, &quorum, expectedMemberCount(&quorum, placements), status.Endpoints)
 	if err != nil {
 		log.Error(err, "Failed to probe quorum health")
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
@@ -258,33 +321,20 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	// Controlled update (ADR-0017): when the image changes, roll members
-	// one at a time — leader last — with the health gate between steps.
-	// A fresh cluster (empty appliedImage) starts directly at spec.image.
-	// appliedImage only advances after a successful roll.
-	if quorum.Status.AppliedImage != "" && quorum.Status.AppliedImage != quorum.Spec.Image {
-		from := quorum.Status.AppliedImage
-		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionTrue, "RollingUpdate",
-			fmt.Sprintf("Rolling members from %s to %s", from, quorum.Spec.Image))
-		if err := r.rollUpdate(ctx, &quorum, placements); err != nil {
-			log.Error(err, "Controlled update stopped at the health gate")
-			setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
-			return ctrl.Result{}, err
-		}
-		setCondition(ctx, r, &quorum, conditionUpdating, metav1.ConditionFalse, "Completed",
-			fmt.Sprintf("All members updated to %s", quorum.Spec.Image))
-		// Refresh health and versions after the roll.
-		snap, err = r.probeHealth(ctx, &quorum, int(quorum.Spec.Members), status.Endpoints)
-		if err != nil || !snap.Healthy {
-			return ctrl.Result{RequeueAfter: requeueSteady}, nil
-		}
-		for i := range status.MemberStatuses {
-			status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
-			status.MemberStatuses[i].ServerVersion = snap.versionFor(status.MemberStatuses[i].ClientEndpoint)
-		}
+	// Controlled update (#42): classify the distance from the applied
+	// state to the declaration and run the mechanic the classification
+	// selects. A fresh cluster (empty appliedImage) starts directly at
+	// spec.image. appliedImage/appliedVersion advance only on the
+	// success path of a roll — never by fall-through.
+	res, err = r.reconcileUpdate(ctx, &quorum, placements, &status)
+	if err != nil {
+		log.Error(err, "Controlled update stopped at the health gate")
+		return res, err
+	}
+	if res.RequeueAfter > 0 {
+		return res, nil
 	}
 
-	status.AppliedImage = quorum.Spec.Image
 	quorum.Status = status
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
@@ -403,12 +453,29 @@ func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *et
 // advertisement anchor, and reports whether every member runs its own
 // desired image: the comparison is against the member's OWN spec, because a
 // roll leaves the fleet intentionally mixed-version.
+//
+// Members being retired are observed too — verifyPlacement needs them to
+// recognise the replacement overlap — but they are excluded from the
+// statuses, endpoints and readiness the quorum converges on, and from
+// status.placement.current: a member leaves current only once its Member
+// object is gone, which the membership engine arranges after it is out of
+// the raft member list. An in-flight successor is excluded the same way
+// (#42, ND8): current lists settled members and stays at spec.members —
+// the Member object is the in-flight record — and its readiness is the
+// replacement gate's business, never the quorum's. An unreachable plane
+// keeps the member's previous current entry: a plane that cannot be read
+// is not a placement gap. observed is the full per-member state, retiring
+// members and successors included.
 func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement, policy string, status *etcdclusterv1alpha1.EtcdClusterStatus, anchors map[string]string) bool {
+	placements []memberPlacement, policy string, status *etcdclusterv1alpha1.EtcdClusterStatus,
+	anchors map[string]string) ([]etcdclusterv1alpha1.MemberStatus, bool) {
+
+	previous := placementPlaneEntries(q.Status.Placement.Current)
 	allReady := true
+	observed := make([]etcdclusterv1alpha1.MemberStatus, 0, len(placements))
 	for _, p := range placements {
 		m := etcdclusterv1alpha1.MemberStatus{
-			Name:              memberName(q.Name, p.DataPlane),
+			Name:              p.Member,
 			DataPlane:         p.DataPlane,
 			AdvertisedAddress: p.NodeIP,
 			PeerEndpoint:      memberPeerURL(p),
@@ -416,22 +483,57 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 		}
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		var qm memberv1alpha1.Member
+		readErr := error(nil)
+		if err == nil {
+			readErr = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: m.Name}, &qm)
+		}
+		// settled: a member the quorum converges on — neither retiring nor
+		// an in-flight successor.
+		settled := !p.Retiring && p.SuccessorOf == ""
 		switch {
-		case err != nil:
-			allReady = false
-		case remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: m.Name}, &qm) != nil:
-			allReady = false
+		case err != nil || (readErr != nil && !apierrors.IsNotFound(readErr)):
+			// The plane or the Member cannot be read: not ready, and the
+			// previous current observation stands (dropping it would read
+			// as a gap and move a healthy member).
+			if settled {
+				allReady = false
+				if prev, ok := previous[p.DataPlane]; ok {
+					status.Placement.Current = append(status.Placement.Current, prev)
+				}
+			}
+		case readErr != nil:
+			// The Member object is gone: the member has left (a retired
+			// member whose projection was cleaned, or a member not yet
+			// projected).
+			if settled {
+				allReady = false
+			}
 		default:
 			m.PodStatus = memberPodStatus(&qm)
 			m.Zone, anchors[m.Name] = observeZones(ctx, remote, &qm, policy)
-			if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
-				allReady = false
+			if settled {
+				if memberReady(&qm) != metav1.ConditionTrue || qm.Status.Image != qm.Spec.Image {
+					allReady = false
+				}
+				status.Placement.Current = append(status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
+					Name: p.DataPlane, Member: p.Member, Zone: m.Zone,
+				})
+				status.MemberStatuses = append(status.MemberStatuses, m)
+				status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
 			}
 		}
-		status.MemberStatuses = append(status.MemberStatuses, m)
-		status.Endpoints = append(status.Endpoints, m.ClientEndpoint)
+		observed = append(observed, m)
 	}
-	return allReady
+	return observed, allReady
+}
+
+// placementPlaneEntries indexes a placement list by plane name.
+func placementPlaneEntries(entries []etcdclusterv1alpha1.PlacementMember) map[string]etcdclusterv1alpha1.PlacementMember {
+	byPlane := make(map[string]etcdclusterv1alpha1.PlacementMember, len(entries))
+	for _, pm := range entries {
+		byPlane[pm.Name] = pm
+	}
+	return byPlane
 }
 
 // observeEndpoint publishes the quorum's single stable consumer endpoint and,
@@ -485,10 +587,14 @@ func (r *EtcdClusterReconciler) placementFailed(ctx context.Context, q *etcdclus
 // verifyPlacement evaluates the observed placement into status's
 // PlacementVerified condition (the caller persists status) and raises a
 // Warning event when the verdict turns False or changes its False reason.
+// Members being retired are excluded from the strict checks (see
+// evaluatePlacement); the observed list carries them so a replacement
+// overlap reports as Replacing, never as a collision.
 func (r *EtcdClusterReconciler) verifyPlacement(q *etcdclusterv1alpha1.EtcdCluster,
-	status *etcdclusterv1alpha1.EtcdClusterStatus, policy string, anchors map[string]string) {
+	status *etcdclusterv1alpha1.EtcdClusterStatus, policy string, anchors map[string]string,
+	observed []etcdclusterv1alpha1.MemberStatus, placements []memberPlacement) {
 
-	v := evaluatePlacement(policy, status.MemberStatuses, anchors)
+	v := evaluatePlacement(policy, observed, anchors, replacingMembers(placements))
 	prev := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPlacementVerified)
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type: etcdclusterv1alpha1.ConditionPlacementVerified, Status: v.status,
@@ -509,33 +615,24 @@ func (r *EtcdClusterReconciler) setPlacementVerified(ctx context.Context, q *etc
 	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionPlacementVerified, v.status, v.reason, v.message)
 }
 
-// validate enforces the size grammar (ADR-0019): 1 or 3 members, one
-// per distinct Dataplane.
+// validate enforces the size grammar (ADR-0019): 1 or 3 members. The
+// planes are not validated here — the spec names none since placement
+// moved to status (#42, ND3'); the selector enforces plane distinctness
+// and the member-name bound.
 func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) error {
-	if int(q.Spec.Members) != len(q.Spec.Dataplanes) {
-		return fmt.Errorf("spec.members (%d) must equal the number of dataplanes (%d)",
-			q.Spec.Members, len(q.Spec.Dataplanes))
-	}
 	if q.Spec.Members != 1 && q.Spec.Members != 3 {
 		return fmt.Errorf("spec.members must be 1 or 3 (got %d)", q.Spec.Members)
 	}
 	if q.Spec.Image == "" {
 		return fmt.Errorf("spec.image is required")
 	}
-	if q.Spec.EtcdVersion == "" {
-		return fmt.Errorf("spec.etcdVersion is required")
+	if q.Spec.DeliveredVersion == "" {
+		return fmt.Errorf("spec.deliveredVersion is required")
 	}
 	// The CRD enforces this too; validating here keeps the condition
 	// meaningful for objects created before that rule existed.
 	if q.Spec.Endpoint.Provider != etcdclusterv1alpha1.EndpointProviderAWSNLB && q.Spec.Endpoint.Host == "" {
 		return fmt.Errorf("spec.endpoint.host is required unless spec.endpoint.provider is aws-nlb")
-	}
-	seen := map[string]bool{}
-	for _, dp := range q.Spec.Dataplanes {
-		if seen[dp.Name] {
-			return fmt.Errorf("duplicate dataplane name %q", dp.Name)
-		}
-		seen[dp.Name] = true
 	}
 	return nil
 }

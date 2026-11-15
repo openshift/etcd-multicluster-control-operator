@@ -36,7 +36,7 @@ import (
 
 func placement(dp, ip string, clientPort, peerPort int32) memberPlacement {
 	return memberPlacement{
-		Quorum: "c", DataPlane: dp, NodeName: dp + "-node", NodeIP: ip,
+		Quorum: "c", Member: "c-" + dp, DataPlane: dp, NodeName: dp + "-node", NodeIP: ip,
 		ClientNodePort: clientPort, PeerNodePort: peerPort,
 	}
 }
@@ -49,7 +49,20 @@ var _ = Describe("member read-back ports", func() {
 		p := placement(fixtureDP2, "10.0.0.2", 31234, 31876)
 		Expect(memberPeerURL(p)).To(Equal("https://10.0.0.2:31876"))
 		Expect(memberEndpoint(p)).To(Equal("https://10.0.0.2:31234"))
-		Expect(placementEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
+		Expect(passEndpoints([]memberPlacement{p})).To(Equal([]string{"https://10.0.0.2:31234"}))
+	})
+
+	It("dials only this pass's settled, adopted members", func() {
+		settled := placement(fixtureDP1, "10.0.0.1", 31001, 32001)
+		unadopted := placement(fixtureDP2, "", 31002, 32002)
+		unpublished := placement(fixtureDP3, "10.0.0.3", 0, 0)
+		retiring := placement("dp4", "10.0.0.4", 31004, 32004)
+		retiring.Retiring = true
+		successor := placement("dp5", "10.0.0.5", 31005, 32005)
+		successor.SuccessorOf = settled.Member
+		Expect(passEndpoints([]memberPlacement{settled, unadopted, unpublished, retiring, successor})).To(
+			Equal([]string{"https://10.0.0.1:31001"}),
+			"never https://:0, never a retiree's going-away endpoint, never a learner that may refuse the call")
 	})
 
 	It("withholds the founding initialCluster until every peer NodePort is published", func() {
@@ -57,7 +70,7 @@ var _ = Describe("member read-back ports", func() {
 			placement(fixtureDP1, "10.0.0.1", 31001, 32001),
 			placement(fixtureDP2, "10.0.0.2", 0, 0), // not projected/reconciled yet
 		}
-		peers, ready := bootstrapPeerList(q, partial)
+		peers, ready := bootstrapPeerList(partial)
 		Expect(ready).To(BeFalse())
 		Expect(peers).To(BeNil(), "no member may start against an incomplete member list")
 
@@ -66,7 +79,7 @@ var _ = Describe("member read-back ports", func() {
 			placement(fixtureDP2, "10.0.0.2", 31002, 32002),
 			placement(fixtureDP3, "10.0.0.3", 31003, 32003),
 		}
-		peers, ready = bootstrapPeerList(q, full)
+		peers, ready = bootstrapPeerList(full)
 		Expect(ready).To(BeTrue())
 		Expect(peers).To(HaveLen(3))
 		Expect(peers[1].Name).To(Equal("c-dp2"))
@@ -93,11 +106,11 @@ var _ = Describe("Endpoint port uniqueness", func() {
 		return &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       fixtureImage,
-				EtcdVersion: fixtureVersion,
-				Endpoint:    etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
-				Dataplanes:  []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
+				Members:          1,
+				Image:            fixtureImage,
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
 			},
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"time"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,9 +52,33 @@ func etcdCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // quorumClient builds a clientv3 connection to the quorum using the
-// consumer client certificate.
-func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (*clientv3.Client, error) {
-	return r.quorumClientFor(ctx, q, q.Status.Endpoints)
+// consumer client certificate, pinned to this pass's endpoints
+// (passEndpoints). The persisted status.endpoints are output only — for
+// consumers and the VIP watch: a pass that has re-resolved its
+// placements never dials the previous pass's view of them, which an
+// in-place roll (every NodePort moved) or a failed gate (status not
+// persisted) leaves naming dead ports.
+func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) (*clientv3.Client, error) {
+	return r.quorumClientFor(ctx, q, passEndpoints(placements))
+}
+
+// passEndpoints is the one definition of "the endpoints of this pass":
+// the client endpoint of every settled member — adopted, published, and
+// neither retiring nor an in-flight successor — read from the Member
+// objects this pass resolved. An unadopted member has no endpoint yet
+// (memberEndpoint would render https://:0), a retiree's is going away,
+// and an in-flight successor may still be a learner, which refuses the
+// linearizable reads the callers make.
+func passEndpoints(placements []memberPlacement) []string {
+	eps := make([]string, 0, len(placements))
+	for _, p := range placements {
+		if !p.adopted() || p.ClientNodePort == 0 || p.Retiring || p.SuccessorOf != "" {
+			continue
+		}
+		eps = append(eps, memberEndpoint(p))
+	}
+	return eps
 }
 
 // quorumClientFor builds a clientv3 connection pinned to the given
@@ -100,7 +125,14 @@ func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv
 		return nil, err
 	}
 	defer func() { _ = cli.Close() }()
+	return snapshotOf(ctx, cli, expectedMembers, endpoints)
+}
 
+// snapshotOf gathers the quorum snapshot through an explicit probe:
+// membership plus every endpoint's status and server version. Split from
+// probeHealth so the update engine can probe through its own client (and
+// tests through a fake).
+func snapshotOf(ctx context.Context, cli quorumProbe, expectedMembers int, endpoints []string) (*healthSnapshot, error) {
 	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
 
 	cctx, cancel := etcdCallCtx(ctx)
@@ -152,3 +184,32 @@ func (s *healthSnapshot) healthFor(endpoint string) string {
 }
 
 func (s *healthSnapshot) versionFor(endpoint string) string { return s.Versions[endpoint] }
+
+// versionOfMember returns the server version the snapshot observed for a
+// raft member, across its advertised client URLs ("" when none answered).
+func (s *healthSnapshot) versionOfMember(m *etcdserverpb.Member) string {
+	for _, ep := range m.ClientURLs {
+		if v, ok := s.Versions[ep]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// memberListEndpoints renders the client URLs etcd itself advertises for
+// its members — fresh truth, unlike status endpoints, which a replaced
+// member's recreated Service may have already moved (ADR-0030).
+func memberListEndpoints(ml *clientv3.MemberListResponse) []string {
+	seen := map[string]bool{}
+	eps := make([]string, 0, len(ml.Members))
+	for _, m := range ml.Members {
+		for _, u := range m.ClientURLs {
+			if seen[u] {
+				continue
+			}
+			seen[u] = true
+			eps = append(eps, u)
+		}
+	}
+	return eps
+}

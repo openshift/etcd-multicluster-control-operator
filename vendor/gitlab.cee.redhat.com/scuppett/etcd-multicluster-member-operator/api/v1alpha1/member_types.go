@@ -40,6 +40,16 @@ func DefaultDataDir(clusterName, memberName string) string {
 	return path.Join(DefaultDataRoot, clusterName, memberName)
 }
 
+// AnnotationReplacedFrom is the Member annotation carrying the UID of the
+// Member this one replaced through the control operator's data-retaining
+// in-place replacement (#42, ADR-0040): the control operator stamps it on
+// the successor, and the member operator hands it to the join wipe, which
+// keeps data marked with that UID — the retained data the successor must
+// restart on. It is a contract between the two operators, so the key is
+// defined once, here, and both reference it: a key that drifted on either
+// side would silently turn the keep into a wipe of retained data.
+const AnnotationReplacedFrom = "etcd-multicluster.managed.openshift.io/replaced-from"
+
 // MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
@@ -228,6 +238,31 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxItems=2
 	VolumeClaimTemplates []MemberVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
 
+	// retainData keeps this member's data alive through the member's own
+	// deletion. It is a one-way latch set by the control operator
+	// immediately before it deletes the member for an in-place update:
+	// while true, deletion retains the data — a PVC-backed member's claims
+	// are stripped of their owner references and annotated, a hostPath
+	// member's data directory is left on its node — so a successor Member
+	// of the same name restarts on it, and a DataRetained event is
+	// recorded. Clearing it is rejected: the successor member adopts the
+	// data. When omitted, deletion cleans the data as usual.
+	//
+	// + ---
+	//
+	// Retention is a delete-time contract, not an immutability carve-out:
+	// spec.image stays frozen for the member's life (the plane cannot
+	// verify a digest-pinned image), and the latch never admits an
+	// in-place image change. A claim left retained by a member that never
+	// comes back is collected by the operator's retention sweep.
+	//
+	// +optional
+	//
+	// A bool on purpose (#42 ND1): the field is a one-way latch with
+	// exactly two states, not an evolving enum — clearing it is rejected
+	// by admission, so no third state can ever be needed.
+	RetainData bool `json:"retainData,omitempty"` //nolint:kubeapilinter // one-way latch, #42 ND1
+
 	// tls references the Secrets holding the member's PKI material: the
 	// quorum CA (ca.crt) and the member serving certificate
 	// (tls.crt/tls.key), the same certificate serving the client and peer
@@ -382,6 +417,20 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=45
 	NodeIP string `json:"nodeIP,omitempty"`
+
+	// podIP is the IP of the member's own pod (status.podIP), in IPv4 or
+	// IPv6 textual form. Two members of one quorum on one data plane peer
+	// pod-to-pod, so the connection source is the dialer's pod IP: the
+	// control operator names it in the member's serving certificate
+	// alongside the node IP (#42, ND12). Unlike nodeName and nodeIP it is
+	// NOT retained while the pod is gone — a pod IP belongs to one pod
+	// only — so it is empty whenever no pod is scheduled. It must not be
+	// empty and must be at most 45 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=45
+	PodIP string `json:"podIP,omitempty"`
 
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.

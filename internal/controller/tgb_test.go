@@ -109,14 +109,14 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "quorum-a", Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members:     1,
-				Image:       "image",
-				EtcdVersion: fixtureVersion,
+				Members:          1,
+				Image:            "image",
+				EtcdVersion:      fixtureVersion,
+				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
 					Port:     2379,
 				},
-				Dataplanes: []etcdclusterv1alpha1.DataplaneReference{{Name: fixtureDP1}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
@@ -140,7 +140,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 			AWSNLB: testAWSNLBConfig(),
 		}
 		remote := tgbPlaneClient()
-		placement := memberPlacement{Quorum: "quorum-a", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.1"}
+		placement := memberPlacement{Quorum: "quorum-a", Member: "quorum-a-dp1", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.1"}
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: fixtureDP1}
 
 		By("projecting with a known target-group ARN")
@@ -174,7 +174,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 				Data:       map[string][]byte{"ca.crt": []byte("ca"), "tls.crt": []byte("crt"), "tls.key": []byte("key")},
 			})).To(Succeed())
 		}
-		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.2"},
+		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", Member: "quorum-external-dp1", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.2"},
 			nil, clusterStateNew, false, "", nil)).To(Succeed())
 		_, err = getTGB(ctx, remote, "quorum-external", "quorum-external-dp1")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())

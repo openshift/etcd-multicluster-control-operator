@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -51,6 +52,16 @@ type fakeCluster struct {
 
 func (f *fakeCluster) MemberList(context.Context, ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
 	return &clientv3.MemberListResponse{Members: f.members}, nil
+}
+
+// Close and Status satisfy quorumProbe for the membership engine's
+// leadership helpers: the bare fake carries no per-endpoint health, so
+// they see no leader and no-op (gateProbe overrides both where a
+// leader matters).
+func (f *fakeCluster) Close() error { return nil }
+
+func (f *fakeCluster) Status(context.Context, string) (*clientv3.StatusResponse, error) {
+	return nil, errors.New("no status in the bare fake")
 }
 
 func (f *fakeCluster) MemberAdd(context.Context, []string) (*clientv3.MemberAddResponse, error) {
@@ -134,7 +145,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		planes = nil
 		q = &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: metav1.NamespaceDefault, UID: "adq-uid"},
-			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{Image: testMemberImage},
+			Spec:       etcdclusterv1alpha1.EtcdClusterSpec{Image: testMemberImage, DeliveredVersion: fixtureDeliveredVersion},
 		}
 	})
 
@@ -154,8 +165,10 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			objs = append(objs, m)
 		}
 		remote["eqo-"+name] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
-		q.Spec.Dataplanes = append(q.Spec.Dataplanes, etcdclusterv1alpha1.DataplaneReference{Name: name})
-		q.Spec.Members = int32(len(q.Spec.Dataplanes))
+		q.Status.Placement.Target = append(q.Status.Placement.Target, etcdclusterv1alpha1.PlacementMember{
+			Name: name, Member: memberName(quorum, name),
+		})
+		q.Spec.Members = int32(len(q.Status.Placement.Target))
 		planes = append(planes, name)
 
 		for _, sn := range []string{quorum + "-ca-tls", memberName(quorum, name) + "-tls"} {
@@ -169,11 +182,16 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		}
 	}
 
-	// persist stores the quorum so condition and status writes have an object.
+	// persist stores the quorum so condition and status writes have an
+	// object. The placement target is restored after the create: the
+	// apiserver returns a created object with an empty status, which
+	// would otherwise wipe it.
 	persist := func() {
 		q.Spec.EtcdVersion = testEtcdVersion
 		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local", Port: 22379}
+		target := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Target...)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 	}
 
@@ -185,6 +203,9 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 	setStatus := func(pl, nodeName, addr string) {
 		m := member(pl)
 		m.Status.NodeName, m.Status.NodeIP = nodeName, addr
+		// The scheduled pod's own IP (#42, ND12): same last octet as the
+		// node IP, on the pod network.
+		m.Status.PodIP = "10.244.0." + addr[strings.LastIndexByte(addr, '.')+1:]
 		m.Status.ClientNodePort, m.Status.PeerNodePort = 30001, peerPort
 		Expect(remote["eqo-"+pl].Update(ctx, m)).To(Succeed())
 	}

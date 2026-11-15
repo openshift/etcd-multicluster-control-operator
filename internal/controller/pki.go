@@ -22,6 +22,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,8 +43,8 @@ import (
 //	Issuer     <q>-selfsigned   (selfSigned: {})
 //	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
 //	Issuer     <q>-issuer        (CA backed by <q>-ca-tls)
-//	Certificate <q>-<dp>          (member serving cert, node-IP and VIP
-//	                              SANs, server auth + client auth, secret <q>-<dp>-tls)
+//	Certificate <q>-<dp>          (member serving cert, node-IP, pod-IP and
+//	                              VIP SANs, server auth + client auth, secret <q>-<dp>-tls)
 //	Certificate <q>-client        (consumer client cert, secret <q>-client-tls)
 //
 // issuerKind is the cert-manager IssuerRef kind every per-quorum issuer
@@ -86,29 +87,38 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	}
 
 	// One serving certificate per member: SANs cover the member's node IP
-	// (peers and clients connect there — ADR-0013), the node name, and
-	// the quorum VIP (clients reaching a member through the endpoint —
-	// ADR-0010/0022). A single cert serves both listeners and the peer
-	// client-auth role. For provider aws-nlb the VIP is the operator-
-	// resolved fleet NLB DNS name, published in status.endpoint before
-	// PKI runs (ADR-0031); spec.endpoint.host carries nothing then.
+	// (peers and clients connect there — ADR-0013), the node name, the
+	// quorum VIP (clients reaching a member through the endpoint —
+	// ADR-0010/0022), and the member's own pod IP (#42, ND12): two
+	// members of one quorum on one plane peer pod-to-pod, so the peer
+	// connection's source is the dialer's pod IP and etcd's peer
+	// client-cert verification rejects an address no SAN names. A single
+	// cert serves both listeners and the peer client-auth role. For
+	// provider aws-nlb the VIP is the operator-resolved fleet NLB DNS
+	// name, published in status.endpoint before PKI runs (ADR-0031);
+	// spec.endpoint.host carries nothing then.
 	vipSANs := endpointSANs(q.Spec.Endpoint)
 	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
 		vipSANs = urlSANs(q.Status.Endpoint)
 	}
 	for _, p := range placements {
-		member := memberName(q.Name, p.DataPlane)
+		member := p.Member
 		// The node SANs follow the member's TARGET address (ADR-0036): the
 		// observed node of a member awaiting adoption, or the new node of one
 		// that moved, so the certificate is re-issued before the address is
-		// adopted. A member not scheduled yet gets the VIP SANs alone — the pod
-		// mounts the Secret from the start, so it must exist.
+		// adopted. The pod-IP SAN follows the live pod the same way: a member
+		// not scheduled yet gets the VIP SANs alone — the pod mounts the
+		// Secret from the start, so it must exist — and once its pod reports
+		// an IP, the same drift check re-issues for it before adoption.
 		dnsNames, ipAddresses := append([]string{}, vipSANs.dns...), append([]string{}, vipSANs.ips...)
 		if p.targetNode() != "" {
 			dnsNames = append([]string{p.targetNode()}, dnsNames...)
 		}
 		if p.targetIP() != "" {
 			ipAddresses = append([]string{p.targetIP()}, ipAddresses...)
+		}
+		if p.ObservedPodIP != "" && p.ObservedPodIP != p.targetIP() {
+			ipAddresses = append(ipAddresses, p.ObservedPodIP)
 		}
 		if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
 			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
@@ -141,13 +151,15 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	}
 
 	// Readiness: every certificate must report Ready=True, and every member's
-	// issued certificate must actually cover the member's target IP. cert-manager
-	// keeps reporting Ready while it re-issues for a changed spec, so the issued
-	// Secret is checked directly: a stale certificate must never reach a member
-	// that is about to advertise a new address (ADR-0036).
+	// issued certificate must actually cover the member's target IP and its
+	// pod's own IP. cert-manager keeps reporting Ready while it re-issues for
+	// a changed spec, so the issued Secret is checked directly: a stale
+	// certificate must never reach a member that is about to advertise a new
+	// address (ADR-0036) or peer pod-to-pod with a same-plane sibling (#42,
+	// ND12).
 	names := []string{q.Name + "-ca", q.Name + "-client"}
 	for _, p := range placements {
-		names = append(names, memberName(q.Name, p.DataPlane))
+		names = append(names, p.Member)
 	}
 	for _, name := range names {
 		var cert certmanagerv1.Certificate
@@ -159,22 +171,56 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 		}
 	}
 	for _, p := range placements {
-		if p.targetIP() == "" {
+		var ips []string
+		for _, ip := range []string{p.targetIP(), p.ObservedPodIP} {
+			if ip != "" && !slices.Contains(ips, ip) {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
 			continue
 		}
 		var secret corev1.Secret
-		err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: memberName(q.Name, p.DataPlane) + "-tls"}, &secret)
+		err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: p.Member + "-tls"}, &secret)
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
-		if !certCoversIP(secret.Data["tls.crt"], p.targetIP()) {
-			return false, nil
+		for _, ip := range ips {
+			if !certCoversIP(secret.Data["tls.crt"], ip) {
+				return false, nil
+			}
 		}
 	}
 	return true, nil
+}
+
+// placementMemberNames returns every member name the quorum has ever
+// placed — current, target and remembered history — deduplicated: PKI
+// teardown must clean the certificates and secrets of retired members
+// too, and a member's name (not its plane) names them (ND11).
+func placementMemberNames(q *etcdclusterv1alpha1.EtcdCluster) []string {
+	seen := map[string]bool{}
+	var names []string
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	for _, pm := range q.Status.Placement.Current {
+		add(pm.Member)
+	}
+	for _, pm := range q.Status.Placement.Target {
+		add(pm.Member)
+	}
+	for _, km := range q.Status.KnownMembers {
+		add(km.MemberName)
+	}
+	return names
 }
 
 // certCoversIP reports whether the PEM certificate lists ip among its IP SANs.
@@ -249,15 +295,15 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
 	}
-	refs := allDataplaneRefs(q)
-	certs := make([]client.Object, 0, 2+len(refs))
+	members := placementMemberNames(q)
+	certs := make([]client.Object, 0, 2+len(members))
 	certs = append(certs,
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
 	)
-	for _, dp := range refs {
+	for _, member := range members {
 		certs = append(certs, &certmanagerv1.Certificate{
-			ObjectMeta: metav1.ObjectMeta{Name: memberName(q.Name, dp.Name), Namespace: q.Namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Namespace},
 		})
 	}
 	for _, obj := range append(issuers, certs...) {
@@ -286,12 +332,12 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		}
 	}
 
-	// Member secrets for every plane the quorum has EVER used: a stale
-	// secret from a shrunk-away plane makes cert-manager serve the old
+	// Member secrets for every member the quorum has EVER placed: a
+	// stale secret from a retired member makes cert-manager serve the old
 	// (dead-CA) certificate to the next generation instead of re-issuing.
 	secrets := []string{q.Name + "-ca-tls", clientSecretName(q.Name)}
-	for _, dp := range allDataplaneRefs(q) {
-		secrets = append(secrets, memberName(q.Name, dp.Name)+"-tls")
+	for _, member := range placementMemberNames(q) {
+		secrets = append(secrets, member+"-tls")
 	}
 	for _, name := range secrets {
 		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace}}
