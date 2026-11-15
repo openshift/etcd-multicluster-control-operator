@@ -803,6 +803,33 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(pc.retained).To(Equal([]bool{true, true}))
 		})
 
+		It("retries a failed gate on the next pass instead of holding the roll (ND6: per-pass stop, backoff retry)", func() {
+			// The plane keeps reporting the old image: every attempt fails
+			// its gate and rolls the member back.
+			for i := 1; i <= 3; i++ {
+				newPlane(i, settleOnImage(oldImage), liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred(), "a failed gate returns the error: controller-runtime requeues with backoff")
+			Expect(res).To(Equal(ctrl.Result{}), "no hand-rolled requeue: the backoff is controller-runtime's")
+			pc := remote["eqo-"+plane(1)].(*planeClient)
+			Expect(pc.actions).To(HaveLen(6), "forward replacement, then rollback")
+
+			By("the next pass — same spec, Updating=False/HealthGateFailed — tries again, it does not park")
+			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+			Expect(cond.Reason).To(Equal("HealthGateFailed"))
+			_, _, err = runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(pc.actions).To(HaveLen(12), "the retry replaces the member forward again, then rolls it back again")
+			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage), "the applied state still holds")
+			for _, i := range []int{2, 3} {
+				Expect(memberAt(i).UID).To(Equal(uid(i)), "the retry stops at the same member: the rest stay untouched")
+			}
+		})
+
 		It("re-adopts each successor's new peer NodePort into the raft before the next member is rolled (#42, ND2)", func() {
 			// The successor's Service is recreated, so its peer NodePort
 			// differs from the predecessor's. Without the re-adoption the
