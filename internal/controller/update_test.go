@@ -181,7 +181,7 @@ func TestGateSatisfied(t *testing.T) {
 	}
 }
 
-func TestObservedEtcdVersion(t *testing.T) {
+func TestTrailingEtcdVersion(t *testing.T) {
 	tests := []struct {
 		name     string
 		versions []string
@@ -193,18 +193,28 @@ func TestObservedEtcdVersion(t *testing.T) {
 			want:     "",
 		},
 		{
-			name:     "unparseable reports are skipped, never guessed",
-			versions: []string{"", "unknown", "3.6"},
+			name:     "a member reporting nothing makes the line unknown, never guessed",
+			versions: []string{fixtureVersion, "", fixtureVersion},
 			want:     "",
 		},
 		{
-			name:     "the highest parseable report wins",
-			versions: []string{updEtcdOld, fixtureVersion, updEtcdDrift},
-			want:     fixtureVersion,
+			name:     "an unparseable report is surfaced for the classifier to fail closed on",
+			versions: []string{fixtureVersion, etcdTruncated, fixtureVersion},
+			want:     etcdTruncated,
 		},
 		{
-			name:     "a member already moved leads the mid-update re-classification",
+			name:     "the lowest report wins",
+			versions: []string{updEtcdOld, fixtureVersion, updEtcdDrift},
+			want:     updEtcdDrift,
+		},
+		{
+			name:     "a member not yet moved holds the line back between replacements (F5.1)",
 			versions: []string{updEtcdOld, fixtureVersion, updEtcdOld},
+			want:     updEtcdOld,
+		},
+		{
+			name:     "every member on one version",
+			versions: []string{fixtureVersion, fixtureVersion, fixtureVersion},
 			want:     fixtureVersion,
 		},
 	}
@@ -215,8 +225,8 @@ func TestObservedEtcdVersion(t *testing.T) {
 				status.MemberStatuses = append(status.MemberStatuses,
 					etcdclusterv1alpha1.MemberStatus{ServerVersion: v})
 			}
-			if got := observedEtcdVersion(status); got != tt.want {
-				t.Errorf("observedEtcdVersion() = %q, want %q", got, tt.want)
+			if got := trailingEtcdVersion(status); got != tt.want {
+				t.Errorf("trailingEtcdVersion() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -233,12 +243,13 @@ func TestObservedOf(t *testing.T) {
 	}
 	q.Status.AppliedVersion = oldDelivered
 	q.Status.AppliedImage = "img-old"
+	q.Status.AppliedEtcdVersion = updEtcdOld
 	status := &etcdclusterv1alpha1.EtcdClusterStatus{
-		MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
+		MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}, {ServerVersion: updEtcdOld}},
 	}
 
 	got := observedOf(q, status)
-	want := observed{Delivered: oldDelivered, Image: "img-old", Etcd: fixtureVersion}
+	want := observed{Delivered: oldDelivered, Image: "img-old", EtcdApplied: updEtcdOld, Etcd: updEtcdOld}
 	if got != want {
 		t.Errorf("observedOf() = %+v, want %+v", got, want)
 	}
@@ -294,12 +305,31 @@ func TestOrderLeaderLast(t *testing.T) {
 	}
 }
 
-func TestNeedsReplacement(t *testing.T) {
-	if !needsReplacement("img-old", "img-new") {
+func TestMemberAtTarget(t *testing.T) {
+	member := func(image, line string) *memberv1alpha1.Member {
+		m := &memberv1alpha1.Member{Spec: memberv1alpha1.MemberSpec{Image: image}}
+		if line != "" {
+			m.Annotations = map[string]string{etcdVersionAnnotation: line}
+		}
+		return m
+	}
+	if memberAtTarget(member("img-old", ""), "img-new", "") {
 		t.Error("a member on another image needs replacement")
 	}
-	if needsReplacement("img-new", "img-new") {
+	if !memberAtTarget(member("img-new", ""), "img-new", "") {
 		t.Error("a member on the target image needs no replacement (it is gated, not replaced)")
+	}
+	if memberAtTarget(member("img-new", updEtcdOld), "img-new", fixtureVersion) {
+		t.Error("a member created under another etcd declaration needs restarting under the new one")
+	}
+	if memberAtTarget(member("img-new", ""), "img-new", fixtureVersion) {
+		t.Error("a member created with the line undeclared needs restarting once a line is declared")
+	}
+	if !memberAtTarget(member("img-new", fixtureVersion), "img-new", fixtureVersion) {
+		t.Error("a member on the target image created under the declared line is at target")
+	}
+	if !memberAtTarget(member("img-new", updEtcdOld), "img-new", "") {
+		t.Error("with the line undeclared the record decides nothing")
 	}
 }
 
@@ -422,10 +452,14 @@ var _ = Describe("in-place update engine (#42)", func() {
 		events *record.FakeRecorder
 		remote map[string]client.Client
 		q      *etcdclusterv1alpha1.EtcdCluster
+		// reported overrides the operand version member i reports in the
+		// status the pass starts from (fixtureVersion when unset).
+		reported map[int]string
 	)
 
 	BeforeEach(func() {
 		remote = map[string]client.Client{}
+		reported = map[int]string{}
 		cache := newDataplaneCache(testAWSRegion, "")
 		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
 			c, ok := remote[cfg.ClusterName]
@@ -475,8 +509,10 @@ var _ = Describe("in-place update engine (#42)", func() {
 	}
 
 	liveMember := func(i int, image string, ready bool) *memberv1alpha1.Member {
+		// Every live member was created under the declared etcd line.
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: updQuorum, Name: member(i), UID: uid(i)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: updQuorum, Name: member(i), UID: uid(i),
+				Annotations: map[string]string{etcdVersionAnnotation: fixtureVersion}},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: updQuorum, MemberName: member(i), Image: image,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)},
@@ -544,8 +580,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 	buildStatus := func() *etcdclusterv1alpha1.EtcdClusterStatus {
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		for i := 1; i <= 3; i++ {
+			v := fixtureVersion
+			if rv, ok := reported[i]; ok {
+				v = rv
+			}
 			st.MemberStatuses = append(st.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
-				Name: member(i), DataPlane: plane(i), ClientEndpoint: clientEp(i), ServerVersion: fixtureVersion,
+				Name: member(i), DataPlane: plane(i), ClientEndpoint: clientEp(i), ServerVersion: v,
 			})
 			st.Endpoints = append(st.Endpoints, clientEp(i))
 		}
@@ -575,22 +615,30 @@ var _ = Describe("in-place update engine (#42)", func() {
 		return &m
 	}
 
+	// hubSecrets creates the hub PKI Secrets an in-place roll needs: the
+	// roll refreshes each member's bootstrap list, which projects it — and
+	// projection copies the hub PKI Secrets to the plane.
+	hubSecrets := func() {
+		names := []string{updQuorum + "-ca-tls"}
+		for i := 1; i <= 3; i++ {
+			names = append(names, member(i)+"-tls")
+		}
+		for _, name := range names {
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace},
+				Data: map[string][]byte{testCACertKey: []byte("ca"), testCertKey: []byte("crt"), testPrivateKeyFile: []byte("key")}}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+		}
+	}
+
+	// persistAppliedEtcd records the etcd line the last roll applied.
+	persistAppliedEtcd := func(line string) {
+		q.Status.AppliedEtcdVersion = line
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+	}
+
 	Context("patch roll", func() {
-		BeforeEach(func() {
-			// The roll refreshes each member's bootstrap list, which
-			// projects it — and projection copies the hub PKI Secrets to
-			// the plane.
-			names := []string{updQuorum + "-ca-tls"}
-			for i := 1; i <= 3; i++ {
-				names = append(names, member(i)+"-tls")
-			}
-			for _, name := range names {
-				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace},
-					Data: map[string][]byte{testCACertKey: []byte("ca"), testCertKey: []byte("crt"), testPrivateKeyFile: []byte("key")}}
-				Expect(k8sClient.Create(ctx, secret)).To(Succeed())
-				DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
-			}
-		})
+		BeforeEach(hubSecrets)
 
 		It("replaces every member through retention and advances the applied state on success", func() {
 			for i := 1; i <= 3; i++ {
@@ -761,7 +809,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			}}
 			pc := newPlane(1, nil, m)
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage, fixtureVersion)).To(Succeed())
 
 			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
 			Expect(pc.retained).To(Equal([]bool{true}))
@@ -779,6 +827,8 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(got.Spec.InitialCluster).To(BeEmpty(),
 				"the saved join list is stale by construction (membership moves after a member joins); the roll refreshes it")
 			Expect(got.Annotations[replacedFromAnnotation]).To(Equal(string(m.UID)))
+			Expect(got.Annotations[etcdVersionAnnotation]).To(Equal(fixtureVersion),
+				"the successor records the etcd line it restarts under")
 			Expect(got.UID).NotTo(Equal(m.UID))
 		})
 	})
@@ -899,6 +949,84 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 			Expect(cond.Reason).To(Equal(reasonReplacing), "the in-flight roll is driven as a replacement, not re-classified")
+		})
+	})
+
+	Context("one classification rule: applied state against the declaration (#42)", func() {
+		BeforeEach(hubSecrets)
+
+		uidsOf := func() []types.UID {
+			uids := make([]types.UID, 0, 3)
+			for i := 1; i <= 3; i++ {
+				uids = append(uids, memberAt(i).UID)
+			}
+			return uids
+		}
+
+		It("settles a steady quorum whose members report another line than declared (D9)", func() {
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, newImage, true))
+				reported[i] = updEtcdOld // the image runs another line than spec declares
+			}
+			persistApplied(newImage, patchDelivered)
+			persistAppliedEtcd(fixtureVersion)
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)).To(BeNil(),
+				"a declared-versus-observed difference is reported, never rolled: no update runs")
+			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is restarted")
+			Expect(st.AppliedEtcdVersion).To(Equal(fixtureVersion))
+		})
+
+		It("settles a steady quorum with the etcd line undeclared", func() {
+			q.Spec.EtcdVersion = ""
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, newImage, true))
+			}
+			persistApplied(newImage, patchDelivered)
+
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)).To(BeNil(),
+				"an undeclared line is not part of the applied state: no update runs")
+			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is restarted")
+		})
+
+		It("restarts every member once on an etcd-only edit, then settles", func() {
+			// The line was declared wrongly (3.6.13 for an image that runs
+			// fixtureVersion) and is corrected with no image change: every
+			// member restarts in place under the new declaration, once.
+			for i := 1; i <= 3; i++ {
+				m := liveMember(i, newImage, true)
+				m.Annotations[etcdVersionAnnotation] = etcdPatchBelow
+				newPlane(i, settleOnImage(newImage), m)
+			}
+			persistApplied(newImage, patchDelivered)
+			persistAppliedEtcd(etcdPatchBelow)
+
+			st, _, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("Completed"))
+			rolled := uidsOf()
+			for i := 1; i <= 3; i++ {
+				Expect(rolled[i-1]).NotTo(Equal(uid(i)), "member %d restarts in place (a successor of the same identity)", i)
+				Expect(memberAt(i).Spec.Image).To(Equal(newImage), "the image does not move")
+				Expect(memberAt(i).Annotations[etcdVersionAnnotation]).To(Equal(fixtureVersion),
+					"member %d records the declaration it restarted under", i)
+			}
+			Expect(st.AppliedEtcdVersion).To(Equal(fixtureVersion))
+
+			By("the next pass finds the declaration rolled and restarts nothing")
+			q.Status.AppliedEtcdVersion = st.AppliedEtcdVersion
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(uidsOf()).To(Equal(rolled), "roll once, then settle")
 		})
 	})
 })

@@ -207,10 +207,14 @@ var _ = Describe("replacement update engine (#42)", func() {
 		events *record.FakeRecorder
 		remote map[string]client.Client
 		q      *etcdclusterv1alpha1.EtcdCluster
+		// reported overrides the operand version a settled member reports
+		// in the status a pass starts from (fixtureVersion when unset).
+		reported map[string]string
 	)
 
 	BeforeEach(func() {
 		remote = map[string]client.Client{}
+		reported = map[string]string{}
 		cache := newDataplaneCache(testAWSRegion, "")
 		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
 			c, ok := remote[cfg.ClusterName]
@@ -279,9 +283,11 @@ var _ = Describe("replacement update engine (#42)", func() {
 	}
 
 	// rollMemberCR builds the Member CR of one placed member.
+	// Every member was created under the declared etcd line.
 	rollMemberCR := func(name string, i int, image string, ready bool) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: repQuorum, Name: name, UID: types.UID("uid-" + name)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: repQuorum, Name: name, UID: types.UID("uid-" + name),
+				Annotations: map[string]string{etcdVersionAnnotation: fixtureVersion}},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: repQuorum, MemberName: name, Image: image,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: predIP(i)},
@@ -371,8 +377,12 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		for _, pm := range q.Status.Placement.Current {
+			v := fixtureVersion
+			if rv, ok := reported[pm.Member]; ok {
+				v = rv
+			}
 			st.MemberStatuses = append(st.MemberStatuses, etcdclusterv1alpha1.MemberStatus{
-				Name: pm.Member, DataPlane: pm.Name, ServerVersion: fixtureVersion,
+				Name: pm.Member, DataPlane: pm.Name, ServerVersion: v,
 			})
 		}
 		res, err := r.reconcileUpdate(ctx, q, ps, st)
@@ -604,7 +614,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 	It("refuses a third member name on one plane", func() {
 		leftover := rollMemberCR(succ(1), 1, repNewImage, true)
-		leftover.Annotations = map[string]string{successorOfAnnotation: pred(1) + "-z"} // its predecessor is long gone
+		leftover.Annotations[successorOfAnnotation] = pred(1) + "-z" // its predecessor is long gone
 		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true), leftover)
 		for i := 2; i <= 3; i++ {
 			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
@@ -677,7 +687,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 	It("derives a placement for an in-flight successor and keeps current at spec.members", func() {
 		successor := rollMemberCR(succ(1), 1, repNewImage, true)
-		successor.Annotations = map[string]string{successorOfAnnotation: pred(1)}
+		successor.Annotations[successorOfAnnotation] = pred(1)
 		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true), successor)
 		for i := 2; i <= 3; i++ {
 			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
@@ -720,19 +730,19 @@ var _ = Describe("replacement update engine (#42)", func() {
 		// rdp1: post-flip — current names the successor, its record is
 		// live and the predecessor's Member still exists.
 		flipped := rollMemberCR(succ(1), 1, repNewImage, true)
-		flipped.Annotations = map[string]string{successorOfAnnotation: pred(1)}
+		flipped.Annotations[successorOfAnnotation] = pred(1)
 		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true), flipped)
 		// rdp2: a settled member on the OLD image carries a spent record
 		// naming the next roll's in-flight successor (the act A6 shape).
 		spent := rollMemberCR(pred(2), 2, repOldImage, true)
-		spent.Annotations = map[string]string{successorOfAnnotation: succ(2)}
+		spent.Annotations[successorOfAnnotation] = succ(2)
 		next := rollMemberCR(succ(2), 2, repNewImage, true)
-		next.Annotations = map[string]string{successorOfAnnotation: pred(2)}
+		next.Annotations[successorOfAnnotation] = pred(2)
 		newRollPlane(2, true, spent, next)
 		// rdp3: a finished replacement whose record clear was interrupted:
 		// the predecessor is gone.
 		finished := rollMemberCR(succ(3), 3, repNewImage, true)
-		finished.Annotations = map[string]string{successorOfAnnotation: pred(3)}
+		finished.Annotations[successorOfAnnotation] = pred(3)
 		newRollPlane(3, true, finished)
 		current := []etcdclusterv1alpha1.PlacementMember{
 			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: succ(3)},
@@ -766,7 +776,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			newRollPlane(i, true, rollMemberCR(succ(i), i, repNewImage, true))
 		}
 		last := rollMemberCR(succ(3), 3, repNewImage, true)
-		last.Annotations = map[string]string{successorOfAnnotation: pred(3)}
+		last.Annotations[successorOfAnnotation] = pred(3)
 		newRollPlane(3, true, rollMemberCR(pred(3), 3, repOldImage, true), last)
 		q.Spec.DeliveredVersion = "5.0.19" // patch-only delivered move
 		current := []etcdclusterv1alpha1.PlacementMember{
@@ -797,6 +807,69 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.AppliedImage).To(Equal(repNewImage))
 		Expect(updating().Reason).To(Equal("Completed"))
+	})
+
+	It("keeps replacing between the replacements of a patch-delivered, line-crossing 3-member roll (F5.1)", func() {
+		// R1's shape at three members: delivered 5.0.0 -> 5.0.19 (patch),
+		// etcd 3.5.26 -> fixtureVersion (minor). The first member is
+		// replaced and its record cleared; nothing is in flight. The two
+		// members still on the old image run the old line, so the
+		// trailing edge still crosses it — the leading edge (the moved
+		// member's report) said "Same" and classified the rest in place:
+		// a patch restart across the WAL line.
+		newRollPlane(1, true, rollMemberCR(succ(1), 1, repNewImage, true))
+		for i := 2; i <= 3; i++ {
+			m := rollMemberCR(pred(i), i, repOldImage, true)
+			m.Annotations[etcdVersionAnnotation] = updEtcdDrift
+			newRollPlane(i, true, m)
+			reported[pred(i)] = updEtcdDrift
+		}
+		q.Spec.DeliveredVersion = "5.0.19"
+		current := []etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: pred(3)},
+		}
+		persistQuorum(repOldImage, "5.0.0", current, current)
+		q.Status.AppliedEtcdVersion = updEtcdDrift
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		localSecrets(succ(2))
+
+		_, res, err := runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(updating().Reason).To(Equal(reasonReplacing), "the line crossing is still the conservative verdict")
+		Expect(memberNamesOnPlane(2)).To(ConsistOf(pred(2), succ(2)), "the next member is replaced join-first")
+		var unmoved memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(2)}, &unmoved)).To(Succeed())
+		Expect(unmoved.UID).To(Equal(types.UID("uid-"+pred(2))), "never patch-restarted in place across the line")
+		Expect(unmoved.Spec.Image).To(Equal(repOldImage))
+	})
+
+	It("replaces every member on an etcd-only line-crossing edit, then settles", func() {
+		// The owner's rule: an edit to spec.etcdVersion alone rolls every
+		// member once. A minor distance replaces — join-first, on the SAME
+		// image — and the per-member record tells a replaced member from
+		// one still to do.
+		for i := 1; i <= 3; i++ {
+			m := rollMemberCR(pred(i), i, repNewImage, true)
+			m.Annotations[etcdVersionAnnotation] = updEtcdOld
+			newRollPlane(i, true, m)
+		}
+		q.Spec.EtcdVersion = etcdNextMinor
+		current := settledCurrent()
+		persistQuorum(repNewImage, "5.1.0", current, current)
+		q.Status.AppliedEtcdVersion = updEtcdOld
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		localSecrets(succ(1))
+
+		_, res, err := runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(updating().Reason).To(Equal(reasonReplacing))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)), "a member on the target image is still replaced")
+		var shell memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(1)}, &shell)).To(Succeed())
+		Expect(shell.Spec.Image).To(Equal(repNewImage), "the image does not move")
+		Expect(shell.Annotations[etcdVersionAnnotation]).To(Equal(etcdNextMinor), "the successor records the new declaration")
 	})
 
 	It("reuses the freed suffix on the next update", func() {
@@ -843,7 +916,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		// raft member list" — the spent record's claim, not the roll's.
 		for i := 1; i <= 3; i++ {
 			spent := rollMemberCR(pred(i), i, repOldImage, true)
-			spent.Annotations = map[string]string{successorOfAnnotation: succ(i)}
+			spent.Annotations[successorOfAnnotation] = succ(i)
 			newRollPlane(i, true, spent)
 		}
 		current := settledCurrent()

@@ -800,9 +800,9 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 // predecessor's Member still exists and the replacement has therefore
 // not finished; "" otherwise. A record is spent — it sets nothing — when
 // its predecessor is gone (a finished replacement whose record clear was
-// interrupted), or when the member carrying it is not on the
-// target image: a roll's own successor always is, so a settled member on
-// an older image finished an EARLIER roll, and the -a/-b alternation
+// interrupted), or when the member carrying it is not at target
+// (memberAtTarget): a roll's own successor always is, so a settled member
+// that is not at target finished an EARLIER roll, and the -a/-b alternation
 // makes the name it points at exist again as this roll's in-flight
 // successor (observed live: update act A6). The predecessor is read
 // where it runs — the member's own plane for a same-plane replacement,
@@ -813,7 +813,7 @@ func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcd
 	plane string, m *memberv1alpha1.Member) string {
 
 	pred := m.Annotations[successorOfAnnotation]
-	if pred == "" || m.Spec.Image != q.Spec.Image {
+	if pred == "" || !memberAtTarget(m, q.Spec.Image, q.Spec.EtcdVersion) {
 		return ""
 	}
 	if pp := planeOfMember(q, pred); pp != "" {
