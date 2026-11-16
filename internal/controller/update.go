@@ -578,7 +578,9 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			}
 			return r.createSuccessor(ctx, q, choice.name, choice.zone, p, placements)
 		}
-		if p.Member == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member) {
+		if p.Member == leader && !r.moveLeadershipOff(ctx, q, cli, p.Member, "replacement", func(err error) {
+			r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", p.Member, err)
+		}) {
 			// The leadership must sit elsewhere before the successor is
 			// created: the flip at the end of this replacement removes the
 			// predecessor's raft seat, and the successor's catch-up is
@@ -595,27 +597,29 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 }
 
 // moveLeadershipOff transfers the raft leadership off the member about to
-// be replaced (#42, ND8 — worked example A: "leadership moved first") to
-// any other voter, so the successor's catch-up is fed by a member the
-// roll is not retiring: the flip at the end of the replacement removes
-// the predecessor's raft seat, and a quorum led by the member losing it
-// serves the catch-up poorly. Reports whether the leadership is off the
-// member (a quorum with no other voter, or a probe without leadership,
-// counts as moved); a failed transfer is reported through Updating and
-// retried next pass.
+// be restarted or replaced (#42, ND8 — worked example A: "leadership moved
+// first") to any other voter, so the quorum is led by a member the roll is
+// not touching: a replacement's flip removes the predecessor's raft seat,
+// and a drift restart (#48) takes the leader's pod down for its duration.
+// purpose names what the transfer precedes ("replacement", "drift
+// restart") in the event; fail reports a failed transfer through the
+// caller's own condition — the version roll through Updating, the drift
+// roll through DriftRolling — and the transfer is retried next pass.
+// Reports whether the leadership is off the member (a quorum with no
+// other voter, or a probe without leadership, counts as moved).
 func (r *EtcdClusterReconciler) moveLeadershipOff(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, member string) bool {
+	cli quorumProbe, member, purpose string, fail func(error)) bool {
 
 	to, err := transferLeadership(ctx, cli, func(m *etcdserverpb.Member) bool { return m.Name != member })
 	switch {
 	case errors.Is(err, errNoTransferee):
 		return true // no other voter to receive it
 	case err != nil:
-		r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", member, err)
+		fail(err)
 		return false
 	case to != nil:
 		r.record(q, "Normal", "LeadershipMoved", fmt.Sprintf(
-			"Leadership moved off %s to %s before its replacement", member, to.Name))
+			"Leadership moved off %s to %s before its %s", member, to.Name, purpose))
 	}
 	return true
 }
@@ -666,7 +670,9 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			// live, before the pod-IP SANs of ND12: a leader's own successor
 			// starved for its whole gate budget while same-plane peers could
 			// not reach each other at all).
-			if leaderName(ctx, cli) == pred.Name && !r.moveLeadershipOff(ctx, q, cli, pred.Name) {
+			if leaderName(ctx, cli) == pred.Name && !r.moveLeadershipOff(ctx, q, cli, pred.Name, "replacement", func(err error) {
+				r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", pred.Name, err)
+			}) {
 				return false, nil
 			}
 			r.replacing(ctx, q, "waiting for successor %s to join and be promoted", p.Member)

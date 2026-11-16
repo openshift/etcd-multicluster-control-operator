@@ -50,6 +50,12 @@ const (
 	conditionQuorumHealthy = "QuorumHealthy"
 	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
+	// conditionDriftRolling reports the coordinated drift roll (#48,
+	// ADR-0042 M9): True/DriftRolling while it sequences (or waits out a
+	// member's return), False with the reason it holds or completes. The
+	// member operator reports the drift itself (PodTemplateStale on the
+	// Member); this condition reports the response.
+	conditionDriftRolling = "DriftRolling"
 	// conditionImageVerified reports the canary's verdict on spec.image
 	// (#44, ADR-0042): True/Verified once the measured etcd version
 	// parses and clears the observed floor, Unknown while a canary runs,
@@ -81,6 +87,12 @@ type EtcdClusterReconciler struct {
 	// unset cache reports not-found and the pod-start stamp is the only
 	// version source.
 	measurements *measurementCache
+
+	// drift is the in-memory state of the coordinated drift rolls (#48,
+	// ADR-0042 §6.7 part 2): the per-quorum restart each is waiting on
+	// and the per-member still-stale backoff. Nil-safe: an unset tracker
+	// disables both, leaving the one-restart-per-pass discipline.
+	drift *driftTracker
 
 	// AWSRegion is the operator's --aws-region: the fallback region for
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
@@ -324,6 +336,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
 	}
 	if !snap.Healthy {
+		// Drift is reported (the Members carry PodTemplateStale), but an
+		// unhealthy quorum is never restarted out of (#48): a restart can
+		// only worsen it — report the hold and wait.
+		r.reportHeldDrift(ctx, &quorum, placements, &status)
 		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
 			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
@@ -338,6 +354,23 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	res, err = r.reconcileUpdate(ctx, &quorum, placements, &status)
 	if err != nil {
 		log.Error(err, "Controlled update stopped at the health gate")
+		return res, err
+	}
+	if res.RequeueAfter > 0 {
+		// A version roll in flight also coalesces the drift roll below:
+		// the roll restarts or replaces members anyway, which resolves
+		// drift — never double-restart (#48).
+		return res, nil
+	}
+
+	// Coordinated drift roll (#48, ADR-0042 M9): members whose pods
+	// drifted from the template their plane renders — reported by the
+	// member operator as PodTemplateStale, never restarted by it — are
+	// restarted here one at a time, leader last, behind the same health
+	// gate the update phase runs behind.
+	res, err = r.reconcileDrift(ctx, &quorum, placements, &status)
+	if err != nil {
+		log.Error(err, "Coordinated drift roll stopped")
 		return res, err
 	}
 	if res.RequeueAfter > 0 {
@@ -814,6 +847,9 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.measurements == nil {
 		r.measurements = newMeasurementCache()
+	}
+	if r.drift == nil {
+		r.drift = newDriftTracker()
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
