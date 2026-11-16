@@ -1187,6 +1187,14 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(st.MeasuredImage).To(Equal(etcdclusterv1alpha1.MeasuredImage{
 				Image: newImage, EtcdVersion: fixtureVersion}),
 				"the built status mirrors the measurement persisted mid-pass")
+			// The same trap for the verdict: ImageVerified is persisted
+			// directly mid-pass too, and without its mirror the caller's
+			// wholesale assignment reverts it to the pre-measurement
+			// Unknown/Measuring for good (found by the #44 kind tier).
+			built := meta.FindStatusCondition(st.Conditions, conditionImageVerified)
+			Expect(built).NotTo(BeNil(), "the built status mirrors the verdict persisted mid-pass")
+			Expect(built.Status).To(Equal(metav1.ConditionTrue))
+			Expect(built.Reason).To(Equal(reasonVerified))
 			for i := 1; i <= 3; i++ {
 				Expect(memberAt(i).Spec.Image).To(Equal(newImage))
 				Expect(canaries(i)).To(BeEmpty(), "the measured canary pods are deleted")
