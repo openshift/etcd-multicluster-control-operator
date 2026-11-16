@@ -155,17 +155,25 @@ spec:
               image:
                 description: |-
                   image is the operand image reference for every member, pinned by
-                  digest in production (the OKD origin-etcd image in development; the
-                  productized ose-etcd-rhel9 by digest for real environments). The
-                  image reference itself carries no ordering information — downgrade
-                  protection compares etcd versions, not the image. It must not be
-                  empty and must be at most 512 characters.
+                  digest: the reference must end in @sha256 followed by exactly 64
+                  hex characters (the OKD origin-etcd image in development; the
+                  productized ose-etcd-rhel9 by digest for real environments). A tag
+                  can be re-pointed, so only a digest names the binary the quorum
+                  runs; the operator measures the etcd version of exactly this
+                  reference (#44, ADR-0042) and the reference itself carries no
+                  ordering information — downgrade protection compares etcd versions,
+                  not the image. It must not be empty and must be at most 512
+                  characters.
 
                   A same-delivered-version image re-pin is always allowed. See
                   ADR-0025 in the design repository.
                 maxLength: 512
                 minLength: 1
                 type: string
+                x-kubernetes-validations:
+                - message: 'image must be pinned by digest: end in @sha256 followed
+                    by exactly 64 hex characters'
+                  rule: self.matches('@sha256:[0-9a-f]{64}$')
               members:
                 description: |-
                   members is the quorum size: exactly one etcd member is placed on
@@ -385,6 +393,34 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
+              measuredImage:
+                description: |-
+                  measuredImage is the canary's measurement of spec.image (#44,
+                  ADR-0042): the control operator runs a short-lived pod executing
+                  the image's own etcd binary on every plane of the placement and
+                  records the version the binary reports, before any restart or
+                  replacement starts — the ImageVerified condition carries the
+                  verdict. The measurement lags spec.image while the canary runs and
+                  is rebuilt by running the canary again; it never gates creation.
+                  When omitted, no measurement has completed yet.
+                minProperties: 1
+                properties:
+                  etcdVersion:
+                    description: |-
+                      etcdVersion is the etcd version the image's binary reported, in
+                      X.Y.Z form. It must not be empty and must be at most 32 characters.
+                    maxLength: 32
+                    minLength: 1
+                    type: string
+                  image:
+                    description: |-
+                      image is the image reference the etcd version was measured from —
+                      spec.image at measurement time. It must not be empty and must be at
+                      most 512 characters.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                type: object
               memberStatuses:
                 description: |-
                   memberStatuses is the observed per-member state, aggregated from

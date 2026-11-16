@@ -303,6 +303,24 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			Expect(k8sClient.Delete(ctx, q)).To(Succeed())
 		})
 
+		It("rejects an image not pinned by digest (#44, OD-2)", func() {
+			// A tag can be re-pointed, so only a digest names the binary
+			// the quorum runs and the canary measures: the CRD's CEL rule
+			// refuses anything else at admission.
+			for _, image := range []string{
+				"quay.io/openshift/origin-etcd:5.1",          // a tag
+				"quay.io/openshift/origin-etcd@sha256:short", // a truncated digest
+				"quay.io/openshift/origin-etcd@sha256:" + // not hex
+					"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+			} {
+				q := quorumWithImage("quorum-not-digest")
+				q.Spec.Image = image
+				err := k8sClient.Create(ctx, q)
+				Expect(err).To(HaveOccurred(), "image %s must be refused", image)
+				Expect(err.Error()).To(ContainSubstring("pinned by digest"))
+			}
+		})
+
 		It("admits the scale lifecycle: create at 1, grow to 3, shrink to 1", func() {
 			By("creating a single-member quorum")
 			q := quorumWithShape("quorum-scale-lifecycle", 1)

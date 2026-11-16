@@ -157,34 +157,68 @@ func recordApplied(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alph
 func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
 
-	// Conditions this phase persists directly on the live object (they
-	// must be visible while a roll is in flight) are mirrored into the
-	// status under construction, so the caller's wholesale status
-	// assignment cannot drop them.
+	// Conditions — and the canary's measurement — this phase persists
+	// directly on the live object (they must be visible while a roll is
+	// in flight) are mirrored into the status under construction, so the
+	// caller's wholesale status assignment cannot drop them.
 	defer func() {
 		mirrorCondition(q, status, conditionUpdating)
+		mirrorMeasuredImage(q, status)
 	}()
 
-	if q.Status.AppliedImage == "" {
+	fresh := q.Status.AppliedImage == ""
+	mech, reason := noUpdate, ""
+	if fresh {
 		// Fresh cluster: classifyUpdate fail-closes on an empty observed
 		// side by design, so it is never called in this state — there is
 		// nothing to update and the projection runs at spec.
+		reason = "a fresh cluster starts at the spec image"
+	} else {
+		mech, reason = classifyUpdate(observedOf(q, status), declaredOf(q))
+		if successorInFlight(placements) {
+			// A replacement record is live (pre- or post-flip): its mechanic
+			// is not re-classified while it runs. Mid-replacement the settled
+			// set is in motion — a pre-flip pass may see a retiree's report
+			// gone and a successor's not landed yet, and the pass after the
+			// LAST flip sees only new-line members, so its leftover distance
+			// can classify in place and skip the post-flip work (F5.2). The
+			// roll drives to completion; classification resumes once nothing
+			// is in flight.
+			mech, reason = replace, "a replacement is in flight"
+		}
+	}
+
+	// Roll gate (#44, ADR-0042 M4): no restart or replacement starts
+	// unless spec.image has been measured by executing it and the
+	// measured etcd version clears the observed floor. It reports on a
+	// fresh cluster and on noUpdate passes (OD-5: creation is never held
+	// up — the projection already ran at spec), gates every pass a roll
+	// is due, and is silent in steady state. A refused verdict holds the
+	// roll — an in-flight replacement's record is never aborted — and is
+	// returned as an error so controller-runtime's backoff retries the
+	// pass (V7); on the report-only paths the verdict stays a condition
+	// and the pass completes, so the status the stamps report in
+	// persists.
+	verdict, err := r.verifyImage(ctx, q, placements, mech != noUpdate)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if verdict == imageMeasuring {
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+	if verdict == imageRefused {
+		refusal := ""
+		if c := meta.FindStatusCondition(q.Status.Conditions, conditionImageVerified); c != nil {
+			refusal = c.Reason
+		}
+		return ctrl.Result{}, fmt.Errorf("image %s is not verified (%s): the ImageVerified condition names the reason", q.Spec.Image, refusal)
+	}
+
+	if fresh {
 		recordApplied(q, status)
 		return ctrl.Result{}, nil
 	}
 
-	mech, reason := classifyUpdate(observedOf(q, status), declaredOf(q))
-	if successorInFlight(placements) {
-		// A replacement record is live (pre- or post-flip): its mechanic
-		// is not re-classified while it runs. Mid-replacement the settled
-		// set is in motion — a pre-flip pass may see a retiree's report
-		// gone and a successor's not landed yet, and the pass after the
-		// LAST flip sees only new-line members, so its leftover distance
-		// can classify in place and skip the post-flip work (F5.2). The
-		// roll drives to completion; classification resumes once nothing
-		// is in flight.
-		mech, reason = replace, "a replacement is in flight"
-	}
 	switch mech {
 	case noUpdate:
 		// A successor left over from a roll the classifier no longer

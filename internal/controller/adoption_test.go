@@ -114,7 +114,10 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		quorum   = "adq"
 		peerPort = int32(30002)
 
-		testMemberImage = "img"
+		// testMemberImage is digest-shaped: the EtcdCluster spec it also
+		// fills goes through the API server, whose CRD pins spec.image by
+		// digest (#44, OD-2).
+		testMemberImage = "quay.io/openshift/origin-etcd@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	)
 	plane := func(i int) string { return fmt.Sprintf("ad-dp%d", i) }
 	node := func(i int) string { return fmt.Sprintf("n%d", i) }

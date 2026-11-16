@@ -343,6 +343,10 @@ type planeClient struct {
 	actions  []string
 	retained []bool // spec.retainData of the stored object at each patch
 	created  int
+	// canaryVersion settles a created canary pod as succeeded with this
+	// etcd version's --version output, the way a plane's kubelet would;
+	// empty leaves the pod pending.
+	canaryVersion string
 }
 
 func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -367,6 +371,11 @@ func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...cli
 }
 
 func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	// The fake client stamps no creationTimestamp; the API server always
+	// does, and the canary's controller-enforced deadline reads it.
+	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[canaryLabel] == canaryEtcdVersion && pod.CreationTimestamp.IsZero() {
+		pod.CreationTimestamp = metav1.Now()
+	}
 	// A real API server assigns the UID; the fake client does not, and
 	// the successor's replaced-from annotation carries it.
 	if m, ok := obj.(*memberv1alpha1.Member); ok && m.UID == "" {
@@ -385,6 +394,27 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 	if m, ok := obj.(*memberv1alpha1.Member); ok && p.settle != nil {
 		p.settle(m)
 		if err := p.Update(ctx, m); err != nil {
+			return err
+		}
+	}
+	// A canary pod settles the moment it is created when the plane
+	// simulates the binary executing (#44): the next pass reads a
+	// terminated container with the version output as its message. The
+	// fake client stamps no creationTimestamp; the API server always
+	// does, and the controller-enforced deadline reads it.
+	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[canaryLabel] == canaryEtcdVersion && p.canaryVersion != "" {
+		pod.Status = corev1.PodStatus{
+			Phase: corev1.PodSucceeded,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: canaryContainer,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 0, Message: versionOutput(p.canaryVersion),
+				}},
+			}},
+		}
+		// Pod status is a subresource (the fake client enforces it for
+		// in-tree kinds), so the settle writes through it.
+		if err := p.Status().Update(ctx, pod); err != nil {
 			return err
 		}
 	}
@@ -556,11 +586,15 @@ var _ = Describe("in-place update engine (#42)", func() {
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
 		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		// The spec image is measured and verified (#44): the specs that
+		// assert a roll's own behavior start past the canary, and the
+		// gate cache-hits on this measurement.
+		q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
 		if image != "" {
 			q.Status.AppliedImage = image
 			q.Status.AppliedVersion = delivered
-			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 	}
 
 	buildStatus := func() *etcdclusterv1alpha1.EtcdClusterStatus {
@@ -1036,6 +1070,178 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)).To(BeNil(),
 				"the members' reports are never a declaration to match: no update runs")
 			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is restarted")
+		})
+	})
+
+	// The roll gate (#44, ADR-0042 M4): no rollInPlace and no rollReplace
+	// runs while ImageVerified is not True.
+	Context("roll gate (#44)", func() {
+		BeforeEach(hubSecrets)
+
+		// The canary is read a pass after it is created, and a pass is
+		// envtest round trips long: the shrunk health-gate budget would
+		// time a fresh canary out. The health gates the rolls run poll at
+		// the shrunk interval and pass on their first observation.
+		BeforeEach(func() {
+			r.updateGateTimeout = 30 * time.Second
+		})
+
+		imageVerified := func() *metav1.Condition {
+			return meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionImageVerified)
+		}
+		canaries := func(i int) []corev1.Pod {
+			var pods corev1.PodList
+			Expect(remote["eqo-"+plane(i)].List(ctx, &pods, client.InNamespace(updQuorum),
+				client.MatchingLabels{canaryLabel: canaryEtcdVersion})).To(Succeed())
+			return pods.Items
+		}
+		// unmeasure drops the persisted measurement so a spec starts at
+		// the canary, the way a spec.image change does.
+		unmeasure := func() {
+			q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{}
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		}
+
+		It("requeues without rolling while the canary measures the spec image", func() {
+			for i := 1; i <= 3; i++ {
+				newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+			unmeasure()
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the pass polls the canaries without blocking")
+			Expect(st.AppliedImage).To(BeEmpty(), "no roll ran")
+
+			By("the members are untouched and a canary pod runs on every plane")
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).UID).To(Equal(uid(i)))
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage))
+				Expect(canaries(i)).To(HaveLen(1), "plane %d runs one canary pod", i)
+			}
+
+			cond := imageVerified()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionUnknown))
+			Expect(cond.Reason).To(Equal(reasonMeasuring))
+		})
+
+		It("rolls in place once the canary measures at or above the floor", func() {
+			for i := 1; i <= 3; i++ {
+				pc := newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
+				pc.canaryVersion = fixtureVersion
+			}
+			persistApplied(oldImage, oldDelivered)
+			unmeasure()
+
+			By("the first pass starts the canaries and requeues")
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+
+			By("the second pass reads the measurement and rolls")
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(st.AppliedImage).To(Equal(newImage))
+			// The persistence trap (#44, §6.4): the measurement was
+			// persisted directly on the live object mid-pass, and the
+			// status under construction was built before it — the mirror
+			// must carry it, or the caller's wholesale assignment drops
+			// it.
+			Expect(st.MeasuredImage).To(Equal(etcdclusterv1alpha1.MeasuredImage{
+				Image: newImage, EtcdVersion: fixtureVersion}),
+				"the built status mirrors the measurement persisted mid-pass")
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).Spec.Image).To(Equal(newImage))
+				Expect(canaries(i)).To(BeEmpty(), "the measured canary pods are deleted")
+			}
+
+			live := liveQuorum()
+			Expect(live.Status.MeasuredImage).To(Equal(etcdclusterv1alpha1.MeasuredImage{
+				Image: newImage, EtcdVersion: fixtureVersion}))
+			cond := imageVerified()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(reasonVerified))
+		})
+
+		It("refuses the roll when the measured image is below the observed floor", func() {
+			// The respin's image measures below every member's stamp: the
+			// L2 shape — admitted at the webhook, refused before any
+			// restart (#44, §5).
+			for i := 1; i <= 3; i++ {
+				pc := newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
+				pc.canaryVersion = updEtcdDrift // 3.5.26 under a 3.6.16 floor
+			}
+			persistApplied(oldImage, oldDelivered)
+			unmeasure()
+
+			By("the first pass starts the canaries and requeues")
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+
+			By("the second pass reads a version below the floor and refuses the roll")
+			_, _, err = runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred(), "a refused gate returns the error: controller-runtime requeues with backoff")
+			Expect(err.Error()).To(ContainSubstring("not verified"))
+
+			live := liveQuorum()
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionImageVerified)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(reasonBelowObservedVersion))
+			Expect(live.Status.MeasuredImage).To(Equal(etcdclusterv1alpha1.MeasuredImage{
+				Image: newImage, EtcdVersion: updEtcdDrift}),
+				"the bad measurement is recorded: it is the truth about the image")
+			Expect(live.Status.AppliedImage).To(Equal(oldImage), "the applied state holds")
+
+			By("no member is restarted and no canary pod is left")
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).UID).To(Equal(uid(i)))
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage))
+				Expect(canaries(i)).To(BeEmpty())
+			}
+		})
+
+		It("holds an in-flight replacement when the gate refuses, never aborts it", func() {
+			for i := 1; i <= 3; i++ {
+				pc := newPlane(i, nil, liveMember(i, oldImage, true))
+				pc.canaryVersion = updEtcdDrift
+			}
+			persistApplied(oldImage, oldDelivered)
+			unmeasure()
+			r.ensureSuccessorPKI = func(context.Context, *etcdclusterv1alpha1.EtcdCluster,
+				[]memberPlacement, memberPlacement) (bool, error) {
+				return true, nil
+			}
+
+			By("an in-flight successor exists on the first member's plane")
+			successor := liveMember(1, newImage, true)
+			successor.Name = member(1) + memberSuffixA
+			successor.Spec.MemberName = successor.Name
+			successor.UID = "uid-successor"
+			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
+			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
+			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
+
+			By("the first pass measures, the second refuses: the successor is held, not aborted")
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			_, _, err = runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("not verified"))
+
+			var shell memberv1alpha1.Member
+			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
+			Expect(shell.Annotations[successorOfAnnotation]).To(Equal(member(1)),
+				"the replacement record is held, never aborted by a gate refusal")
+			Expect(memberAt(1).UID).To(Equal(uid(1)), "the predecessor is untouched")
+			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage))
 		})
 	})
 })

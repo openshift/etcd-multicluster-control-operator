@@ -50,6 +50,12 @@ const (
 	conditionQuorumHealthy = "QuorumHealthy"
 	conditionScaling       = "Scaling"
 	conditionUpdating      = "Updating"
+	// conditionImageVerified reports the canary's verdict on spec.image
+	// (#44, ADR-0042): True/Verified once the measured etcd version
+	// parses and clears the observed floor, Unknown while a canary runs,
+	// False with the refusing reason. No restart or replacement starts
+	// unless it is True.
+	conditionImageVerified = "ImageVerified"
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
@@ -67,6 +73,14 @@ type EtcdClusterReconciler struct {
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
+
+	// measurements is the digest-keyed etcd-version cache behind the
+	// canary (#44, ADR-0042 §6.7 part 3): measurement is a pure function
+	// of the image digest, so one entry serves every quorum. In-memory
+	// and rebuilt on operator restart by measuring again. Nil-safe: an
+	// unset cache reports not-found and the pod-start stamp is the only
+	// version source.
+	measurements *measurementCache
 
 	// AWSRegion is the operator's --aws-region: the fallback region for
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
@@ -539,17 +553,18 @@ func (r *EtcdClusterReconciler) memberVersion(qm *memberv1alpha1.Member) string 
 	return ""
 }
 
-// measuredEtcdVersionOf is the digest-measurement fallback's seam (#44,
+// measuredEtcdVersionOf is the digest-measurement fallback (#44,
 // ADR-0042 §6.7 part 3): measurement is a pure function of the image
 // digest, so a member whose pod predates the stamp can nonetheless have
-// its version answered from the measurement of its own image. TODO(#44):
-// chunk C2's canary machinery fills the digest-keyed measurement cache
-// this reads; until it exists the seam reports not-found and the stamp
-// is the only source.
-//
-//nolint:unparam // the C2 canary cache makes both results vary (#44)
+// its version answered from the measurement of its own image — a lookup
+// in the in-memory digest-keyed cache the canary fills. A digest the
+// cache does not know reports not-found; the roll gate lazily measures
+// those when it needs the floor.
 func (r *EtcdClusterReconciler) measuredEtcdVersionOf(image string) (string, bool) {
-	return "", false
+	if image == "" {
+		return "", false
+	}
+	return r.measurements.lookup(image)
 }
 
 // placementPlaneEntries indexes a placement list by plane name.
@@ -796,6 +811,9 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache(r.AWSRegion, r.AWSSTSRoleARN)
+	}
+	if r.measurements == nil {
+		r.measurements = newMeasurementCache()
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()

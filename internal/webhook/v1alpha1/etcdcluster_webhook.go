@@ -53,10 +53,13 @@ func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
 // backwards, and may not be raised without a new spec.image (#42,
 // ADR-0038: a declaration may not run ahead of its delivery). The etcd
 // line is no longer declared (#44, ADR-0042): it is measured from the
-// image, so admission enforces no etcd-line rule. The spec names no
-// Dataplane since placement moved to status (#42, ND3'), so the webhook
-// reads nothing: which planes host the members is the control
-// operator's decision. failureDomain is immutable (#8, ADR-0036).
+// image, so admission enforces no etcd-line rule — everything admission
+// checks about the image is its digest shape (the CRD's CEL rule). The
+// spec names no Dataplane since placement moved to status (#42, ND3'),
+// so the webhook reads nothing: it stays stateless, enforcing delivered
+// ordering and digest shape only, and which planes host the members is
+// the control operator's decision. failureDomain is immutable (#8,
+// ADR-0036).
 type EtcdClusterCustomValidator struct{}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdCluster.

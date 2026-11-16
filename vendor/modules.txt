@@ -385,6 +385,7 @@ github.com/x448/float16
 # gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator v0.0.0 => ../member-operator
 ## explicit; go 1.26.0
 gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1
+gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary
 # go.etcd.io/etcd/api/v3 v3.7.0
 ## explicit; go 1.26
 go.etcd.io/etcd/api/v3/authpb

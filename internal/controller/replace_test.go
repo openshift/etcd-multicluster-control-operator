@@ -249,6 +249,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			m.Status.NodeName = m.Spec.Advertisement.NodeName
 			m.Status.NodeIP = m.Spec.Advertisement.Address
 			m.Status.ClientNodePort, m.Status.PeerNodePort = repClientPort, repPeerPort
+			m.Status.EtcdVersion = fixtureVersion
 			m.Status.Conditions = []metav1.Condition{{
 				Type: updPodRunning, Status: metav1.ConditionTrue, Reason: updRunning, LastTransitionTime: metav1.Now(),
 			}}
@@ -301,6 +302,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			Status: memberv1alpha1.MemberStatus{
 				NodeName: node(i), NodeIP: predIP(i),
 				ClientNodePort: repClientPort, PeerNodePort: repPeerPort, Image: image,
+				EtcdVersion: fixtureVersion,
 			},
 		}
 		if ready {
@@ -313,17 +315,20 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 	// persistQuorum creates the quorum with its placement and applied
 	// state; the placement is restored after the create because the
-	// apiserver returns a created object with an empty status.
+	// apiserver returns a created object with an empty status. The spec
+	// image is measured and verified (#44): the specs that assert a
+	// replacement's own behavior start past the canary.
 	persistQuorum := func(appliedImage, appliedVersion string, current, target []etcdclusterv1alpha1.PlacementMember) {
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
 		q.Status.Placement.Current = current
 		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
 		if appliedImage != "" {
 			q.Status.AppliedImage = appliedImage
 			q.Status.AppliedVersion = appliedVersion
-			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 	}
 
 	// localSecrets pre-creates the PKI Secrets the successor projection
@@ -865,6 +870,10 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
 		live.Spec = q.Spec
 		Expect(k8sClient.Update(ctx, &live)).To(Succeed())
+		// The new image is measured and verified too (#44): the spec
+		// asserts the alternation, not the canary.
+		live.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
+		Expect(k8sClient.Status().Update(ctx, &live)).To(Succeed())
 		*q = live
 
 		_, _, err = runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))

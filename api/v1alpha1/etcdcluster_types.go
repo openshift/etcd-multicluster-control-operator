@@ -86,11 +86,15 @@ type EtcdClusterSpec struct {
 	Members int32 `json:"members,omitempty"`
 
 	// image is the operand image reference for every member, pinned by
-	// digest in production (the OKD origin-etcd image in development; the
-	// productized ose-etcd-rhel9 by digest for real environments). The
-	// image reference itself carries no ordering information — downgrade
-	// protection compares etcd versions, not the image. It must not be
-	// empty and must be at most 512 characters.
+	// digest: the reference must end in @sha256 followed by exactly 64
+	// hex characters (the OKD origin-etcd image in development; the
+	// productized ose-etcd-rhel9 by digest for real environments). A tag
+	// can be re-pointed, so only a digest names the binary the quorum
+	// runs; the operator measures the etcd version of exactly this
+	// reference (#44, ADR-0042) and the reference itself carries no
+	// ordering information — downgrade protection compares etcd versions,
+	// not the image. It must not be empty and must be at most 512
+	// characters.
 	//
 	// + ---
 	//
@@ -100,6 +104,7 @@ type EtcdClusterSpec struct {
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.matches('@sha256:[0-9a-f]{64}$')",message="image must be pinned by digest: end in @sha256 followed by exactly 64 hex characters"
 	Image string `json:"image,omitempty"`
 
 	// deliveredVersion is the version the operator is asked to deliver,
@@ -255,6 +260,18 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxLength=32
 	AppliedVersion string `json:"appliedVersion,omitempty"`
 
+	// measuredImage is the canary's measurement of spec.image (#44,
+	// ADR-0042): the control operator runs a short-lived pod executing
+	// the image's own etcd binary on every plane of the placement and
+	// records the version the binary reports, before any restart or
+	// replacement starts — the ImageVerified condition carries the
+	// verdict. The measurement lags spec.image while the canary runs and
+	// is rebuilt by running the canary again; it never gates creation.
+	// When omitted, no measurement has completed yet.
+	//
+	// +optional
+	MeasuredImage MeasuredImage `json:"measuredImage,omitzero"`
+
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
 	// must not be empty and must be at most 253 characters.
@@ -334,6 +351,31 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
+}
+
+// MeasuredImage is the etcd version measured by executing an image's own
+// etcd binary (#44, ADR-0042): the canary's record of what spec.image
+// delivered at measurement time. At least one of the two fields is set
+// whenever the measurement is.
+//
+// +kubebuilder:validation:MinProperties=1
+type MeasuredImage struct {
+	// image is the image reference the etcd version was measured from —
+	// spec.image at measurement time. It must not be empty and must be at
+	// most 512 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
+
+	// etcdVersion is the etcd version the image's binary reported, in
+	// X.Y.Z form. It must not be empty and must be at most 32 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	EtcdVersion string `json:"etcdVersion,omitempty"`
 }
 
 // MemberStatus is the observed state of one quorum member.
