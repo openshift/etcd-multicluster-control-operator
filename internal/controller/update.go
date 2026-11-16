@@ -164,6 +164,7 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	// caller's wholesale status assignment cannot drop them.
 	defer func() {
 		mirrorCondition(q, status, conditionUpdating)
+		mirrorCondition(q, status, conditionImageVerified)
 		mirrorMeasuredImage(q, status)
 	}()
 
