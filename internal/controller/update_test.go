@@ -75,107 +75,100 @@ func TestGateSatisfied(t *testing.T) {
 	ready := metav1.ConditionTrue
 
 	tests := []struct {
-		name            string
-		member          *memberv1alpha1.Member
-		raft            *etcdserverpb.Member
-		snap            *healthSnapshot
-		ids             []uint64
-		versionBaseline string
-		wantOK          bool
-		wantObserved    string
+		name     string
+		member   *memberv1alpha1.Member
+		raft     *etcdserverpb.Member
+		snap     *healthSnapshot
+		ids      []uint64
+		expected string
+		wantOK   bool
 	}{
 		{
-			name:         "member not on the target image yet",
-			member:       gatedMember("img-old", ready),
-			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          baseline,
-			wantOK:       false,
-			wantObserved: "",
+			name:     "member not on the target image yet",
+			member:   gatedMember("img-old", ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "pod not ready",
-			member:       gatedMember(target, metav1.ConditionFalse),
-			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          baseline,
-			wantOK:       false,
-			wantObserved: "",
+			name:     "pod not ready",
+			member:   gatedMember(target, metav1.ConditionFalse),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "no raft entry for the member",
-			member:       gatedMember(target, ready),
-			raft:         nil,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          baseline,
-			wantOK:       false,
-			wantObserved: "",
+			name:     "no raft entry for the member",
+			member:   gatedMember(target, ready),
+			raft:     nil,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "raft entry is a learner",
-			member:       gatedMember(target, ready),
-			raft:         &etcdserverpb.Member{ID: 9, IsLearner: true, ClientURLs: []string{ep}},
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          baseline,
-			wantOK:       false,
-			wantObserved: "",
+			name:     "raft entry is a learner",
+			member:   gatedMember(target, ready),
+			raft:     &etcdserverpb.Member{ID: 9, IsLearner: true, ClientURLs: []string{ep}},
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "quorum unhealthy",
-			member:       gatedMember(target, ready),
-			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, false),
-			ids:          baseline,
-			wantOK:       false,
-			wantObserved: "",
+			name:     "quorum unhealthy",
+			member:   gatedMember(target, ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, false),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "member set changed mid-roll",
-			member:       gatedMember(target, ready),
-			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          []uint64{1, 2, 3, 4},
-			wantOK:       false,
-			wantObserved: "",
+			name:     "member set changed mid-roll",
+			member:   gatedMember(target, ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      []uint64{1, 2, 3, 4},
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:            "observed version disagrees with the established baseline",
-			member:          gatedMember(target, ready),
-			raft:            raft,
-			snap:            gatedSnapshot(map[string]string{ep: updEtcdDrift}, true),
-			ids:             baseline,
-			versionBaseline: fixtureVersion,
-			wantOK:          false,
-			wantObserved:    "",
+			name:     "observed version disagrees with the measured version of the target image",
+			member:   gatedMember(target, ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: updEtcdDrift}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   false,
 		},
 		{
-			name:         "first mover: no baseline yet, the observation becomes it",
-			member:       gatedMember(target, ready),
-			raft:         raft,
-			snap:         gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:          baseline,
-			wantOK:       true,
-			wantObserved: fixtureVersion,
+			name:     "observed version matches the measured version of the target image",
+			member:   gatedMember(target, ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: fixtureVersion,
+			wantOK:   true,
 		},
 		{
-			name:            "later mover matches the baseline",
-			member:          gatedMember(target, ready),
-			raft:            raft,
-			snap:            gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
-			ids:             baseline,
-			versionBaseline: fixtureVersion,
-			wantOK:          true,
-			wantObserved:    fixtureVersion,
+			name:     "an empty expected version (rollback, measurement aged out) skips the version assertion",
+			member:   gatedMember(target, ready),
+			raft:     raft,
+			snap:     gatedSnapshot(map[string]string{ep: fixtureVersion}, true),
+			ids:      baseline,
+			expected: "",
+			wantOK:   true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ok, observed := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.versionBaseline)
-			if ok != tt.wantOK {
+			if ok := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.expected); ok != tt.wantOK {
 				t.Errorf("gateSatisfied() ok = %v, want %v", ok, tt.wantOK)
-			}
-			if observed != tt.wantObserved {
-				t.Errorf("gateSatisfied() observed = %q, want %q", observed, tt.wantObserved)
 			}
 		})
 	}
@@ -332,9 +325,10 @@ const (
 
 	// Delivered rungs and operand versions the update specs move between
 	// (the healthy quorum runs fixtureVersion).
-	oldDelivered = "5.0.0"
-	updEtcdOld   = "3.6.5"
-	updEtcdDrift = "3.5.26"
+	oldDelivered   = "5.0.0"
+	patchDelivered = "5.0.19"
+	updEtcdOld     = "3.6.5"
+	updEtcdDrift   = "3.5.26"
 )
 
 type planeClient struct {
@@ -929,11 +923,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 		It("records what the projection delivered on a fresh cluster, without classifying", func() {
 			for i := 1; i <= 3; i++ {
 				newPlane(i, nil, liveMember(i, newImage, true))
+				reported[i] = updEtcdDrift
 			}
 			persistApplied("", "") // fresh: no applied state
 			// Classifying this pair would demand a replacement (the
-			// delivered rung crosses a line); the fresh short circuit must
-			// never consult the classifier.
+			// measured line crosses a minor above the members'); the fresh
+			// short circuit must never consult the classifier.
 			q.Spec.DeliveredVersion = minorDelivered
 
 			st, res, err := runUpdate(healthyProbe(3))
@@ -949,12 +944,18 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(memberAt(1).UID).To(Equal(uid(1)), "no member is replaced on a fresh cluster")
 		})
 
-		It("routes a line-crossing move to the replacement engine, one member per pass", func() {
+		It("routes an etcd line-crossing move to the replacement engine, one member per pass", func() {
+			// R1's shape (#44): a patch-only delivered move whose image
+			// crosses an etcd minor — the members report 3.5.26, the
+			// canary measured 3.6.16. The canary's measurement catches the
+			// operand line the delivered patch hides; a patch restart
+			// across it is never safe.
 			for i := 1; i <= 3; i++ {
 				newPlane(i, nil, liveMember(i, oldImage, true))
+				reported[i] = updEtcdDrift
 			}
+			q.Spec.DeliveredVersion = patchDelivered // 5.0.0 -> 5.0.19: patch-only
 			persistApplied(oldImage, oldDelivered)
-			q.Spec.DeliveredVersion = minorDelivered // delivered minor: 5.0.0 -> 5.1.0
 
 			// The successor's certificate is issued (the projection copies
 			// it to the plane) and its local Secret exists to be copied.
@@ -1002,18 +1003,19 @@ var _ = Describe("in-place update engine (#42)", func() {
 		})
 
 		It("keeps driving an in-flight replacement whose leftover distance classifies in place", func() {
-			// The hazard: a line-crossing move with a patch-only delivered
-			// dimension, mid-replacement. The successor already reports the
-			// declared operand version while the applied delivered version
-			// lags, so the classifier alone sees a patch move and would
-			// abort the successor — patch-restarting the old member across
-			// the WAL line. The in-flight guard holds the replace mechanic
-			// until the roll is done.
+			// The hazard: a line-crossing move mid-replacement. The
+			// successor already reports the measured operand line while the
+			// trailing edge still names an unmoved member, so the
+			// classifier alone sees a within-line move and would abort the
+			// successor — patch-restarting the old member across the WAL
+			// line. The in-flight guard holds the replace mechanic until
+			// the roll is done.
 			for i := 1; i <= 3; i++ {
 				newPlane(i, nil, liveMember(i, oldImage, true))
 			}
 			persistApplied(oldImage, oldDelivered)
-			// Pure image respin: in place, says the classifier.
+			// Pure image respin on an unchanged line: in place, says the
+			// classifier.
 			q.Spec.DeliveredVersion = oldDelivered
 
 			By("an in-flight successor exists on the first member's plane")
@@ -1070,6 +1072,38 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)).To(BeNil(),
 				"the members' reports are never a declaration to match: no update runs")
 			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is restarted")
+		})
+
+		It("converges a delivered-only move with no member restart (A6: nothing to roll)", func() {
+			// A delivered rung is not a property of the binary (#44): the
+			// members already run spec.image, so a spec edit that changes
+			// only deliveredVersion classifies in place — and the in-place
+			// engine finds every member at target, replaces nothing and
+			// only gates. appliedVersion converges; no pod restarts. The
+			// edit lands in the spec the API server holds (the gate
+			// persists conditions mid-pass, which re-reads the live
+			// object), the way a real spec write does.
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, newImage, true))
+			}
+			q.Spec.DeliveredVersion = minorDelivered // the delivered-only edit: 5.0.0 -> 5.1.0
+			persistApplied(newImage, oldDelivered)
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(st.AppliedVersion).To(Equal(minorDelivered), "the delivered rung converges")
+			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is replaced")
+			for i := 1; i <= 3; i++ {
+				Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(),
+					"plane %d sees no member write: there is nothing to roll", i)
+			}
+			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("Completed"))
 		})
 	})
 

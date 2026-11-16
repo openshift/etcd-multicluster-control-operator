@@ -131,9 +131,10 @@ func recordApplied(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alph
 	status.AppliedVersion = q.Spec.DeliveredVersion
 }
 
-// reconcileUpdate is the controlled-update phase (#42): it classifies
-// the distance from the applied state to the declaration and runs the
-// mechanic the classification selects — inPlace rolls members through
+// reconcileUpdate is the controlled-update phase (#42): the roll gate
+// verifies spec.image by executing it (#44), then the classification of
+// the distance from the applied state to the declaration selects the
+// mechanic the engine runs — inPlace rolls members through
 // data-retaining replacement, replace through join-first successors on
 // their own planes. A fresh cluster (empty appliedImage) has nothing to
 // update: the projection already runs at spec, and the first healthy
@@ -167,25 +168,16 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	}()
 
 	fresh := q.Status.AppliedImage == ""
-	mech, reason := noUpdate, ""
-	if fresh {
-		// Fresh cluster: classifyUpdate fail-closes on an empty observed
-		// side by design, so it is never called in this state — there is
-		// nothing to update and the projection runs at spec.
-		reason = "a fresh cluster starts at the spec image"
-	} else {
-		mech, reason = classifyUpdate(observedOf(q, status), declaredOf(q))
-		if successorInFlight(placements) {
-			// A replacement record is live (pre- or post-flip): its mechanic
-			// is not re-classified while it runs. Mid-replacement the settled
-			// set is in motion — a pre-flip pass may see a retiree's report
-			// gone and a successor's not landed yet, and the pass after the
-			// LAST flip sees only new-line members, so its leftover distance
-			// can classify in place and skip the post-flip work (F5.2). The
-			// roll drives to completion; classification resumes once nothing
-			// is in flight.
-			mech, reason = replace, "a replacement is in flight"
-		}
+	// A roll is due iff the applied state differs from the declaration or
+	// a replacement record is live. The roll gate needs to know before the
+	// classifier runs: the classifier's etcd to-side — the measured
+	// version of spec.image — is the gate's output, so the gate runs
+	// first and classification follows on its verified verdict (#44,
+	// ADR-0042 M4/M6). Fresh clusters never classify: there is nothing to
+	// update and the projection runs at spec.
+	rollDue := false
+	if !fresh {
+		rollDue = updateInFlight(observedOf(q, status), declaredOf(q)) || successorInFlight(placements)
 	}
 
 	// Roll gate (#44, ADR-0042 M4): no restart or replacement starts
@@ -199,7 +191,7 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	// pass (V7); on the report-only paths the verdict stays a condition
 	// and the pass completes, so the status the stamps report in
 	// persists.
-	verdict, err := r.verifyImage(ctx, q, placements, mech != noUpdate)
+	verdict, err := r.verifyImage(ctx, q, placements, rollDue)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -217,6 +209,25 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	if fresh {
 		recordApplied(q, status)
 		return ctrl.Result{}, nil
+	}
+
+	var mech mechanic
+	var reason string
+	if successorInFlight(placements) {
+		// A replacement record is live (pre- or post-flip): its mechanic
+		// is not re-classified while it runs. Mid-replacement the settled
+		// set is in motion — a pre-flip pass may see a retiree's report
+		// gone and a successor's not landed yet, and the pass after the
+		// LAST flip sees only new-line members, so its leftover distance
+		// can classify in place and skip the post-flip work (F5.2). The
+		// roll drives to completion; classification resumes once nothing
+		// is in flight.
+		mech, reason = replace, "a replacement is in flight"
+	} else {
+		// The gate has verified spec.image by here, so the measured etcd
+		// version — the to-side of the one classification dimension — is
+		// present (#44, ADR-0042 M6).
+		mech, reason = classifyUpdate(observedOf(q, status), declaredOf(q), q.Status.MeasuredImage.EtcdVersion)
 	}
 
 	switch mech {
@@ -403,9 +414,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 	// below can only be reached with every member gated in one pass: the
 	// applied state never advances by fall-through. The baseline is the
 	// live membership (the invariance against drift is the successor
-	// gates' name-set checks); the first gated member sets the version
-	// baseline every later gate must agree with.
-	versionBaseline := ""
+	// gates' name-set checks).
 	baseline := memberIDsOf(ml.Members)
 	for _, p := range placements {
 		if p.Retiring || p.SuccessorOf != "" {
@@ -425,7 +434,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		if !memberAtTarget(&qm, target) {
 			continue // not yet moved; the work loop replaces it
 		}
-		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target); err != nil {
 			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 		}
 	}
@@ -470,7 +479,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		case err != nil:
 			return false, fmt.Errorf("reading predecessor Member %s: %w", predecessor, err)
 		}
-		return r.driveSuccessor(ctx, q, cli, remote, predRemote, ml, p, &pred, status, versionBaseline)
+		return r.driveSuccessor(ctx, q, cli, remote, predRemote, ml, p, &pred, status)
 	}
 
 	// Phase 3 — start the next replacement, one member per pass, leader
@@ -638,7 +647,7 @@ func (r *EtcdClusterReconciler) refuseSpareDataplane(ctx context.Context, q *etc
 // predecessor's Member so its finalizer cleans the data.
 func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote, predRemote client.Client, ml *clientv3.MemberListResponse, p memberPlacement,
-	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus, versionBaseline string) (bool, error) {
+	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
 
 	target := q.Spec.Image
 	var qm memberv1alpha1.Member
@@ -685,7 +694,7 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			return false, nil
 		}
 		baseline := idsOfNames(ml.Members, names)
-		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target); err != nil {
 			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 		}
 
@@ -723,7 +732,7 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 		return false, nil
 	}
 	baseline := idsOfNames(ml.Members, names)
-	if err := r.gateMember(ctx, q, cli, remote, p, baseline, target, &versionBaseline); err != nil {
+	if err := r.gateMember(ctx, q, cli, remote, p, baseline, target); err != nil {
 		return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 	}
 
@@ -995,7 +1004,6 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 
 	order := orderLeaderLast(placements, leaderName(ctx, cli))
 
-	versionBaseline := ""
 	for _, p := range order {
 		if p.Retiring {
 			continue // a member on its way out is never rolled
@@ -1042,7 +1050,7 @@ func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdcluste
 
 		// The gate also covers members already on the target image (#27):
 		// appliedImage advances only after every member gated in one pass.
-		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image, &versionBaseline); err != nil {
+		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image); err != nil {
 			if rbErr := r.rollbackMember(ctx, q, cli, remote, p, baseline); rbErr != nil {
 				return errors.Join(fmt.Errorf("health gate failed for %s: %w", member, err), rbErr)
 			}
@@ -1413,32 +1421,44 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 	}
 	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
 		"Member %s rolled back to %s after a failed health gate", member, from))
-	// The rollback gate runs with its own version baseline: the member
-	// now runs the applied image's operand version, which legitimately
-	// differs from the one the aborted roll was moving to.
-	versionBaseline := ""
-	return r.gateMember(ctx, q, cli, remote, p, baseline, from, &versionBaseline)
+	// The rollback gate's version expectation is the applied image's own
+	// measurement (see gateMember): the member now runs the operand
+	// version of the last successful roll, which legitimately differs
+	// from the one the aborted roll was moving to.
+	return r.gateMember(ctx, q, cli, remote, p, baseline, from)
 }
 
 // gateMember waits until the rolled member is back and the quorum is
 // healthy again. The gate reads only observed state: the member's status
 // reports the target image with a ready pod, its raft entry is a voting
 // member, the quorum is healthy with a leader and an unchanged member
-// set, and the member reports the same operand version as the members
-// already rolled — the first mover sets that baseline through
-// versionBaseline. baseline is also the membership the gate asserts: its
+// set, and the member reports the measured operand version of the image
+// it was rolled onto (#44, replacing #42's first-mover baseline): an
+// image that does not deliver what the canary measured cannot pass the
+// gate silently. baseline is also the membership the gate asserts: its
 // length is the member count the snapshot expects, so a successor's gate
 // passes the overlap membership (the settled members plus the successor,
-// #42) where an in-place gate passes the pre-roll set unchanged. The
-// expected version never comes from a spec field (#42): an image that
-// does not deliver what it claims cannot pass the gate silently.
+// #42) where an in-place gate passes the pre-roll set unchanged.
 func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
-	baseline []uint64, targetImage string, versionBaseline *string) error {
+	baseline []uint64, targetImage string) error {
 
 	member := p.Member
 	timeout, interval := r.gateCadence()
 	deadline := time.Now().Add(timeout)
+
+	// The expected operand version is the measured version of the image
+	// the member is gated on: status.measuredImage for spec.image — the
+	// roll gate has verified it before any roll starts — and, for the
+	// rollback's applied image, the digest-keyed cache's measurement of
+	// it. Empty (the rollback of an image whose measurement aged out of
+	// the in-memory cache across an operator restart) leaves the gate to
+	// its health and readiness assertions: the applied image is the last
+	// verified roll's.
+	expectedVersion := q.Status.MeasuredImage.EtcdVersion
+	if targetImage != q.Spec.Image {
+		expectedVersion, _ = r.measuredEtcdVersionOf(targetImage)
+	}
 
 	for time.Now().Before(deadline) {
 		var qm memberv1alpha1.Member
@@ -1461,13 +1481,9 @@ func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1
 			continue
 		}
 
-		ok, observed := gateSatisfied(&qm, memberByName(ml.Members, member), snap, ids, baseline, targetImage, *versionBaseline)
-		if !ok {
+		if !gateSatisfied(&qm, memberByName(ml.Members, member), snap, ids, baseline, targetImage, expectedVersion) {
 			time.Sleep(interval)
 			continue
-		}
-		if *versionBaseline == "" {
-			*versionBaseline = observed // the first mover sets the baseline
 		}
 		return nil
 	}
@@ -1476,27 +1492,27 @@ func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1
 
 // gateSatisfied evaluates one observation of the member gate, in order:
 // the member's status reports the target image with a ready pod; its
-// raft entry exists and is a voting member; the quorum is healthy with a
-// leader and an unchanged member set; and the member reports the same
-// operand version as the members already rolled (an empty versionBaseline
-// means this member is the first mover and sets it). observed is the
-// member's reported server version, empty when the gate does not pass.
+// raft entry exists and is a voting member; the quorum is healthy with
+// a leader and an unchanged member set; and the member reports the
+// expected operand version — the measured version of the image it was
+// rolled onto. An empty expectedVersion (the rollback path, whose target
+// is not spec.image and whose measurement may have aged out) skips the
+// version assertion.
 func gateSatisfied(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
-	ids, baseline []uint64, targetImage, versionBaseline string) (satisfied bool, observed string) {
+	ids, baseline []uint64, targetImage, expectedVersion string) bool {
 	if qm == nil || qm.Status.Image != targetImage || memberReady(qm) != metav1.ConditionTrue {
-		return false, ""
+		return false
 	}
 	if raft == nil || raft.IsLearner {
-		return false, ""
+		return false
 	}
 	if !snap.Healthy || !snap.HasLeader || !idsEqual(ids, baseline) {
-		return false, ""
+		return false
 	}
-	v := snap.versionOfMember(raft)
-	if versionBaseline != "" && v != versionBaseline {
-		return false, ""
+	if expectedVersion == "" {
+		return true
 	}
-	return true, v
+	return snap.versionOfMember(raft) == expectedVersion
 }
 
 func memberIDs(ctx context.Context, cli quorumProbe) ([]uint64, error) {

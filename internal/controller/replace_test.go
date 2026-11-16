@@ -283,8 +283,15 @@ var _ = Describe("replacement update engine (#42)", func() {
 		return pc
 	}
 
-	// rollMemberCR builds the Member CR of one placed member.
+	// rollMemberCR builds the Member CR of one placed member. The stamp
+	// follows the image (#44): the old line's members report the line
+	// below the fixture one, so a roll onto the measured fixture line
+	// crosses a minor — the shape that replaces.
 	rollMemberCR := func(name string, i int, image string, ready bool) *memberv1alpha1.Member {
+		stamp := fixtureVersion
+		if image == repOldImage {
+			stamp = updEtcdDrift
+		}
 		m := &memberv1alpha1.Member{
 			// The annotations map is initialized so specs can mark a
 			// Member with its in-flight record (successor-of).
@@ -302,7 +309,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			Status: memberv1alpha1.MemberStatus{
 				NodeName: node(i), NodeIP: predIP(i),
 				ClientNodePort: repClientPort, PeerNodePort: repPeerPort, Image: image,
-				EtcdVersion: fixtureVersion,
+				EtcdVersion: stamp,
 			},
 		}
 		if ready {
@@ -383,7 +390,13 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		for _, pm := range q.Status.Placement.Current {
-			v := fixtureVersion
+			// The member's stamp is its serverVersion (#44: the status the
+			// pass starts from reports what the members run).
+			v := ""
+			var qm memberv1alpha1.Member
+			if err := remote["eqo-"+pm.Name].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pm.Member}, &qm); err == nil {
+				v = qm.Status.EtcdVersion
+			}
 			if rv, ok := reported[pm.Member]; ok {
 				v = rv
 			}
@@ -791,7 +804,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		persistQuorum(repOldImage, "5.0.0", current, current)
 		leftover, _ := classifyUpdate(observedOf(q, &etcdclusterv1alpha1.EtcdClusterStatus{
 			MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
-		}), declaredOf(q))
+		}), declaredOf(q), q.Status.MeasuredImage.EtcdVersion)
 		Expect(leftover).To(Equal(inPlace), "the precondition: the leftover distance alone classifies in place")
 
 		_, res, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
@@ -815,15 +828,13 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(updating().Reason).To(Equal("Completed"))
 	})
 
-	It("keeps replacing between the replacements of a patch-delivered 3-member roll (F5.1)", func() {
-		// R1's shape at three members, minus the retired declaration
-		// (#44): delivered 5.0.0 -> 5.0.19 (patch) with the etcd line of
-		// the move unverifiable. The first member is replaced and its
-		// record cleared; nothing is in flight. The conservative verdict
-		// keeps the roll replacing — never a patch restart across an
-		// unknown WAL line. (C3 re-keys this on the measured line: an
-		// etcd patch move flips to in-place, a minor crossing stays
-		// replace.)
+	It("keeps replacing between the replacements of a line-crossing 3-member roll (F5.1)", func() {
+		// R1's shape at three members (#44): delivered 5.0.0 -> 5.0.19
+		// (patch-only) with the image crossing an etcd minor — the
+		// unmoved members stamp 3.5.26, the canary measured 3.6.16. The
+		// first member is replaced and its record cleared; nothing is in
+		// flight. The measured line keeps the roll replacing — never a
+		// patch restart across the WAL line.
 		newRollPlane(1, true, rollMemberCR(succ(1), 1, repNewImage, true))
 		for i := 2; i <= 3; i++ {
 			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
@@ -838,7 +849,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		_, res, err := runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
-		Expect(updating().Reason).To(Equal(reasonReplacing), "the unverified etcd line is still the conservative verdict")
+		Expect(updating().Reason).To(Equal(reasonReplacing), "the measured etcd line still crosses a minor mid-roll")
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(pred(2), succ(2)), "the next member is replaced join-first")
 		var unmoved memberv1alpha1.Member
 		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(2)}, &unmoved)).To(Succeed())
