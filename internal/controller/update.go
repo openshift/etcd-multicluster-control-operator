@@ -1367,8 +1367,20 @@ func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etc
 	if state == "" {
 		state = clusterStateNew
 	}
-	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, p,
-		want, state, true, ""); err != nil {
+	// A merge patch of the two bootstrap fields, not a full-object update:
+	// the member operator writes this Member's status on every transition
+	// of the successor's churning pod, and each write moves the
+	// resourceVersion an update would have to match. A lost conflict here
+	// strands the successor — its pod waits on the bootstrap flags, so it
+	// never turns ready, and the passes that would retry this refresh stop
+	// at MembersStarting before the update phase (observed live on EKS:
+	// act A4's successor waited until the suite was stopped). Everything
+	// else in the successor's spec was saved from its predecessor, so the
+	// list and its state are the whole write.
+	base := qm.DeepCopy()
+	qm.Spec.InitialCluster = want
+	qm.Spec.InitialClusterState = state
+	if err := remote.Patch(ctx, &qm, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("refreshing the bootstrap list of %s: %w", member, err)
 	}
 	r.record(q, "Normal", "MemberBootstrapRefreshed", fmt.Sprintf(

@@ -29,13 +29,16 @@ import (
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
@@ -316,9 +319,10 @@ func TestMemberAtTarget(t *testing.T) {
 // wrapper records the engine's write order and settles a created
 // Member's status the way the member operator would.
 const (
-	actPatch  = "patch"
-	actDelete = "delete"
-	actCreate = "create"
+	actPatch   = "patch"
+	actDelete  = "delete"
+	actCreate  = "create"
+	actRefresh = "refresh" // a patch that rewrites only the bootstrap list (ND2)
 
 	updPodRunning = "PodRunning"
 	updRunning    = "Running"
@@ -344,12 +348,20 @@ type planeClient struct {
 }
 
 func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	var before memberv1alpha1.Member
+	_ = p.Get(ctx, client.ObjectKeyFromObject(obj), &before)
 	if err := p.Client.Patch(ctx, obj, patch, opts...); err != nil {
 		return err
 	}
 	var stored memberv1alpha1.Member
 	if err := p.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err != nil {
 		return err
+	}
+	// The bootstrap-list refresh is recorded apart from the retention
+	// latch: it rewrites a member's list, never its lifecycle.
+	if !equality.Semantic.DeepEqual(before.Spec.InitialCluster, stored.Spec.InitialCluster) {
+		p.actions = append(p.actions, actRefresh)
+		return nil
 	}
 	p.actions = append(p.actions, actPatch)
 	p.retained = append(p.retained, stored.Spec.RetainData)
@@ -698,7 +710,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 				Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(i))))
 			}
 			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
-				[]string{actPatch, actDelete, actCreate}))
+				[]string{actPatch, actDelete, actCreate, actRefresh}))
 			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
 		})
 
@@ -804,7 +816,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 			By("the retention latch lands before the delete, forward and rollback alike")
 			pc := remote["eqo-"+plane(1)].(*planeClient)
-			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate, actPatch, actDelete, actCreate}))
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate, actRefresh, actPatch, actDelete, actCreate, actRefresh}))
 			Expect(pc.retained).To(Equal([]bool{true, true}))
 		})
 
@@ -820,7 +832,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(err).To(HaveOccurred(), "a failed gate returns the error: controller-runtime requeues with backoff")
 			Expect(res).To(Equal(ctrl.Result{}), "no hand-rolled requeue: the backoff is controller-runtime's")
 			pc := remote["eqo-"+plane(1)].(*planeClient)
-			Expect(pc.actions).To(HaveLen(6), "forward replacement, then rollback")
+			Expect(pc.actions).To(HaveLen(8), "forward replacement, then rollback, each with its bootstrap refresh")
 
 			By("the next pass — same spec, Updating=False/HealthGateFailed — tries again, it does not park")
 			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
@@ -828,7 +840,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			_, _, err = runUpdate(healthyProbe(3))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
-			Expect(pc.actions).To(HaveLen(12), "the retry replaces the member forward again, then rolls it back again")
+			Expect(pc.actions).To(HaveLen(16), "the retry replaces the member forward again, then rolls it back again")
 			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage), "the applied state still holds")
 			for _, i := range []int{2, 3} {
 				Expect(memberAt(i).UID).To(Equal(uid(i)), "the retry stops at the same member: the rest stay untouched")
@@ -1097,8 +1109,8 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(st.AppliedVersion).To(Equal(minorDelivered), "the delivered rung converges")
 			Expect(uidsOf()).To(Equal([]types.UID{uid(1), uid(2), uid(3)}), "no member is replaced")
 			for i := 1; i <= 3; i++ {
-				Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(),
-					"plane %d sees no member write: there is nothing to roll", i)
+				Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(Equal([]string{actRefresh}),
+					"plane %d sees no latch, delete or create — nothing to roll; the member at target only has its unsettled bootstrap list refreshed before its gate", i)
 			}
 			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
 			Expect(cond).NotTo(BeNil())
@@ -1285,5 +1297,76 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(memberAt(1).UID).To(Equal(uid(1)), "the predecessor is untouched")
 			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage))
 		})
+	})
+})
+
+// The bootstrap-list refresh against a Member whose status moves under it
+// (#44, AWS act A4): the member operator writes the successor's status on
+// every transition of its churning pod, so the resourceVersion read with
+// the Member is stale by the time the refresh writes. A refresh that loses
+// that race strands the successor — its pod waits on the bootstrap flags,
+// never turns ready, and the passes that would retry stop at
+// MembersStarting before the update phase — so the write must not depend
+// on the resourceVersion it read.
+var _ = Describe("bootstrap list refresh under member status churn (#44)", func() {
+	const quorum, member = "refresh", "refresh-dp2-b"
+
+	It("lands the live membership although the member operator wrote status after the read", func() {
+		s := runtime.NewScheme()
+		Expect(memberv1alpha1.AddToScheme(s)).To(Succeed())
+		successor := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: quorum},
+			Spec: memberv1alpha1.MemberSpec{
+				QuorumName: quorum, MemberName: member, Image: fixtureImage,
+				Advertisement:       memberv1alpha1.MemberAdvertisement{Address: "10.0.0.2", NodeName: "node-2"},
+				InitialClusterState: clusterStateExisting,
+			},
+			Status: memberv1alpha1.MemberStatus{PeerNodePort: 31885},
+		}
+		base := fake.NewClientBuilder().WithScheme(s).WithObjects(successor).
+			WithStatusSubresource(&memberv1alpha1.Member{}).Build()
+		// The member operator's status write lands right after the refresh
+		// reads the Member, the race the AWS fleet's cross-cluster round
+		// trips widen.
+		churned := false
+		remote := interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if err := cl.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if qm, ok := obj.(*memberv1alpha1.Member); ok && !churned {
+					churned = true
+					var live memberv1alpha1.Member
+					Expect(cl.Get(ctx, key, &live)).To(Succeed())
+					live.Status.PodIP = "10.128.0.9"
+					Expect(cl.Status().Update(ctx, &live)).To(Succeed())
+					Expect(live.ResourceVersion).NotTo(Equal(qm.ResourceVersion), "precondition: the read is stale")
+				}
+				return nil
+			},
+		})
+
+		probe := &fakeCluster{members: []*etcdserverpb.Member{
+			voter(1, "refresh-dp1-b", "https://10.0.0.1:31001"),
+			voter(2, member, "https://10.0.0.2:30001"),
+			voter(3, "refresh-dp3-b", "https://10.0.0.3:31003"),
+		}}
+		r := &EtcdClusterReconciler{Recorder: record.NewFakeRecorder(10)}
+		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: "default"}}
+
+		Expect(r.refreshBootstrapList(ctx, q, probe, remote, memberPlacement{Member: member, DataPlane: "dp2"})).
+			To(Succeed())
+
+		var live memberv1alpha1.Member
+		Expect(base.Get(ctx, client.ObjectKey{Namespace: quorum, Name: member}, &live)).To(Succeed())
+		Expect(live.Spec.InitialCluster).To(Equal([]memberv1alpha1.MemberPeer{
+			{Name: "refresh-dp1-b", PeerURL: "https://10.0.0.1:31001"},
+			{Name: member, PeerURL: "https://10.0.0.2:31885"},
+			{Name: "refresh-dp3-b", PeerURL: "https://10.0.0.3:31003"},
+		}), "the live voters, the member's own entry from its advertisement and Service port")
+		Expect(live.Spec.InitialClusterState).To(Equal(clusterStateExisting))
+		Expect(live.Status.PodIP).To(Equal("10.128.0.9"), "the member operator's status write survives")
+		Expect(live.Spec.Advertisement.Address).To(Equal("10.0.0.2"), "the rest of the saved spec is untouched")
 	})
 })
