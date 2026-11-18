@@ -66,6 +66,30 @@ func memberAtTarget(qm *memberv1alpha1.Member, targetImage string) bool {
 	return qm.Spec.Image == targetImage
 }
 
+// stepDeadlinePassed reports that an in-place step's successor has had its
+// gate budget and then some (ADR-0044 D4): it carries replaced-from, runs
+// the spec image, spec.image is not yet applied (a roll is under way, with
+// an applied image to roll back to), and now is later than its
+// creationTimestamp plus the gate timeout. It is a pure function of
+// observed objects — no step state is persisted — so it survives an
+// operator restart. A Member with no creationTimestamp (never the case on a
+// real API server) has no known age and is never past its deadline; a
+// rollback's own successor runs the applied image and is never "stalled".
+func stepDeadlinePassed(q *etcdclusterv1alpha1.EtcdCluster, qm *memberv1alpha1.Member,
+	now time.Time, timeout time.Duration) bool {
+
+	if _, ok := qm.Annotations[memberv1alpha1.AnnotationReplacedFrom]; !ok {
+		return false
+	}
+	if qm.Spec.Image != q.Spec.Image || q.Status.AppliedImage == "" || q.Spec.Image == q.Status.AppliedImage {
+		return false
+	}
+	if qm.CreationTimestamp.IsZero() {
+		return false
+	}
+	return now.After(qm.CreationTimestamp.Add(timeout))
+}
+
 // observedOf builds the observed side of the update classification from
 // the quorum's recorded state — the delivered version and image of the
 // last successful roll — and the trailing edge of the etcd versions the

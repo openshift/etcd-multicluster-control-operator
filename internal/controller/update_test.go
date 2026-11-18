@@ -233,6 +233,59 @@ func TestGateUnmet(t *testing.T) {
 	}
 }
 
+// TestStepDeadlinePassed pins the watchdog's clock (ADR-0044 D4): a pure
+// function of the quorum and the Member, so it survives an operator restart.
+func TestStepDeadlinePassed(t *testing.T) {
+	const (
+		spec    = "img-new"
+		applied = "img-old"
+		timeout = 180 * time.Second
+	)
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	created := func(age time.Duration) metav1.Time { return metav1.NewTime(now.Add(-age)) }
+	successor := func(image string, age time.Duration, annotated bool) *memberv1alpha1.Member {
+		m := &memberv1alpha1.Member{}
+		m.Spec.Image = image
+		m.CreationTimestamp = created(age)
+		if annotated {
+			m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid-predecessor"}
+		}
+		return m
+	}
+	quorum := func(specImage, appliedImage string) *etcdclusterv1alpha1.EtcdCluster {
+		q := &etcdclusterv1alpha1.EtcdCluster{}
+		q.Spec.Image = specImage
+		q.Status.AppliedImage = appliedImage
+		return q
+	}
+
+	tests := []struct {
+		name string
+		q    *etcdclusterv1alpha1.EtcdCluster
+		m    *memberv1alpha1.Member
+		want bool
+	}{
+		{"no replaced-from annotation: not a roll's successor", quorum(spec, applied), successor(spec, time.Hour, false), false},
+		{"member still on the applied image (a rollback's successor)", quorum(spec, applied), successor(applied, time.Hour, true), false},
+		{"image already applied: the roll is over", quorum(spec, spec), successor(spec, time.Hour, true), false},
+		{"nothing applied yet (fresh cluster): nothing to roll back to", quorum(spec, ""), successor(spec, time.Hour, true), false},
+		{"within the deadline", quorum(spec, applied), successor(spec, timeout-time.Second, true), false},
+		{"exactly at the deadline", quorum(spec, applied), successor(spec, timeout, true), false},
+		{"past the deadline", quorum(spec, applied), successor(spec, timeout+time.Second, true), true},
+		{"no creationTimestamp: the age is unknown, never past", quorum(spec, applied), &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid"}},
+			Spec:       memberv1alpha1.MemberSpec{Image: spec},
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stepDeadlinePassed(tt.q, tt.m, now, timeout); got != tt.want {
+				t.Errorf("stepDeadlinePassed() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTrailingEtcdVersion(t *testing.T) {
 	tests := []struct {
 		name     string
