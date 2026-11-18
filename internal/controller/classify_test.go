@@ -29,132 +29,97 @@ const (
 	// between; respin rows change only them.
 	imageOld = "img@1"
 	imageNew = "img@2"
-	// etcdOlder sits below the fixture line; deliveredOld and
-	// deliveredOldPatch are the delivered rungs the undeclared-line rows
-	// move within, and deliveredRung is the rung the declared-line rows
-	// sit on.
-	etcdOlder = "3.6.5"
-	// etcdPatchBelow sits a patch below the fixture line, etcdNextMinor a
-	// line above it, and etcdTruncated is an unparseable two-component
-	// report.
-	etcdPatchBelow    = "3.6.13"
-	etcdNextMinor     = "3.7.0"
-	etcdTruncated     = "3.6"
+	// etcdOlder is a patch below the fixture line; etcdPriorLine is the
+	// line below it (the R1/R3 rows move off it); etcdTruncated does not
+	// parse.
+	etcdOlder     = "3.6.5"
+	etcdPriorLine = "3.5.26"
+	etcdTruncated = "3.6"
+	// deliveredOld, deliveredOldPatch and deliveredRung are the delivered
+	// rungs the rows move within; deliveredNextRung is a minor above the
+	// rung (the A5/A6 rows' delivered move).
 	deliveredOld      = "4.20.0"
 	deliveredOldPatch = "4.20.19"
 	deliveredRung     = "4.22.0"
+	deliveredNextRung = "4.24.0"
 )
 
-// The D4/D5/D9/D10 classification table (#42): in flight iff the applied
-// state differs from the declaration; two dimensions, the most
-// conservative verdict wins, the etcd from-side is the members' trailing
-// edge, unknown fails closed to replacement, and an image-only move is a
-// respin handled in place.
+// The classification table (#42 D4/D5/D9, re-keyed on the measured etcd
+// line by #44, ADR-0042 M6): in flight iff the applied state differs from
+// the declaration; ONE dimension classifies — the etcd line, from the
+// observed trailing edge to the measured version of spec.image — and a
+// Major or Minor crossing replaces while a Patch move or an unchanged
+// line is in place; the delivered dimension never triggers replacement
+// (admission-ordering only); unknown fails closed to replacement.
 var _ = Describe("classifyUpdate", func() {
-	DescribeTable("classifying (observed, declared) pairs",
-		func(obs observed, dec declared, want mechanic, wantReason ...string) {
-			got, reason := classifyUpdate(obs, dec)
+	DescribeTable("classifying (observed, declared, measured) triples",
+		func(obs observed, dec declared, measured string, want mechanic, wantReason ...string) {
+			got, reason := classifyUpdate(obs, dec, measured)
 			Expect(got).To(Equal(want), reason)
 			for _, fragment := range wantReason {
 				Expect(reason).To(ContainSubstring(fragment))
 			}
 		},
 		Entry("nothing moved",
-			observed{Delivered: deliveredRung, EtcdApplied: etcdOlder, Etcd: etcdOlder, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageOld},
-			noUpdate),
-		Entry("a steady quorum whose members report another line than declared settles (D9: reported, never rolled)",
-			observed{Delivered: deliveredRung, EtcdApplied: etcdOlder, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageOld},
-			noUpdate),
-		Entry("a steady quorum with the etcd line undeclared settles",
 			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
 			declared{Delivered: deliveredRung, Image: imageOld},
+			fixtureVersion,
 			noUpdate),
-		Entry("clearing the etcd line alone rolls nothing",
-			observed{Delivered: deliveredRung, EtcdApplied: fixtureVersion, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredRung, Image: imageOld},
-			noUpdate),
-		Entry("delivered patch rolls in place",
-			observed{Delivered: "4.22.8", Etcd: etcdOlder, Image: imageOld},
-			declared{Delivered: "4.22.13", Etcd: etcdOlder, Image: imageNew},
-			inPlace),
-		Entry("delivered patch with no image change rolls in place",
-			observed{Delivered: "4.22.8", Etcd: etcdOlder, Image: imageOld},
-			declared{Delivered: "4.22.13", Etcd: etcdOlder, Image: imageOld},
-			inPlace),
-		Entry("an etcd-only patch edit rolls every member in place",
-			observed{Delivered: deliveredRung, EtcdApplied: etcdPatchBelow, Etcd: etcdPatchBelow, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
-			inPlace),
-		Entry("an etcd-only correction to what the members already run rolls every member in place",
-			observed{Delivered: deliveredRung, EtcdApplied: etcdOlder, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
-			inPlace),
-		Entry("declaring a line for the first time rolls in place when the members already run it",
-			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
-			inPlace),
-		Entry("image-only respin with the etcd line declared rolls in place",
+		Entry("a steady quorum whose members report any operand line settles (D9: reported, never rolled)",
 			observed{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageNew},
-			inPlace),
-		Entry("image-only respin with the etcd line undeclared rolls in place (D10)",
+			declared{Delivered: deliveredRung, Image: imageOld},
+			fixtureVersion,
+			noUpdate),
+		Entry("an etcd patch move rolls in place (A1/A4: respin within the line)",
+			observed{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageOld},
+			declared{Delivered: deliveredRung, Image: imageNew},
+			fixtureVersion,
+			inPlace, "patch move"),
+		Entry("a delivered minor over an etcd patch move rolls in place (A5)",
+			observed{Delivered: deliveredRung, Etcd: etcdOlder, Image: imageOld},
+			declared{Delivered: deliveredNextRung, Image: imageNew},
+			fixtureVersion,
+			inPlace, "patch move"),
+		Entry("a delivered-only move with an unchanged etcd line rolls in place (A6)",
+			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
+			declared{Delivered: deliveredNextRung, Image: imageOld},
+			fixtureVersion,
+			inPlace, "same move"),
+		Entry("a delivered patch with no image change rolls in place",
 			observed{Delivered: deliveredOld, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredOld, Image: imageNew},
-			inPlace),
-		Entry("delivered minor replaces",
-			observed{Delivered: "4.20.20", Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageNew},
-			replace),
-		Entry("delivered major replaces",
-			observed{Delivered: "4.22.19", Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: "5.0.0", Etcd: fixtureVersion, Image: imageNew},
-			replace),
-		Entry("etcd minor with a delivered patch still replaces (conservative wins)",
-			observed{Delivered: "4.23.7", Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: "4.23.14", Etcd: etcdNextMinor, Image: imageNew},
-			replace),
-		Entry("delivered minor with an etcd patch still replaces",
-			observed{Delivered: "4.22.19", Etcd: etcdPatchBelow, Image: imageOld},
-			declared{Delivered: "5.0.0", Etcd: fixtureVersion, Image: imageNew},
-			replace),
-		Entry("an etcd-only minor edit replaces every member",
-			observed{Delivered: deliveredOld, EtcdApplied: fixtureVersion, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredOld, Etcd: etcdNextMinor, Image: imageOld},
-			replace),
-		Entry("between the replacements of a 3-member roll the trailing member still crosses the line (F5.1)",
-			observed{Delivered: deliveredOld, EtcdApplied: "3.5.26", Etcd: "3.5.26", Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Etcd: etcdOlder, Image: imageNew},
-			replace, "etcdVersion crosses a line (3.5.26 -> 3.6.5)"),
-		Entry("delivered patch with the etcd line undeclared replaces (cannot verify the line)",
-			observed{Delivered: deliveredOld, Image: imageOld},
+			declared{Delivered: deliveredOldPatch, Image: imageOld},
+			fixtureVersion,
+			inPlace, "same move"),
+		Entry("a delivered major over an unchanged etcd line rolls in place (the delivered dimension never replaces)",
+			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
+			declared{Delivered: "5.0.0", Image: imageNew},
+			fixtureVersion,
+			inPlace, "same move"),
+		Entry("an etcd minor crossing under a patch-only delivered move replaces (R1/R3)",
+			observed{Delivered: deliveredOld, Etcd: etcdPriorLine, Image: imageOld},
 			declared{Delivered: deliveredOldPatch, Image: imageNew},
-			replace, "etcdVersion is not declared"),
-		Entry("clearing the etcd line while anything else moves replaces",
-			observed{Delivered: deliveredOld, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Image: imageNew},
-			replace),
-		Entry("a declared etcd line some settled member reports nothing for fails closed (mid-replacement transient)",
-			observed{Delivered: deliveredOld, Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Etcd: fixtureVersion, Image: imageNew},
-			replace, "a settled member reports no operand version"),
-		Entry("an unparseable observed delivered version fails closed",
-			observed{Delivered: "4.20", Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Etcd: fixtureVersion, Image: imageNew},
-			replace, `deliveredVersion "4.20" on the observed side`),
-		Entry("an unparseable declared delivered version fails closed",
-			observed{Delivered: deliveredOld, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: "4.20.0-rc.1", Etcd: fixtureVersion, Image: imageNew},
-			replace, `deliveredVersion "4.20.0-rc.1" on the declared side`),
+			fixtureVersion,
+			replace, "minor move"),
+		Entry("a line-crossing respin with the delivered rung unchanged replaces (P3)",
+			observed{Delivered: deliveredRung, Etcd: etcdPriorLine, Image: imageOld},
+			declared{Delivered: deliveredRung, Image: imageNew},
+			fixtureVersion,
+			replace, "minor move"),
+		Entry("an etcd major crossing replaces",
+			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
+			declared{Delivered: deliveredRung, Image: imageNew},
+			"4.0.0",
+			replace, "major move"),
 		Entry("an unparseable observed etcd version fails closed",
-			observed{Delivered: deliveredOld, Etcd: "latest", Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Etcd: fixtureVersion, Image: imageNew},
-			replace, `etcdVersion "latest" on the observed side`),
-		Entry("an unparseable declared etcd version fails closed",
-			observed{Delivered: deliveredOld, Etcd: fixtureVersion, Image: imageOld},
-			declared{Delivered: deliveredOldPatch, Etcd: etcdTruncated, Image: imageNew},
-			replace, `etcdVersion "3.6" on the declared side`),
+			observed{Delivered: deliveredRung, Etcd: etcdTruncated, Image: imageOld},
+			declared{Delivered: deliveredRung, Image: imageNew},
+			fixtureVersion,
+			replace, `etcd version "3.6" on the observed side`),
+		Entry("an unmeasured to-side fails closed",
+			observed{Delivered: deliveredRung, Etcd: fixtureVersion, Image: imageOld},
+			declared{Delivered: deliveredRung, Image: imageNew},
+			"",
+			replace, `etcd version "" on the measured side`),
 	)
 
 	It("renders mechanics for conditions and events", func() {

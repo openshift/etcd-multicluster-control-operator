@@ -51,7 +51,6 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            fixtureImage,
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
@@ -180,7 +179,6 @@ var _ = Describe("EtcdCluster aws-nlb lifecycle", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            fixtureImage,
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderExternal,

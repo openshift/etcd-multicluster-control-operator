@@ -40,7 +40,6 @@ var _ = Describe("Member serving certificates", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            fixtureImage,
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Host: host,

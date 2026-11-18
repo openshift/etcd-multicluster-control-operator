@@ -86,21 +86,25 @@ type EtcdClusterSpec struct {
 	Members int32 `json:"members,omitempty"`
 
 	// image is the operand image reference for every member, pinned by
-	// digest in production (the OKD origin-etcd image in development; the
-	// productized ose-etcd-rhel9 by digest for real environments). The
-	// image reference itself carries no ordering information — downgrade
-	// protection compares etcdVersion, not the image. It must not be
-	// empty and must be at most 512 characters.
+	// digest: the reference must end in @sha256 followed by exactly 64
+	// hex characters (the OKD origin-etcd image in development; the
+	// productized ose-etcd-rhel9 by digest for real environments). A tag
+	// can be re-pointed, so only a digest names the binary the quorum
+	// runs; the operator measures the etcd version of exactly this
+	// reference (#44, ADR-0042) and the reference itself carries no
+	// ordering information — downgrade protection compares etcd versions,
+	// not the image. It must not be empty and must be at most 512
+	// characters.
 	//
 	// + ---
 	//
-	// The image is switched together with etcdVersion; a same-version
-	// image re-pin is always allowed. See ADR-0025 in the design
-	// repository.
+	// A same-delivered-version image re-pin is always allowed. See
+	// ADR-0025 in the design repository.
 	//
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.matches('@sha256:[0-9a-f]{64}$')",message="image must be pinned by digest: end in @sha256 followed by exactly 64 hex characters"
 	Image string `json:"image,omitempty"`
 
 	// deliveredVersion is the version the operator is asked to deliver,
@@ -124,31 +128,6 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="deliveredVersion must be three numeric components (X.Y.Z); pre-release strings are rejected"
 	DeliveredVersion string `json:"deliveredVersion,omitempty"`
-
-	// etcdVersion is the internal etcd line the image runs, in X.Y.Z
-	// form. OpenShift etcd images are tagged by OCP version and pinned
-	// by digest, so the version cannot be parsed from the image
-	// reference; it is stated here, participates in update
-	// classification (a minor or major line crossing replaces members)
-	// and is compared against the versions the members report. When
-	// omitted, no etcd line is declared: classification treats every
-	// delivered move except a pure image respin conservatively, and
-	// nothing is compared against observation. When set it must not be
-	// empty, must be at most 32 characters, and must match X.Y.Z with
-	// three numeric components, and it may never move backwards (etcd
-	// supports rolling upgrades only).
-	//
-	// + ---
-	//
-	// The field is optional since #42: deliveredVersion carries the
-	// declared intent; etcdVersion declares the operand line when the
-	// owner wants it verified. See ADR-0038 in the design repository.
-	//
-	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=32
-	// +kubebuilder:validation:XValidation:rule="self.matches(r'^[0-9]+\\.[0-9]+\\.[0-9]+$')",message="etcdVersion must be three numeric components (X.Y.Z)"
-	EtcdVersion string `json:"etcdVersion,omitempty"`
 
 	// failureDomain is the placement policy the control operator must
 	// satisfy for every member, at selection and at every replacement:
@@ -281,26 +260,17 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxLength=32
 	AppliedVersion string `json:"appliedVersion,omitempty"`
 
-	// appliedEtcdVersion is the spec.etcdVersion last rolled
-	// successfully: it advances only after every member was restarted or
-	// replaced under that declaration and passed its update gate. It
-	// records the declaration, not an observation — the versions the
-	// members report are in memberStatuses, and a disagreement between
-	// the two is reported through the EtcdVersionMismatch condition.
-	// When omitted, no etcd line has been rolled under a declaration (the
-	// line is undeclared, or was never rolled). It must not be empty and
-	// must be at most 32 characters.
-	//
-	// + ---
-	//
-	// #42: changing spec.etcdVersion alone rolls every member once; this
-	// record is what lets the next pass settle. See ADR-0040 in the
-	// design repository.
+	// measuredImage is the canary's measurement of spec.image (#44,
+	// ADR-0042): the control operator runs a short-lived pod executing
+	// the image's own etcd binary on every plane of the placement and
+	// records the version the binary reports, before any restart or
+	// replacement starts — the ImageVerified condition carries the
+	// verdict. The measurement lags spec.image while the canary runs and
+	// is rebuilt by running the canary again; it never gates creation.
+	// When omitted, no measurement has completed yet.
 	//
 	// +optional
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=32
-	AppliedEtcdVersion string `json:"appliedEtcdVersion,omitempty"`
+	MeasuredImage MeasuredImage `json:"measuredImage,omitzero"`
 
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
@@ -383,6 +353,31 @@ type EtcdClusterStatus struct {
 	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
 }
 
+// MeasuredImage is the etcd version measured by executing an image's own
+// etcd binary (#44, ADR-0042): the canary's record of what spec.image
+// delivered at measurement time. At least one of the two fields is set
+// whenever the measurement is.
+//
+// +kubebuilder:validation:MinProperties=1
+type MeasuredImage struct {
+	// image is the image reference the etcd version was measured from —
+	// spec.image at measurement time. It must not be empty and must be at
+	// most 512 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
+
+	// etcdVersion is the etcd version the image's binary reported, in
+	// X.Y.Z form. It must not be empty and must be at most 32 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	EtcdVersion string `json:"etcdVersion,omitempty"`
+}
+
 // MemberStatus is the observed state of one quorum member.
 type MemberStatus struct {
 	// name is the etcd member name (quorumName-dataPlane). It must not be
@@ -435,9 +430,11 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MaxLength=32
 	PodStatus string `json:"podStatus,omitempty"`
 
-	// serverVersion is the etcd version the member reports through the
-	// health probe. It must not be empty and must be at most 32
-	// characters.
+	// serverVersion is the etcd version the member's pod runs, measured
+	// by executing the binary at pod start: the member operator's
+	// etcd-version init container stamps it on the Member and the
+	// control operator copies it here. It must not be empty and must be
+	// at most 32 characters.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1

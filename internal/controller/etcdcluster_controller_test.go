@@ -49,7 +49,6 @@ var _ = Describe("EtcdCluster aws-nlb endpoint provider", func() {
 				Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 					Members:          1,
 					Image:            fixtureImage,
-					EtcdVersion:      fixtureVersion,
 					DeliveredVersion: fixtureDeliveredVersion,
 					Endpoint: etcdclusterv1alpha1.EndpointSpec{
 						Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
@@ -113,7 +112,6 @@ var _ = Describe("EtcdCluster Controller", func() {
 					Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 						Members:          3,
 						Image:            fixtureImage,
-						EtcdVersion:      fixtureVersion,
 						DeliveredVersion: fixtureDeliveredVersion,
 						Endpoint: etcdclusterv1alpha1.EndpointSpec{
 							Host: fixtureVIPHost,
@@ -183,7 +181,6 @@ var _ = Describe("control-owned placement (#42)", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          3,
 				Image:            fixtureImage,
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
 			},

@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -31,6 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
+	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 // Status persistence (#7): a condition write that loses an optimistic-
@@ -49,7 +53,6 @@ var _ = Describe("EtcdCluster status persistence", func() {
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            fixtureImage,
-				EtcdVersion:      fixtureVersion,
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
 			},
@@ -151,5 +154,137 @@ var _ = Describe("EtcdCluster status persistence", func() {
 			"the status retry must not revert the spec")
 		Expect(meta.FindStatusCondition(live.Status.Conditions, conditionUpdating).Status).
 			To(Equal(metav1.ConditionFalse))
+	})
+})
+
+// The member version stamps (#44): observeMembers reads each member's
+// etcd version from the pod-start stamp (Member.status.etcdVersion), so
+// the status a pass persists carries real versions even while members
+// are still starting — the !allReady pass that never ran the health
+// probe which used to be serverVersion's only writer.
+var _ = Describe("observeMembers version stamps (#44)", func() {
+	ctx := context.Background()
+
+	const name = "cluster-stamps"
+	plane := func(i int) string { return fmt.Sprintf("st-dp%d", i) }
+	member := func(i int) string { return memberName(name, plane(i)) }
+	ip := func(i int) string { return fmt.Sprintf("10.21.0.%d", i) }
+	port := int32(30001)
+
+	var remote map[string]client.Client
+
+	// stampedMember builds the Member CR of one placed member: running
+	// the quorum's image (or not, while its pod starts) and carrying the
+	// etcd-version stamp of its pod (or not, when its pod predates the
+	// stamp).
+	stampedMember := func(i int, ready bool, stamp string) *memberv1alpha1.Member {
+		m := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: member(i)},
+			Spec: memberv1alpha1.MemberSpec{
+				QuorumName: name, MemberName: member(i), Image: fixtureImage,
+			},
+			Status: memberv1alpha1.MemberStatus{Image: fixtureImage, EtcdVersion: stamp},
+		}
+		status := metav1.ConditionTrue
+		reason := "Running"
+		if !ready {
+			status, reason = metav1.ConditionFalse, "Pending"
+		}
+		m.Status.Conditions = []metav1.Condition{{
+			Type: updPodRunning, Status: status, Reason: reason, LastTransitionTime: metav1.Now(),
+		}}
+		return m
+	}
+
+	newReconciler := func(members ...*memberv1alpha1.Member) *EtcdClusterReconciler {
+		remote = map[string]client.Client{}
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
+			c, ok := remote[cfg.ClusterName]
+			if !ok {
+				return nil, "", errors.New("no such plane " + cfg.ClusterName)
+			}
+			return c, "https://" + cfg.ClusterName, nil
+		}
+		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+		for i, m := range members {
+			dp := &etcdclusterv1alpha1.Dataplane{
+				ObjectMeta: metav1.ObjectMeta{Name: plane(i + 1)},
+				Spec: etcdclusterv1alpha1.DataplaneSpec{
+					STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + plane(i+1), RoleARN: testRoleARN},
+				},
+			}
+			Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
+			remote["eqo-"+plane(i+1)] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(m).Build()
+		}
+		return r
+	}
+
+	placements := func() []memberPlacement {
+		ps := make([]memberPlacement, 0, 3)
+		for i := 1; i <= 3; i++ {
+			ps = append(ps, memberPlacement{
+				Quorum: name, Member: member(i), DataPlane: plane(i),
+				NodeIP: ip(i), ClientNodePort: port, PeerNodePort: port + 1,
+			})
+		}
+		return ps
+	}
+
+	quorum := func() *etcdclusterv1alpha1.EtcdCluster {
+		return &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
+				Members: 3, Image: fixtureImage, DeliveredVersion: fixtureDeliveredVersion,
+			},
+		}
+	}
+
+	It("keeps the stamps on the pass whose members are not all ready", func() {
+		// One member's pod is still starting: the pass reports
+		// MembersReady=False and never reaches the health probe — the
+		// versions it persists come from the stamps alone.
+		r := newReconciler(
+			stampedMember(1, true, fixtureVersion),
+			stampedMember(2, true, updEtcdOld),
+			stampedMember(3, false, fixtureVersion),
+		)
+		status := &etcdclusterv1alpha1.EtcdClusterStatus{}
+
+		_, allReady := r.observeMembers(ctx, quorum(), placements(),
+			etcdclusterv1alpha1.FailureDomainCluster, status, map[string]string{})
+
+		Expect(allReady).To(BeFalse(), "the starting member holds readiness back")
+		Expect(status.MemberStatuses).To(HaveLen(3))
+		for i := 1; i <= 3; i++ {
+			want := fixtureVersion
+			if i == 2 {
+				want = updEtcdOld
+			}
+			Expect(status.MemberStatuses[i-1].ServerVersion).To(Equal(want),
+				"member %d carries its stamp on the !allReady pass", i)
+		}
+	})
+
+	It("leaves the version empty for a pod that predates the stamp", func() {
+		// The digest-measurement fallback's seam reports not-found until
+		// C2's canary cache exists, so an unstamped pod observes an empty
+		// version rather than a guess.
+		r := newReconciler(
+			stampedMember(1, true, ""),
+			stampedMember(2, true, ""),
+			stampedMember(3, true, ""),
+		)
+		status := &etcdclusterv1alpha1.EtcdClusterStatus{}
+
+		_, allReady := r.observeMembers(ctx, quorum(), placements(),
+			etcdclusterv1alpha1.FailureDomainCluster, status, map[string]string{})
+
+		Expect(allReady).To(BeTrue())
+		for i := 1; i <= 3; i++ {
+			Expect(status.MemberStatuses[i-1].ServerVersion).To(BeEmpty(),
+				"member %d has no stamp and no measurement: unknown, never guessed", i)
+		}
 	})
 })

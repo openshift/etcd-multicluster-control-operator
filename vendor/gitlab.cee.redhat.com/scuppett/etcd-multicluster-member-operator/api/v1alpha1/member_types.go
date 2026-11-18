@@ -440,6 +440,21 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image,omitempty"`
 
+	// etcdVersion is the etcd version the member's binary reports,
+	// measured at pod start: the etcd-version init container executes
+	// `etcd --version` from the operand image and the data-plane operator
+	// parses its termination message (#44, ADR-0042). Like podIP it is NOT
+	// retained while the pod is gone or before the init container has
+	// finished — it certifies one pod's binary, not the member — so when
+	// omitted, the running etcd version is unknown and the control
+	// operator falls back to the measured version of the pod's image
+	// digest. It must be between 5 and 32 characters.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=5
+	// +kubebuilder:validation:MaxLength=32
+	EtcdVersion string `json:"etcdVersion,omitempty"`
+
 	// clientNodePort is the NodePort the plane's API server assigned to
 	// this member's client Service port. It is assigned once at Service
 	// creation and is stable for the life of the Service; it is the port
@@ -468,6 +483,7 @@ type MemberStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=em
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='PodRunning')].status`,description="Whether the member pod is running and ready"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.image`,description="Image the member pod currently runs"
+// +kubebuilder:printcolumn:name="Etcd",type=string,JSONPath=`.status.etcdVersion`,description="etcd version the member's binary reports"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the member was created"
 
 // Member is the Schema for the members API: one etcd member of

@@ -235,7 +235,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		q = &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: repQuorum, Namespace: metav1.NamespaceDefault, UID: "rep-uid"},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-				Members: 3, Image: repNewImage, EtcdVersion: fixtureVersion, DeliveredVersion: "5.1.0",
+				Members: 3, Image: repNewImage, DeliveredVersion: "5.1.0",
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.rep.local", Port: 22379},
 			},
 		}
@@ -249,6 +249,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			m.Status.NodeName = m.Spec.Advertisement.NodeName
 			m.Status.NodeIP = m.Spec.Advertisement.Address
 			m.Status.ClientNodePort, m.Status.PeerNodePort = repClientPort, repPeerPort
+			m.Status.EtcdVersion = fixtureVersion
 			m.Status.Conditions = []metav1.Condition{{
 				Type: updPodRunning, Status: metav1.ConditionTrue, Reason: updRunning, LastTransitionTime: metav1.Now(),
 			}}
@@ -282,12 +283,20 @@ var _ = Describe("replacement update engine (#42)", func() {
 		return pc
 	}
 
-	// rollMemberCR builds the Member CR of one placed member.
-	// Every member was created under the declared etcd line.
+	// rollMemberCR builds the Member CR of one placed member. The stamp
+	// follows the image (#44): the old line's members report the line
+	// below the fixture one, so a roll onto the measured fixture line
+	// crosses a minor — the shape that replaces.
 	rollMemberCR := func(name string, i int, image string, ready bool) *memberv1alpha1.Member {
+		stamp := fixtureVersion
+		if image == repOldImage {
+			stamp = updEtcdDrift
+		}
 		m := &memberv1alpha1.Member{
+			// The annotations map is initialized so specs can mark a
+			// Member with its in-flight record (successor-of).
 			ObjectMeta: metav1.ObjectMeta{Namespace: repQuorum, Name: name, UID: types.UID("uid-" + name),
-				Annotations: map[string]string{etcdVersionAnnotation: fixtureVersion}},
+				Annotations: map[string]string{}},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: repQuorum, MemberName: name, Image: image,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: predIP(i)},
@@ -300,6 +309,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			Status: memberv1alpha1.MemberStatus{
 				NodeName: node(i), NodeIP: predIP(i),
 				ClientNodePort: repClientPort, PeerNodePort: repPeerPort, Image: image,
+				EtcdVersion: stamp,
 			},
 		}
 		if ready {
@@ -312,17 +322,20 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 	// persistQuorum creates the quorum with its placement and applied
 	// state; the placement is restored after the create because the
-	// apiserver returns a created object with an empty status.
+	// apiserver returns a created object with an empty status. The spec
+	// image is measured and verified (#44): the specs that assert a
+	// replacement's own behavior start past the canary.
 	persistQuorum := func(appliedImage, appliedVersion string, current, target []etcdclusterv1alpha1.PlacementMember) {
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
 		q.Status.Placement.Current = current
 		q.Status.Placement.Target = target
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
 		if appliedImage != "" {
 			q.Status.AppliedImage = appliedImage
 			q.Status.AppliedVersion = appliedVersion
-			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 	}
 
 	// localSecrets pre-creates the PKI Secrets the successor projection
@@ -377,7 +390,13 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		for _, pm := range q.Status.Placement.Current {
-			v := fixtureVersion
+			// The member's stamp is its serverVersion (#44: the status the
+			// pass starts from reports what the members run).
+			v := ""
+			var qm memberv1alpha1.Member
+			if err := remote["eqo-"+pm.Name].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pm.Member}, &qm); err == nil {
+				v = qm.Status.EtcdVersion
+			}
 			if rv, ok := reported[pm.Member]; ok {
 				v = rv
 			}
@@ -768,8 +787,8 @@ var _ = Describe("replacement update engine (#42)", func() {
 	It("finishes the last member's replacement on the post-flip pass whose leftover distance classifies in place (F5.2)", func() {
 		// The last flip has happened: current names three successors, the
 		// third's predecessor has left raft but its Member still exists.
-		// Every settled member reports the declared operand and the
-		// delivered move is patch-only, so the classifier alone says in
+		// Every settled member runs the target image and the leftover
+		// distance is a pure image respin, so the classifier alone says in
 		// place — and an in-place pass skips the post-flip work, orphaning
 		// the predecessor's Member on a plane that stays in target.
 		for i := 1; i <= 2; i++ {
@@ -778,14 +797,14 @@ var _ = Describe("replacement update engine (#42)", func() {
 		last := rollMemberCR(succ(3), 3, repNewImage, true)
 		last.Annotations[successorOfAnnotation] = pred(3)
 		newRollPlane(3, true, rollMemberCR(pred(3), 3, repOldImage, true), last)
-		q.Spec.DeliveredVersion = "5.0.19" // patch-only delivered move
+		q.Spec.DeliveredVersion = "5.0.0" // pure respin leftover: classifies in place
 		current := []etcdclusterv1alpha1.PlacementMember{
 			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: succ(2)}, {Name: plane(3), Member: succ(3)},
 		}
 		persistQuorum(repOldImage, "5.0.0", current, current)
 		leftover, _ := classifyUpdate(observedOf(q, &etcdclusterv1alpha1.EtcdClusterStatus{
 			MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
-		}), declaredOf(q))
+		}), declaredOf(q), q.Status.MeasuredImage.EtcdVersion)
 		Expect(leftover).To(Equal(inPlace), "the precondition: the leftover distance alone classifies in place")
 
 		_, res, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
@@ -799,8 +818,8 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(eventLog()).To(ContainSubstring("MemberRetired"))
 
 		By("the next pass has nothing in flight and records the applied state")
-		// The leftover patch distance rolls in place, which re-projects
-		// each member's bootstrap list (the PKI copies come with it) and
+		// The leftover respin rolls in place, which re-projects each
+		// member's bootstrap list (the PKI copies come with it) and
 		// restarts nothing: every member already runs the target image.
 		localSecrets(succ(1), succ(2), succ(3))
 		st, _, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
@@ -809,67 +828,33 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(updating().Reason).To(Equal("Completed"))
 	})
 
-	It("keeps replacing between the replacements of a patch-delivered, line-crossing 3-member roll (F5.1)", func() {
-		// R1's shape at three members: delivered 5.0.0 -> 5.0.19 (patch),
-		// etcd 3.5.26 -> fixtureVersion (minor). The first member is
-		// replaced and its record cleared; nothing is in flight. The two
-		// members still on the old image run the old line, so the
-		// trailing edge still crosses it — the leading edge (the moved
-		// member's report) said "Same" and classified the rest in place:
-		// a patch restart across the WAL line.
+	It("keeps replacing between the replacements of a line-crossing 3-member roll (F5.1)", func() {
+		// R1's shape at three members (#44): delivered 5.0.0 -> 5.0.19
+		// (patch-only) with the image crossing an etcd minor — the
+		// unmoved members stamp 3.5.26, the canary measured 3.6.16. The
+		// first member is replaced and its record cleared; nothing is in
+		// flight. The measured line keeps the roll replacing — never a
+		// patch restart across the WAL line.
 		newRollPlane(1, true, rollMemberCR(succ(1), 1, repNewImage, true))
 		for i := 2; i <= 3; i++ {
-			m := rollMemberCR(pred(i), i, repOldImage, true)
-			m.Annotations[etcdVersionAnnotation] = updEtcdDrift
-			newRollPlane(i, true, m)
-			reported[pred(i)] = updEtcdDrift
+			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
 		}
 		q.Spec.DeliveredVersion = "5.0.19"
 		current := []etcdclusterv1alpha1.PlacementMember{
 			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: pred(3)},
 		}
 		persistQuorum(repOldImage, "5.0.0", current, current)
-		q.Status.AppliedEtcdVersion = updEtcdDrift
-		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 		localSecrets(succ(2))
 
 		_, res, err := runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
-		Expect(updating().Reason).To(Equal(reasonReplacing), "the line crossing is still the conservative verdict")
+		Expect(updating().Reason).To(Equal(reasonReplacing), "the measured etcd line still crosses a minor mid-roll")
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(pred(2), succ(2)), "the next member is replaced join-first")
 		var unmoved memberv1alpha1.Member
 		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(2)}, &unmoved)).To(Succeed())
 		Expect(unmoved.UID).To(Equal(types.UID("uid-"+pred(2))), "never patch-restarted in place across the line")
 		Expect(unmoved.Spec.Image).To(Equal(repOldImage))
-	})
-
-	It("replaces every member on an etcd-only line-crossing edit, then settles", func() {
-		// The owner's rule: an edit to spec.etcdVersion alone rolls every
-		// member once. A minor distance replaces — join-first, on the SAME
-		// image — and the per-member record tells a replaced member from
-		// one still to do.
-		for i := 1; i <= 3; i++ {
-			m := rollMemberCR(pred(i), i, repNewImage, true)
-			m.Annotations[etcdVersionAnnotation] = updEtcdOld
-			newRollPlane(i, true, m)
-		}
-		q.Spec.EtcdVersion = etcdNextMinor
-		current := settledCurrent()
-		persistQuorum(repNewImage, "5.1.0", current, current)
-		q.Status.AppliedEtcdVersion = updEtcdOld
-		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
-		localSecrets(succ(1))
-
-		_, res, err := runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3)))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
-		Expect(updating().Reason).To(Equal(reasonReplacing))
-		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)), "a member on the target image is still replaced")
-		var shell memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(1)}, &shell)).To(Succeed())
-		Expect(shell.Spec.Image).To(Equal(repNewImage), "the image does not move")
-		Expect(shell.Annotations[etcdVersionAnnotation]).To(Equal(etcdNextMinor), "the successor records the new declaration")
 	})
 
 	It("reuses the freed suffix on the next update", func() {
@@ -896,6 +881,10 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
 		live.Spec = q.Spec
 		Expect(k8sClient.Update(ctx, &live)).To(Succeed())
+		// The new image is measured and verified too (#44): the spec
+		// asserts the alternation, not the canary.
+		live.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
+		Expect(k8sClient.Status().Update(ctx, &live)).To(Succeed())
 		*q = live
 
 		_, _, err = runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))

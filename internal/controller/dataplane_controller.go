@@ -407,7 +407,7 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 	if healthy.ObservedGeneration != c.Generation {
 		return "current spec not yet reconciled"
 	}
-	for _, t := range []string{conditionScaling, conditionUpdating} {
+	for _, t := range []string{conditionScaling, conditionUpdating, conditionDriftRolling} {
 		cond := meta.FindStatusCondition(c.Status.Conditions, t)
 		if cond == nil || cond.Status != metav1.ConditionTrue {
 			continue
@@ -422,6 +422,13 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 			// held replacement forever. An in-place roll restarts members
 			// and still holds.
 			continue
+		}
+		if t == conditionDriftRolling {
+			// A drift roll restarts members one at a time (#48): its
+			// restart window has one member down, so evacuating another
+			// member's plane would drop the quorum below its failure
+			// tolerance.
+			return "drift roll in progress"
 		}
 		return strings.ToLower(t) + " in progress"
 	}

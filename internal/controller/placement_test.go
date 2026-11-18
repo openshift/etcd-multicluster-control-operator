@@ -243,7 +243,6 @@ var _ = Describe("placement selection (#42)", func() {
 		q := settled(fixtureDP1, fixtureDP2, fixtureDP3)
 		q.Spec.Image = "quay.io/openshift/origin-etcd@sha256:9999999999999999999999999999999999999999999999999999999999999999"
 		q.Spec.DeliveredVersion = "5.2.0"
-		q.Spec.EtcdVersion = "3.8.1"
 		target, _, err := selectTarget(q, fleet(
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
