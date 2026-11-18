@@ -899,6 +899,41 @@ var _ = Describe("in-place update engine (#42)", func() {
 		})
 	})
 
+	Context("placementEndpoints (#43)", func() {
+		It("names the same client endpoints liveMemberEndpoints reads from the Member objects", func() {
+			// Four shapes the two readers must agree on: a published member, a
+			// member whose Service has not published its client NodePort, a
+			// retiring member, and an in-flight successor (the replacement
+			// engine probes through it, so it stays in the set).
+			newPlane(1, nil, liveMember(1, oldImage, true))
+			unpublished := liveMember(2, oldImage, true)
+			unpublished.Status.ClientNodePort = 0
+			newPlane(2, nil, unpublished)
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{
+				{Name: plane(1), Member: member(1)},
+				{Name: plane(2), Member: member(2)},
+				{Name: plane(3), Member: member(3)},
+			}
+			q.Status.Placement.Target = q.Status.Placement.Target[:2] // member 3 retires
+
+			successor := liveMember(1, newImage, true)
+			successor.Name = member(1) + memberSuffixA
+			successor.Spec.MemberName = successor.Name
+			successor.UID = "uid-successor"
+			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
+			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
+
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			got := placementEndpoints(ps)
+			Expect(got).To(Equal(liveClientURLs(r.liveMemberEndpoints(ctx, q, ps))))
+			Expect(got).To(Equal([]string{clientEp(1), clientEp(1)}),
+				"the published member and the in-flight successor; not the unpublished or the retiring member")
+		})
+	})
+
 	Context("replaceMemberForPatch", func() {
 		It("creates a successor of the same identity on the target image", func() {
 			m := liveMember(1, oldImage, true)

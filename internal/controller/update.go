@@ -385,7 +385,7 @@ func successorInFlight(placements []memberPlacement) bool {
 func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
 
-	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
+	cli, err := r.updateProbeFor(ctx, q, placementEndpoints(placements))
 	if err != nil {
 		return false, err
 	}
