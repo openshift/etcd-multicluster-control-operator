@@ -436,6 +436,10 @@ const (
 	updPodRunning = "PodRunning"
 	updRunning    = "Running"
 
+	// uidSuccessor is the UID the specs give an in-flight replacement's
+	// successor Member.
+	uidSuccessor = "uid-successor"
+
 	// Delivered rungs and operand versions the update specs move between
 	// (the healthy quorum runs fixtureVersion).
 	oldDelivered   = "5.0.0"
@@ -450,6 +454,10 @@ type planeClient struct {
 	actions  []string
 	retained []bool // spec.retainData of the stored object at each patch
 	created  int
+	// age backdates the creationTimestamp the plane stamps on a created
+	// Member (the API server always stamps one; the fake does not): the
+	// in-place step's deadline reads it.
+	age time.Duration
 	// canaryVersion settles a created canary pod as succeeded with this
 	// etcd version's --version output, the way a plane's kubelet would;
 	// empty leaves the pod pending.
@@ -497,6 +505,9 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		p.created++
 		m.UID = types.UID(fmt.Sprintf("uid-created-%d", p.created))
 	}
+	if m, ok := obj.(*memberv1alpha1.Member); ok && m.CreationTimestamp.IsZero() {
+		m.CreationTimestamp = metav1.NewTime(time.Now().Add(-p.age))
+	}
 	if err := p.Client.Create(ctx, obj, opts...); err != nil {
 		return err
 	}
@@ -534,6 +545,14 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		}
 	}
 	return nil
+}
+
+// unlistable answers every etcd read but the membership, which fails: a
+// quorum that is reachable on paper and answers nothing.
+type unlistable struct{ *gateProbe }
+
+func (u *unlistable) MemberList(context.Context, ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	return nil, errors.New("etcdserver: request timed out")
 }
 
 // gateProbe answers the update engine's etcd reads: membership from a
@@ -1008,6 +1027,254 @@ var _ = Describe("in-place update engine (#42)", func() {
 		})
 	})
 
+	Context("in-place hook (#43, #50)", func() {
+		// stepped is a Member as an in-place step leaves it: replaced-from
+		// set, created age ago.
+		stepped := func(i int, image string, ready bool, age time.Duration) *memberv1alpha1.Member {
+			m := liveMember(i, image, ready)
+			m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: fmt.Sprintf("uid-predecessor-%d", i)}
+			m.CreationTimestamp = metav1.NewTime(time.Now().Add(-age))
+			return m
+		}
+		withProbe := func(probe quorumProbe) {
+			r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+				return probe, nil
+			}
+		}
+		runHook := func() ([]memberPlacement, error) {
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			return ps, r.reconcileInPlaceHook(ctx, q, ps)
+		}
+		actions := func(i int) []string { return remote["eqo-"+plane(i)].(*planeClient).actions }
+		drainEvents := func() []string {
+			var got []string
+			for {
+				select {
+				case e := <-events.Events:
+					got = append(got, e)
+				default:
+					return got
+				}
+			}
+		}
+		liveVoters := []memberv1alpha1.MemberPeer{
+			{Name: member(1), PeerURL: peerURL(1)},
+			{Name: member(2), PeerURL: peerURL(2)},
+			{Name: member(3), PeerURL: peerURL(3)},
+		}
+		// strandedPlane gives plane i a Member on newImage with no bootstrap
+		// list, the shape of a successor whose list was never refreshed.
+		strandedPlane := func(i int) {
+			m := liveMember(i, newImage, true)
+			m.Spec.InitialCluster = nil
+			newPlane(i, nil, m)
+		}
+
+		Context("recovery (#50)", func() {
+			It("refreshes the bootstrap list of a joined voter that has none", func() {
+				// A successor whose creating pass could not refresh its list (the
+				// quorum was unreachable) waits for its bootstrap flags: the
+				// pass that would retry stops at MembersStarting, so the hook is
+				// the only thing that can.
+				newPlane(1, nil, liveMember(1, newImage, true))
+				strandedPlane(2)
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(memberAt(2).Spec.InitialCluster).To(ConsistOf(liveVoters))
+				Expect(actions(2)).To(Equal([]string{actRefresh}))
+				Expect(actions(1)).To(BeEmpty(), "a member that holds a list is left alone")
+				Expect(actions(3)).To(BeEmpty())
+				Expect(drainEvents()).To(ContainElement(ContainSubstring("MemberBootstrapRefreshed")))
+			})
+
+			It("marks the pass's placement bootstrapped, so projection does not treat the member as a founder", func() {
+				newPlane(1, nil, liveMember(1, newImage, true))
+				strandedPlane(2)
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				ps, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				for _, p := range ps {
+					Expect(p.Bootstrapped).To(BeTrue(), "member %s", p.Member)
+				}
+			})
+
+			It("leaves a learner and a member the quorum does not list to the membership engine", func() {
+				strandedPlane(1)
+				strandedPlane(2)
+				strandedPlane(3)
+				persistApplied(newImage, oldDelivered)
+				probe := healthyProbe(3)
+				probe.members[1].IsLearner = true // member 2 is still a learner
+				probe.members = probe.members[:2] // member 3 is not in the raft at all
+				withProbe(probe)
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(actions(1)).To(Equal([]string{actRefresh}))
+				Expect(memberAt(1).Spec.InitialCluster).To(ConsistOf(
+					memberv1alpha1.MemberPeer{Name: member(1), PeerURL: peerURL(1)}))
+				Expect(actions(2)).To(BeEmpty())
+				Expect(actions(3)).To(BeEmpty())
+			})
+
+			It("skips silently while the quorum is unreachable", func() {
+				strandedPlane(1)
+				strandedPlane(2)
+				strandedPlane(3)
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+					return nil, errors.New("no member answers")
+				}
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred(), "an unreachable quorum is the health gate's to report, not the hook's")
+				for i := 1; i <= 3; i++ {
+					Expect(actions(i)).To(BeEmpty())
+				}
+			})
+
+			It("skips silently when the member list cannot be read", func() {
+				strandedPlane(1)
+				persistApplied(newImage, oldDelivered)
+				withProbe(&unlistable{healthyProbe(3)})
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("dials nothing when no member has published a client endpoint", func() {
+				// The real client path (no injected probe): a founding quorum has
+				// no endpoint to dial, and a dial would block the pass.
+				m := liveMember(1, newImage, true)
+				m.Spec.InitialCluster = nil
+				m.Status.ClientNodePort = 0
+				newPlane(1, nil, m)
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = nil
+
+				started := time.Now()
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(time.Since(started)).To(BeNumerically("<", 3*time.Second))
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("has nothing to do in a steady quorum", func() {
+				for i := 1; i <= 3; i++ {
+					newPlane(i, nil, liveMember(i, newImage, true))
+				}
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+					Fail("a steady quorum must not even build a probe")
+					return nil, nil
+				}
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
+		Context("watchdog", func() {
+			// rolledBackTo asserts the member was replaced back to image
+			// through the retention path and the pass failed the gate.
+			expectRolledBack := func(err error, i int) {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(i)))
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage))
+				Expect(memberAt(i).Annotations[memberv1alpha1.AnnotationReplacedFrom]).NotTo(BeEmpty())
+				Expect(actions(i)).To(Equal([]string{actPatch, actDelete, actCreate, actRefresh}))
+
+				cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal("HealthGateFailed"))
+				Expect(cond.Message).To(ContainSubstring(member(i)))
+				Expect(drainEvents()).To(ContainElement(ContainSubstring("MemberRolledBack")))
+			}
+
+			It("rolls back a successor that never turned ready, although the pass would stop at MembersStarting", func() {
+				newPlane(1, settleOnImage(oldImage), stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+
+				expectRolledBack(err, 1)
+				Expect(actions(2)).To(BeEmpty(), "the pass ends at the one member")
+				Expect(actions(3)).To(BeEmpty())
+			})
+
+			It("waits while the successor is within its deadline", func() {
+				r.updateGateTimeout = time.Hour
+				newPlane(1, nil, stepped(1, newImage, false, 0))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("leaves a successor whose gate holds alone, however old it is", func() {
+				newPlane(1, nil, stepped(1, newImage, true, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("does nothing once the image is applied", func() {
+				newPlane(1, nil, stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, newImage, true))
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered) // the roll is over
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("does not touch an in-place successor while a replacement is in flight", func() {
+				newPlane(1, nil, stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				successor := liveMember(2, newImage, true)
+				successor.Name = member(2) + memberSuffixA
+				successor.Spec.MemberName = successor.Name
+				successor.UID = "uid-replacement"
+				successor.Annotations = map[string]string{successorOfAnnotation: member(2)}
+				Expect(remote["eqo-"+plane(2)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred(), "the replacement engine owns a roll that has a successor in flight")
+				Expect(actions(1)).To(BeEmpty())
+			})
+		})
+	})
+
 	Context("gateObserve (#43)", func() {
 		observe := func(i int, probe *gateProbe) (bool, string) {
 			ps, err := r.resolvePlacements(ctx, q)
@@ -1076,7 +1343,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			successor := liveMember(1, newImage, true)
 			successor.Name = member(1) + memberSuffixA
 			successor.Spec.MemberName = successor.Name
-			successor.UID = "uid-successor"
+			successor.UID = uidSuccessor
 			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
 			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
 
@@ -1225,7 +1492,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			successor := liveMember(1, newImage, true)
 			successor.Name = member(1) + memberSuffixA
 			successor.Spec.MemberName = successor.Name
-			successor.UID = "uid-successor"
+			successor.UID = uidSuccessor
 			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
 			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
 			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
@@ -1467,7 +1734,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			successor := liveMember(1, newImage, true)
 			successor.Name = member(1) + memberSuffixA
 			successor.Spec.MemberName = successor.Name
-			successor.UID = "uid-successor"
+			successor.UID = uidSuccessor
 			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
 			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
 			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())

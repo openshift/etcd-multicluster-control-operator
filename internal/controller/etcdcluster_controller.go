@@ -151,6 +151,10 @@ type EtcdClusterReconciler struct {
 	updateGateTimeout  time.Duration
 	updateGateInterval time.Duration
 
+	// updatePortTimeout bounds the in-place step's wait for a successor's
+	// Service to publish its peer NodePort. Zero uses peerPortTimeout.
+	updatePortTimeout time.Duration
+
 	// buildQuorumProbe builds the update phase's etcd probe. Tests inject
 	// a fake so the roll and its gate run without a live quorum; nil
 	// builds the clientv3 client from the quorum's client Secret.
@@ -272,6 +276,15 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.reconcileAddresses(ctx, &quorum, placements); err != nil {
 		log.Error(err, "Re-advertise failed")
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
+
+	// In-place roll recovery and watchdog (ADR-0044 D5): ensure a joined
+	// member's bootstrap list and roll back a successor that never turned
+	// ready — both before the MembersStarting gate below, which would hide
+	// them from the update phase.
+	if err := r.reconcileInPlaceHook(ctx, &quorum, placements); err != nil {
+		log.Error(err, "In-place roll recovery stopped the pass")
+		return ctrl.Result{}, err
 	}
 
 	// Membership reconciliation (ADR-0019): align live membership with
