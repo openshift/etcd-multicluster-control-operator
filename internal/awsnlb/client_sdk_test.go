@@ -49,6 +49,8 @@ const (
 	testTagCluster = "etcdcluster"
 	// testTGExisting and testListenerID are ids the mocked API hands back.
 	testTGExisting = "tg-existing"
+	// testTrue is the string AWS reports for an enabled boolean attribute.
+	testTrue       = "true"
 	testListenerID = "listener-quorum-a"
 )
 
@@ -282,7 +284,7 @@ func TestSDKEnsureLoadBalancerCreatesInternalNetworkLB(t *testing.T) {
 	}
 	if attributes == nil || len(attributes.Attributes) != 1 ||
 		aws.ToString(attributes.Attributes[0].Key) != "load_balancing.cross_zone.enabled" ||
-		aws.ToString(attributes.Attributes[0].Value) != "true" {
+		aws.ToString(attributes.Attributes[0].Value) != testTrue {
 		t.Fatalf("cross-zone attribute not enabled: %+v", attributes)
 	}
 }
@@ -341,7 +343,7 @@ func TestSDKEnsureTargetGroupCreatesWithExactContract(t *testing.T) {
 		attrs[aws.ToString(a.Key)] = aws.ToString(a.Value)
 	}
 	if attrs["deregistration_delay.timeout_seconds"] != "0" ||
-		attrs["deregistration_delay.connection_termination.enabled"] != "true" {
+		attrs["deregistration_delay.connection_termination.enabled"] != testTrue {
 		t.Errorf("target group attributes = %v", attrs)
 	}
 }
@@ -655,7 +657,7 @@ func TestSDKEnsureLoadBalancerChecksBeforeSetting(t *testing.T) {
 
 	t.Run("cross-zone already enabled issues no modify", func(t *testing.T) {
 		var modifies int
-		lb, err := newSDKClient(existingLB("true", &modifies)).EnsureLoadBalancer(ctx, testConfig())
+		lb, err := newSDKClient(existingLB(testTrue, &modifies)).EnsureLoadBalancer(ctx, testConfig())
 		if err != nil {
 			t.Fatalf("EnsureLoadBalancer: %v", err)
 		}
@@ -747,7 +749,7 @@ func existingTG(interval int32, attrs map[string]string, calls *callCounts) *moc
 func matchingTGAttributes() map[string]string {
 	return map[string]string{
 		"deregistration_delay.timeout_seconds":                "0",
-		"deregistration_delay.connection_termination.enabled": "true",
+		"deregistration_delay.connection_termination.enabled": testTrue,
 		"stickiness.enabled":                                  "false",
 	}
 }

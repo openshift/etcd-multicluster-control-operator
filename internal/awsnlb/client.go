@@ -61,7 +61,8 @@ func (h Health) AllHealthy() bool {
 // Client is the AWS ELB API surface the control operator needs. The SDK
 // implementation lives in client_sdk.go; tests use FakeClient. All
 // methods are idempotent: an ensure converges existing state, never
-// duplicates it.
+// duplicates it, and spends a write call only on drift — the ELB API
+// account budget is shared and small (#37).
 type Client interface {
 	// EnsureLoadBalancer creates the internal fleet NLB across cfg's
 	// private subnets when absent, enables cross-zone load balancing, and

@@ -53,6 +53,15 @@ func xmlResponse(status int, body string) *http.Response {
 	}
 }
 
+const (
+	// testOperation is the SDK operation the counter tests drive.
+	testOperation = "DescribeTargetHealth"
+	// Throttle error codes as the ELB API returns them.
+	codeThrottling          = "Throttling"
+	codeThrottlingException = "ThrottlingException"
+	codeAccessDenied        = "AccessDenied"
+)
+
 const elbNamespace = "http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"
 
 func errorXML(code string) string {
@@ -60,10 +69,10 @@ func errorXML(code string) string {
 		`<Message>Rate exceeded</Message></Error><RequestId>req-1</RequestId></ErrorResponse>`, elbNamespace, code)
 }
 
-func counterValue(t *testing.T, operation, outcome string) float64 {
+func counterValue(t *testing.T, outcome string) float64 {
 	t.Helper()
 	var m dto.Metric
-	if err := apiCalls.WithLabelValues(operation, outcome).Write(&m); err != nil {
+	if err := apiCalls.WithLabelValues(testOperation, outcome).Write(&m); err != nil {
 		t.Fatalf("reading counter: %v", err)
 	}
 	return m.GetCounter().GetValue()
@@ -76,10 +85,10 @@ func TestCallOutcome(t *testing.T) {
 		want string
 	}{
 		{"no error", nil, outcomeSuccess},
-		{"Throttling", &smithy.GenericAPIError{Code: "Throttling"}, outcomeThrottled},
-		{"ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException"}, outcomeThrottled},
-		{"wrapped throttle", fmt.Errorf("operation error: %w", &smithy.GenericAPIError{Code: "Throttling"}), outcomeThrottled},
-		{"other API error", &smithy.GenericAPIError{Code: "AccessDenied"}, outcomeError},
+		{codeThrottling, &smithy.GenericAPIError{Code: codeThrottling}, outcomeThrottled},
+		{codeThrottlingException, &smithy.GenericAPIError{Code: codeThrottlingException}, outcomeThrottled},
+		{"wrapped throttle", fmt.Errorf("operation error: %w", &smithy.GenericAPIError{Code: codeThrottling}), outcomeThrottled},
+		{"other API error", &smithy.GenericAPIError{Code: codeAccessDenied}, outcomeError},
 		{"transport error", errors.New("connection reset"), outcomeError},
 	}
 	for _, tc := range cases {
@@ -93,7 +102,7 @@ func TestCallOutcome(t *testing.T) {
 
 func TestAPICallsMetricIsRegistered(t *testing.T) {
 	// A vector with no children is not gathered; touch one.
-	apiCalls.WithLabelValues("DescribeTargetHealth", outcomeSuccess).Add(0)
+	apiCalls.WithLabelValues(testOperation, outcomeSuccess).Add(0)
 	families, err := metrics.Registry.Gather()
 	if err != nil {
 		t.Fatalf("gathering controller-runtime registry: %v", err)
@@ -111,13 +120,12 @@ func TestAPICallsMetricIsRegistered(t *testing.T) {
 // SDK operation name, including a throttle that a retry then absorbs.
 func TestCallCounterCountsEveryAttempt(t *testing.T) {
 	ctx := context.Background()
-	const op = "DescribeTargetHealth"
 	const emptyHealth = `<DescribeTargetHealthResponse xmlns="` + elbNamespace + `">` +
 		`<DescribeTargetHealthResult><TargetHealthDescriptions/></DescribeTargetHealthResult>` +
 		`<ResponseMetadata><RequestId>req-2</RequestId></ResponseMetadata></DescribeTargetHealthResponse>`
 
 	stub := &stubHTTP{responses: []*http.Response{
-		xmlResponse(http.StatusBadRequest, errorXML("Throttling")),
+		xmlResponse(http.StatusBadRequest, errorXML(codeThrottling)),
 		xmlResponse(http.StatusOK, emptyHealth),
 	}}
 	client := elbv2.NewFromConfig(aws.Config{
@@ -128,26 +136,25 @@ func TestCallCounterCountsEveryAttempt(t *testing.T) {
 		RetryMaxAttempts: 2,
 	})
 
-	throttled := counterValue(t, op, outcomeThrottled)
-	success := counterValue(t, op, outcomeSuccess)
+	throttled := counterValue(t, outcomeThrottled)
+	success := counterValue(t, outcomeSuccess)
 	if _, err := client.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: aws.String(testTGARN)}); err != nil {
 		t.Fatalf("DescribeTargetHealth: %v", err)
 	}
 	if stub.requests != 2 {
 		t.Fatalf("HTTP attempts = %d, want 2 (throttle, then retry)", stub.requests)
 	}
-	if got := counterValue(t, op, outcomeThrottled) - throttled; got != 1 {
+	if got := counterValue(t, outcomeThrottled) - throttled; got != 1 {
 		t.Errorf("throttled count delta = %v, want 1", got)
 	}
-	if got := counterValue(t, op, outcomeSuccess) - success; got != 1 {
+	if got := counterValue(t, outcomeSuccess) - success; got != 1 {
 		t.Errorf("success count delta = %v, want 1", got)
 	}
 }
 
 func TestCallCounterCountsAPIError(t *testing.T) {
 	ctx := context.Background()
-	const op = "DescribeTargetHealth"
-	stub := &stubHTTP{responses: []*http.Response{xmlResponse(http.StatusForbidden, errorXML("AccessDenied"))}}
+	stub := &stubHTTP{responses: []*http.Response{xmlResponse(http.StatusForbidden, errorXML(codeAccessDenied))}}
 	client := elbv2.NewFromConfig(aws.Config{
 		Region:           testRegion,
 		Credentials:      aws.AnonymousCredentials{},
@@ -156,11 +163,11 @@ func TestCallCounterCountsAPIError(t *testing.T) {
 		RetryMaxAttempts: 1,
 	})
 
-	before := counterValue(t, op, outcomeError)
+	before := counterValue(t, outcomeError)
 	if _, err := client.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: aws.String(testTGARN)}); err == nil {
 		t.Fatal("DescribeTargetHealth must surface AccessDenied")
 	}
-	if got := counterValue(t, op, outcomeError) - before; got != 1 {
+	if got := counterValue(t, outcomeError) - before; got != 1 {
 		t.Errorf("error count delta = %v, want 1", got)
 	}
 }

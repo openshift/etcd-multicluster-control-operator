@@ -59,8 +59,7 @@ func callOutcome(err error) string {
 	if err == nil {
 		return outcomeSuccess
 	}
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		switch apiErr.ErrorCode() {
 		case "Throttling", "ThrottlingException":
 			return outcomeThrottled
