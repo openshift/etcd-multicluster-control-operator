@@ -82,6 +82,10 @@ type DataplaneReconciler struct {
 	// for sts-auth Dataplanes that set no per-plane spec.sts.roleARN
 	// override (#18, ADR-0035).
 	AWSSTSRoleARN string
+
+	// PlaneLimits is the operator's --dataplane-qps/--dataplane-burst, applied
+	// to the clients this reconciler builds to probe its planes (#36).
+	PlaneLimits PlaneLimits
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=dataplanes,verbs=get;list;watch;update;patch
@@ -523,6 +527,7 @@ func (r *DataplaneReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache(r.AWSRegion, r.AWSSTSRoleARN)
+		r.dataplane.limits = r.PlaneLimits
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdclusterv1alpha1.Dataplane{}).

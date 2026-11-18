@@ -86,6 +86,8 @@ func main() {
 	var awsNLBAssumeRoleARN, awsNLBExternalID string
 	var endpointPortRange string
 	var awsNLBMaxPool int
+	var maxConcurrentReconciles, dataplaneBurst int
+	var dataplaneQPS float64
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -143,6 +145,13 @@ func main() {
 	flag.IntVar(&awsNLBMaxPool, "aws-nlb-max-pool", endpointalloc.DefaultMaxPool,
 		"Most NLBs the aws-nlb pool may grow to (1-50). A quorum that finds every port of every pool "+
 			"NLB taken reports EndpointReady=False/PoolExhausted.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
+		"EtcdClusters reconciled at once. Each quorum still reconciles on one worker at a time.")
+	flag.Float64Var(&dataplaneQPS, "dataplane-qps", controller.DefaultPlaneQPS,
+		"Sustained requests per second of each data-plane Kubernetes client, for both the kubeconfig "+
+			"and the STS profile. The client-go default is 5.")
+	flag.IntVar(&dataplaneBurst, "dataplane-burst", controller.DefaultPlaneBurst,
+		"Request burst of each data-plane Kubernetes client. The client-go default is 10.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -170,6 +179,11 @@ func main() {
 	portRange, err := endpointOptions(endpointPortRange, awsNLBMaxPool, awsnlbCfg)
 	if err != nil {
 		setupLog.Error(err, "Invalid endpoint flags")
+		os.Exit(1)
+	}
+	planeLimits, err := throughputOptions(maxConcurrentReconciles, dataplaneQPS, dataplaneBurst)
+	if err != nil {
+		setupLog.Error(err, "Invalid throughput flags")
 		os.Exit(1)
 	}
 	var nlbClient awsnlb.Client
@@ -286,14 +300,16 @@ func main() {
 	}
 
 	if err := (&controller.EtcdClusterReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		AWSNLB:        awsnlbCfg,
-		NLBClient:     nlbClient,
-		PortRange:     portRange,
-		MaxNLBPool:    awsNLBMaxPool,
-		AWSRegion:     awsRegion,
-		AWSSTSRoleARN: awsSTSRoleARN,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		AWSNLB:                  awsnlbCfg,
+		NLBClient:               nlbClient,
+		PortRange:               portRange,
+		MaxNLBPool:              awsNLBMaxPool,
+		MaxConcurrentReconciles: maxConcurrentReconciles,
+		PlaneLimits:             planeLimits,
+		AWSRegion:               awsRegion,
+		AWSSTSRoleARN:           awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
@@ -303,6 +319,7 @@ func main() {
 		Scheme:        mgr.GetScheme(),
 		AWSRegion:     awsRegion,
 		AWSSTSRoleARN: awsSTSRoleARN,
+		PlaneLimits:   planeLimits,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
 		os.Exit(1)
@@ -394,6 +411,24 @@ func endpointOptions(portRange string, maxPool int, nlb *awsnlb.Config) (endpoin
 			rng, rng.Size(), awsnlbListenerQuota)
 	}
 	return rng, nil
+}
+
+// throughputOptions validates the concurrency and data-plane client flags.
+// Zero would silently mean "the default" to controller-runtime (workers) and
+// client-go (QPS and burst), and a negative QPS disables client-go's limiter;
+// the operator refuses both so a typo cannot change the load it puts on the
+// planes.
+func throughputOptions(maxConcurrent int, qps float64, burst int) (controller.PlaneLimits, error) {
+	if maxConcurrent < 1 {
+		return controller.PlaneLimits{}, fmt.Errorf("--max-concurrent-reconciles %d must be at least 1", maxConcurrent)
+	}
+	if qps <= 0 {
+		return controller.PlaneLimits{}, fmt.Errorf("--dataplane-qps %v must be greater than 0", qps)
+	}
+	if burst < 1 {
+		return controller.PlaneLimits{}, fmt.Errorf("--dataplane-burst %d must be at least 1", burst)
+	}
+	return controller.PlaneLimits{QPS: float32(qps), Burst: burst}, nil
 }
 
 func cacheOptions(namespace string) cache.Options {

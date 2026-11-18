@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 )
 
@@ -110,6 +111,42 @@ func TestEndpointOptions(t *testing.T) {
 			}
 			if err != nil || got != c.want {
 				t.Fatalf("endpointOptions = %+v, %v; want %+v", got, err, c.want)
+			}
+		})
+	}
+}
+
+func TestThroughputOptions(t *testing.T) {
+	cases := []struct {
+		name       string
+		concurrent int
+		qps        float64
+		burst      int
+		want       controller.PlaneLimits
+		wantText   string // substring of the error; empty means success
+	}{
+		{name: "the defaults", concurrent: controller.DefaultMaxConcurrentReconciles,
+			qps: controller.DefaultPlaneQPS, burst: controller.DefaultPlaneBurst,
+			want: controller.PlaneLimits{QPS: 50, Burst: 100}},
+		{name: "one worker is the serial baseline", concurrent: 1, qps: 5, burst: 10,
+			want: controller.PlaneLimits{QPS: 5, Burst: 10}},
+		{name: "zero workers", concurrent: 0, qps: 50, burst: 100, wantText: "--max-concurrent-reconciles"},
+		{name: "negative workers", concurrent: -1, qps: 50, burst: 100, wantText: "--max-concurrent-reconciles"},
+		{name: "zero qps would fall back to client-go's 5", concurrent: 8, qps: 0, burst: 100, wantText: "--dataplane-qps"},
+		{name: "negative qps would disable the limiter", concurrent: 8, qps: -1, burst: 100, wantText: "--dataplane-qps"},
+		{name: "zero burst", concurrent: 8, qps: 50, burst: 0, wantText: "--dataplane-burst"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := throughputOptions(c.concurrent, c.qps, c.burst)
+			if c.wantText != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantText) {
+					t.Fatalf("throughputOptions = %v, want an error containing %q", err, c.wantText)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("throughputOptions = %+v, %v; want %+v", got, err, c.want)
 			}
 		})
 	}

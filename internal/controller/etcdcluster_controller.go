@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
@@ -66,6 +67,10 @@ const (
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
+
+	// DefaultMaxConcurrentReconciles is the default of
+	// --max-concurrent-reconciles: EtcdClusters reconciled at once (#36).
+	DefaultMaxConcurrentReconciles = 8
 )
 
 // EtcdClusterReconciler reconciles an EtcdCluster object on the management
@@ -112,6 +117,20 @@ type EtcdClusterReconciler struct {
 	// NLBClient is the AWS ELB API used by the aws-nlb provider. Nil when
 	// AWSNLB is unset; tests inject a fake.
 	NLBClient awsnlb.Client
+
+	// MaxConcurrentReconciles is the operator's --max-concurrent-reconciles:
+	// how many EtcdClusters reconcile at once (#36). controller-runtime never
+	// reconciles one key on two workers, so the state shared BETWEEN quorums is
+	// what concurrency exposes: dataplane (dataplaneCache.mu), measurements
+	// (measurementCache.mu), drift (driftTracker.mu), the aws-nlb pool
+	// (nlbPool.mu and slotMu) and the Recorder (thread-safe). Zero keeps
+	// controller-runtime's default of one worker.
+	MaxConcurrentReconciles int
+
+	// PlaneLimits is the operator's --dataplane-qps/--dataplane-burst: the
+	// client-side rate limit of every data-plane client. Zero keeps the
+	// client-go defaults.
+	PlaneLimits PlaneLimits
 
 	// PortRange is the operator's --endpoint-port-range: every quorum's
 	// client port is assigned from it, for both providers (#36). Zero uses
@@ -802,6 +821,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache(r.AWSRegion, r.AWSSTSRoleARN)
+		r.dataplane.limits = r.PlaneLimits
 	}
 	if r.measurements == nil {
 		r.measurements = newMeasurementCache()
@@ -815,5 +835,11 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdclusterv1alpha1.EtcdCluster{}).
 		Named("etcdcluster").
+		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// controllerOptions carries --max-concurrent-reconciles to the controller.
+func (r *EtcdClusterReconciler) controllerOptions() crcontroller.Options {
+	return crcontroller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}
 }
