@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +173,61 @@ func TestGateSatisfied(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if ok := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.expected); ok != tt.wantOK {
 				t.Errorf("gateSatisfied() ok = %v, want %v", ok, tt.wantOK)
+			}
+		})
+	}
+}
+
+// TestGateUnmet pins the reason each unmet observation reports: the step
+// machine surfaces it in the Updating condition while it waits, and
+// gateSatisfied is exactly "no reason".
+func TestGateUnmet(t *testing.T) {
+	const (
+		target = "img-new"
+		ep     = "https://10.0.0.1:30001"
+	)
+	raft := &etcdserverpb.Member{ID: 1, Name: "q-dp1", ClientURLs: []string{ep}}
+	baseline := []uint64{1, 2, 3}
+	ready := metav1.ConditionTrue
+
+	tests := []struct {
+		name   string
+		member *memberv1alpha1.Member
+		raft   *etcdserverpb.Member
+		snap   *healthSnapshot
+		ids    []uint64
+		want   string // substring of the reason; "" means satisfied
+	}{
+		{"no Member", nil, raft, gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "Member is not readable"},
+		{"not on the target image", gatedMember("img-old", ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "reports image img-old, not img-new"},
+		{"pod not ready", gatedMember(target, metav1.ConditionFalse), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "pod is not ready"},
+		{"no raft entry", gatedMember(target, ready), nil,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "not in the raft member list"},
+		{"learner", gatedMember(target, ready), &etcdserverpb.Member{ID: 9, IsLearner: true},
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "still a learner"},
+		{"quorum unhealthy", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, false), baseline, "quorum is not healthy"},
+		{"member set changed", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), []uint64{1, 2, 3, 4}, "member set changed"},
+		{"version disagrees", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: updEtcdDrift}, true), baseline, "reports etcd " + updEtcdDrift},
+		{"satisfied", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := gateUnmet(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion)
+			if tt.want == "" {
+				if got != "" {
+					t.Fatalf("gateUnmet() = %q, want satisfied", got)
+				}
+			} else if !strings.Contains(got, tt.want) {
+				t.Fatalf("gateUnmet() = %q, want it to contain %q", got, tt.want)
+			}
+			if sat := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion); sat != (got == "") {
+				t.Fatalf("gateSatisfied() = %v disagrees with gateUnmet() = %q", sat, got)
 			}
 		})
 	}
@@ -896,6 +952,53 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 			By("member 2 is rolled back to the applied image")
 			Expect(memberAt(2).Spec.Image).To(Equal(oldImage))
+		})
+	})
+
+	Context("gateObserve (#43)", func() {
+		observe := func(i int, probe *gateProbe) (bool, string) {
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			for _, p := range ps {
+				if p.Member == member(i) {
+					return r.gateObserve(ctx, q, probe, remote["eqo-"+plane(i)], p, memberIDsOf(probe.members), newImage)
+				}
+			}
+			Fail("no placement for member")
+			return false, ""
+		}
+
+		It("makes one observation and says why the gate is unmet, without waiting", func() {
+			newPlane(1, nil, liveMember(1, newImage, false)) // on the target, pod not ready
+			persistApplied(oldImage, oldDelivered)
+
+			// A blocking gate would sleep to its (hour-long) deadline.
+			r.updateGateTimeout, r.updateGateInterval = time.Hour, time.Hour
+			started := time.Now()
+			ok, why := observe(1, healthyProbe(3))
+			Expect(ok).To(BeFalse())
+			Expect(why).To(ContainSubstring("pod is not ready"))
+			Expect(time.Since(started)).To(BeNumerically("<", 5*time.Second))
+		})
+
+		It("is satisfied by a ready member on the target image in a healthy quorum", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			ok, why := observe(1, healthyProbe(3))
+			Expect(ok).To(BeTrue(), why)
+			Expect(why).To(BeEmpty())
+		})
+
+		It("reports an unreadable quorum as unmet, not as an error", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			probe := healthyProbe(3)
+			probe.statuses = map[string]*clientv3.StatusResponse{} // no endpoint answers
+			ok, why := observe(1, probe)
+			Expect(ok).To(BeFalse())
+			Expect(why).To(ContainSubstring("quorum is not healthy"))
 		})
 	})
 

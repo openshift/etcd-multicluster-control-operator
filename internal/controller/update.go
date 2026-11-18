@@ -1448,7 +1448,29 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 }
 
 // gateMember waits until the rolled member is back and the quorum is
-// healthy again. The gate reads only observed state: the member's status
+// healthy again: gateObserve, polled until it holds or the gate's budget is
+// spent. The replacement engine's gates block this way; the in-place step
+// machine observes once per pass instead (rollInPlaceStep, ADR-0044).
+func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement,
+	baseline []uint64, targetImage string) error {
+
+	timeout, interval := r.gateCadence()
+	deadline := time.Now().Add(timeout)
+	why := "no observation was made"
+	for time.Now().Before(deadline) {
+		var ok bool
+		if ok, why = r.gateObserve(ctx, q, cli, remote, p, baseline, targetImage); ok {
+			return nil
+		}
+		time.Sleep(interval)
+	}
+	return fmt.Errorf("member %s did not become healthy on %s within %s: %s", p.Member, targetImage, timeout, why)
+}
+
+// gateObserve is ONE observation of the member gate: it reads the member
+// and the quorum once and reports whether the gate holds and, when it does
+// not, why. The gate reads only observed state: the member's status
 // reports the target image with a ready pod, its raft entry is a voting
 // member, the quorum is healthy with a leader and an unchanged member
 // set, and the member reports the measured operand version of the image
@@ -1457,14 +1479,12 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 // gate silently. baseline is also the membership the gate asserts: its
 // length is the member count the snapshot expects, so a successor's gate
 // passes the overlap membership (the settled members plus the successor,
-// #42) where an in-place gate passes the pre-roll set unchanged.
-func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+// #42) where an in-place gate passes the pre-roll set unchanged. A read
+// that fails is an unmet gate, never an error: the caller waits and looks
+// again.
+func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
-	baseline []uint64, targetImage string) error {
-
-	member := p.Member
-	timeout, interval := r.gateCadence()
-	deadline := time.Now().Add(timeout)
+	baseline []uint64, targetImage string) (bool, string) {
 
 	// The expected operand version is the measured version of the image
 	// the member is gated on: status.measuredImage for spec.image — the
@@ -1479,59 +1499,70 @@ func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1
 		expectedVersion, _ = r.measuredEtcdVersionOf(targetImage)
 	}
 
-	for time.Now().Before(deadline) {
-		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
-			time.Sleep(interval)
-			continue
-		}
-
-		cctx, cancel := etcdCallCtx(ctx)
-		ml, err := cli.MemberList(cctx)
-		cancel()
-		if err != nil {
-			time.Sleep(interval)
-			continue
-		}
-		ids := memberIDsOf(ml.Members)
-		snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
-		if err != nil {
-			time.Sleep(interval)
-			continue
-		}
-
-		if !gateSatisfied(&qm, memberByName(ml.Members, member), snap, ids, baseline, targetImage, expectedVersion) {
-			time.Sleep(interval)
-			continue
-		}
-		return nil
+	var qm memberv1alpha1.Member
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		return false, fmt.Sprintf("the Member is not readable: %v", err)
 	}
-	return fmt.Errorf("member %s did not become healthy on %s within %s", member, targetImage, timeout)
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
+	}
+	snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
+	if err != nil {
+		return false, fmt.Sprintf("the quorum is not probeable: %v", err)
+	}
+	why := gateUnmet(&qm, memberByName(ml.Members, p.Member), snap, memberIDsOf(ml.Members), baseline,
+		targetImage, expectedVersion)
+	return why == "", why
 }
 
-// gateSatisfied evaluates one observation of the member gate, in order:
-// the member's status reports the target image with a ready pod; its
-// raft entry exists and is a voting member; the quorum is healthy with
-// a leader and an unchanged member set; and the member reports the
-// expected operand version — the measured version of the image it was
-// rolled onto. An empty expectedVersion (the rollback path, whose target
-// is not spec.image and whose measurement may have aged out) skips the
-// version assertion.
+// gateSatisfied evaluates one observation of the member gate: true when
+// gateUnmet has nothing to report.
 func gateSatisfied(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
 	ids, baseline []uint64, targetImage, expectedVersion string) bool {
-	if qm == nil || qm.Status.Image != targetImage || memberReady(qm) != metav1.ConditionTrue {
-		return false
-	}
-	if raft == nil || raft.IsLearner {
-		return false
-	}
-	if !snap.Healthy || !snap.HasLeader || !idsEqual(ids, baseline) {
-		return false
+	return gateUnmet(qm, raft, snap, ids, baseline, targetImage, expectedVersion) == ""
+}
+
+// gateUnmet evaluates one observation of the member gate and returns the
+// first condition that does not hold, "" when all do, in order: the
+// member's status reports the target image with a ready pod; its raft
+// entry exists and is a voting member; the quorum is healthy with a leader
+// and an unchanged member set; and the member reports the expected operand
+// version — the measured version of the image it was rolled onto. An empty
+// expectedVersion (the rollback path, whose target is not spec.image and
+// whose measurement may have aged out) skips the version assertion.
+func gateUnmet(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
+	ids, baseline []uint64, targetImage, expectedVersion string) string {
+
+	switch {
+	case qm == nil:
+		return "the Member is not readable"
+	case qm.Status.Image != targetImage:
+		return fmt.Sprintf("the Member reports image %s, not %s", qm.Status.Image, targetImage)
+	case memberReady(qm) != metav1.ConditionTrue:
+		return "the member's pod is not ready"
+	case raft == nil:
+		return "the member is not in the raft member list"
+	case raft.IsLearner:
+		return "the member is still a learner"
+	case !snap.Healthy || !snap.HasLeader:
+		return "the quorum is not healthy with a leader"
+	case !idsEqual(ids, baseline):
+		return "the member set changed"
 	}
 	if expectedVersion == "" {
-		return true
+		return ""
 	}
-	return snap.versionOfMember(raft) == expectedVersion
+	got := snap.versionOfMember(raft)
+	if got == "" {
+		got = "no version"
+	}
+	if got != expectedVersion {
+		return fmt.Sprintf("the member reports etcd %s, not the measured %s", got, expectedVersion)
+	}
+	return ""
 }
 
 func memberIDs(ctx context.Context, cli quorumProbe) ([]uint64, error) {
