@@ -216,7 +216,7 @@ func (r *EtcdClusterReconciler) rememberDataplanes(ctx context.Context, q *etcdc
 		return nil
 	}
 	q.Status.KnownDataplanes = known
-	return r.Status().Update(ctx, q)
+	return r.persistStatus(ctx, q)
 }
 
 // rememberMembers persists where each member is placed (name, data
@@ -256,7 +256,7 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 		return nil
 	}
 	q.Status.KnownMembers = known
-	return r.Status().Update(ctx, q)
+	return r.persistStatus(ctx, q)
 }
 
 // knownMemberByPeerURLs attributes a (possibly unstarted) etcd member to

@@ -82,6 +82,9 @@ type EtcdClusterReconciler struct {
 	// the membership generation guard must not compare a stale snapshot
 	// against an equally stale cache (ADR-0019).
 	APIReader client.Reader
+	// bases holds each in-flight pass's last-seen server status, the base
+	// persistStatus merges a conflicted write against.
+	bases     statusBases
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
@@ -202,9 +205,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	log := logf.FromContext(ctx).WithValues("etcdcluster", req.NamespacedName)
 
 	var quorum etcdclusterv1alpha1.EtcdCluster
-	if err := r.Get(ctx, req.NamespacedName, &quorum); err != nil {
+	if err := r.readQuorum(ctx, req.NamespacedName, &quorum); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	defer r.bases.forget(&quorum)
 
 	// Deletion: projected Members and copied Secrets live on the
 	// data planes and need explicit cleanup (M6); local PKI is ownerRef'd
@@ -775,26 +779,47 @@ func setCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv
 // persistStatus writes q.Status to the API server, retrying on conflict
 // against a fresh copy so a concurrent write (another status update, a
 // spec patch by the Dataplane controller, the informer racing ahead)
-// cannot discard it. q is left holding the server's latest version.
+// cannot discard it. The retry is a three-way merge (mergeStatus) against
+// the status this pass last saw on the server: it re-applies only what
+// the pass changed, so a pass that started from a stale copy never rolls
+// back what another pass wrote since (#36 CP-B). q is left holding the
+// server's latest version, which becomes the next write's base.
 func (r *EtcdClusterReconciler) persistStatus(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	want := q.Status.DeepCopy()
+	base := r.bases.base(q)
 	first := true
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if !first {
 			var live etcdclusterv1alpha1.EtcdCluster
 			if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 				return err
 			}
-			if equality.Semantic.DeepEqual(live.Status, *want) {
+			merged := mergeStatus(base, want, &live.Status)
+			if equality.Semantic.DeepEqual(live.Status, merged) {
 				*q = live
 				return nil // the server already holds exactly this status
 			}
-			live.Status = *want.DeepCopy()
+			live.Status = merged
 			*q = live
 		}
 		first = false
 		return r.Status().Update(ctx, q)
 	})
+	if err == nil && base != nil {
+		r.bases.remember(q)
+	}
+	return err
+}
+
+// readQuorum reads the EtcdCluster a pass works from and remembers its
+// status as the base a conflicted status write merges against
+// (statusBases). The caller ends the pass with r.bases.forget(q).
+func (r *EtcdClusterReconciler) readQuorum(ctx context.Context, key client.ObjectKey, q *etcdclusterv1alpha1.EtcdCluster) error {
+	if err := r.Get(ctx, key, q); err != nil {
+		return err
+	}
+	r.bases.remember(q)
+	return nil
 }
 
 // freshReader returns the uncached API reader when the manager provided
