@@ -21,19 +21,32 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
 var _ = Describe("Endpoint reporting", func() {
 	DescribeTable("endpointURL",
-		func(ep etcdclusterv1alpha1.EndpointSpec, want string) {
-			Expect(endpointURL(ep)).To(Equal(want))
+		func(host string, port int32, want string) {
+			Expect(endpointURL(host, port)).To(Equal(want))
 		},
-		Entry("defaults the port to 2379",
-			etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost}, "https://cluster1-vip.quorum.local:2379"),
-		Entry("keeps an explicit port",
-			etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379}, "https://10.0.0.5:22379"),
+		Entry("renders a DNS host with the assigned port", fixtureVIPHost, int32(2379), "https://cluster1-vip.quorum.local:2379"),
+		Entry("renders an IP host with the assigned port", fixtureEndpointIP, int32(22379), "https://10.0.0.5:22379"),
+		Entry("brackets an IPv6 host", "fd00::5", int32(2380), "https://[fd00::5]:2380"),
+	)
+
+	DescribeTable("splitEndpoint",
+		func(url, wantHost string, wantPort int32, wantOK bool) {
+			host, port, ok := splitEndpoint(url)
+			Expect(ok).To(Equal(wantOK))
+			Expect(host).To(Equal(wantHost))
+			Expect(port).To(Equal(wantPort))
+		},
+		Entry("a DNS URL", "https://eqo-vip-1.elb.us-east-1.amazonaws.com:2381", "eqo-vip-1.elb.us-east-1.amazonaws.com", int32(2381), true),
+		Entry("an IP URL", "https://10.0.0.5:22379", "10.0.0.5", int32(22379), true),
+		Entry("an IPv6 URL round-trips endpointURL", endpointURL("fd00::5", 2380), "fd00::5", int32(2380), true),
+		Entry("an empty endpoint", "", "", int32(0), false),
+		Entry("a URL without a port", "https://cluster1-vip.quorum.local", "", int32(0), false),
+		Entry("a non-numeric port", "https://host:abc", "", int32(0), false),
+		Entry("port zero", "https://host:0", "", int32(0), false),
 	)
 
 	DescribeTable("urlSANs",

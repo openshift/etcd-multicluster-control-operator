@@ -114,7 +114,6 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB,
-					Port:     2379,
 				},
 			},
 		}

@@ -21,12 +21,13 @@ import (
 	"errors"
 )
 
-// Errors reported by Client implementations. Reconcile turns
-// ErrListenerConflict into an endpoint PortConflict condition: two
-// quorums may not share one listener.
+// Errors reported by Client implementations. The reconciler reports
+// ErrListenerConflict as a ProviderError: the operator picks every port from
+// the pool snapshot, so a port that already forwards elsewhere means the
+// snapshot and AWS disagree.
 var (
 	// ErrLoadBalancerNotEmpty means DeleteLoadBalancerIfEmpty refused to
-	// delete the fleet NLB because a listener still fronts a quorum.
+	// delete a pool NLB because a listener still fronts a quorum.
 	ErrLoadBalancerNotEmpty = errors.New("load balancer still has listeners")
 	// ErrListenerConflict means the port already forwards to a different
 	// target group.
@@ -36,7 +37,7 @@ var (
 	ErrTargetGroupInUse = errors.New("target group is still in use")
 )
 
-// LoadBalancer identifies the fleet NLB.
+// LoadBalancer identifies one pool NLB.
 type LoadBalancer struct {
 	// ARN is the load balancer's ARN.
 	ARN string
@@ -64,10 +65,17 @@ func (h Health) AllHealthy() bool {
 // duplicates it, and spends a write call only on drift — the ELB API
 // account budget is shared and small (#37).
 type Client interface {
-	// EnsureLoadBalancer creates the internal fleet NLB across cfg's
-	// private subnets when absent, enables cross-zone load balancing, and
-	// returns its ARN and DNS name.
-	EnsureLoadBalancer(ctx context.Context, cfg Config) (LoadBalancer, error)
+	// DescribePool lists the fleet's pool NLBs (names <cfg.LoadBalancerName>-<n>)
+	// with their listeners and each listener's quorum tag. It pages
+	// DescribeLoadBalancers without naming the members (a by-name list errors
+	// when any one is absent), rejects a member in a VPC other than cfg.VPCID,
+	// and reads listener tags 20 ARNs per call.
+	DescribePool(ctx context.Context, cfg Config) (Pool, error)
+
+	// EnsureLoadBalancerAt creates pool member <index> as an internal NLB
+	// across cfg's private subnets when absent, enables cross-zone load
+	// balancing, and returns its ARN and DNS name.
+	EnsureLoadBalancerAt(ctx context.Context, cfg Config, index int) (LoadBalancer, error)
 
 	// EnsureTargetGroup converges the quorum's TCP/IP target group
 	// (health-check port traffic-port, 5s interval, 2/2 thresholds,
@@ -75,20 +83,23 @@ type Client interface {
 	EnsureTargetGroup(ctx context.Context, cfg Config, quorum string, port int32) (string, error)
 
 	// EnsureListener attaches one TCP listener on the quorum's port to the
-	// target group. A listener already on that port must forward to the
-	// same target group or ErrListenerConflict is returned.
-	EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) error
+	// target group and returns its ARN, which the pool snapshot records so a
+	// later delete needs no rebuild. A listener already on that port must
+	// forward to the same target group or ErrListenerConflict is returned.
+	EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error)
 
-	// DeleteQuorum deletes the quorum's listeners (found by the
-	// etcdcluster tag on the fleet NLB named by cfg) and its target group,
-	// retrying while AWS still reports the target group in use.
-	DeleteQuorum(ctx context.Context, cfg Config, quorum string) error
+	// DeleteListener deletes one listener; a listener already gone is success.
+	DeleteListener(ctx context.Context, listenerARN string) error
+
+	// DeleteTargetGroup deletes the quorum's target group, retrying while AWS
+	// still reports it in use; an absent group is success.
+	DeleteTargetGroup(ctx context.Context, quorum string) error
+
+	// DeleteLoadBalancerIfEmpty deletes pool member <index> only when it has
+	// no listeners (ErrLoadBalancerNotEmpty otherwise), so a teardown cannot
+	// silently break another quorum's consumers.
+	DeleteLoadBalancerIfEmpty(ctx context.Context, cfg Config, index int) error
 
 	// TargetHealth summarises the registered targets' health.
 	TargetHealth(ctx context.Context, targetGroupARN string) (Health, error)
-
-	// DeleteLoadBalancerIfEmpty deletes the fleet NLB only when it has no
-	// listeners, so a teardown cannot silently break another quorum's
-	// consumers.
-	DeleteLoadBalancerIfEmpty(ctx context.Context, cfg Config) error
 }

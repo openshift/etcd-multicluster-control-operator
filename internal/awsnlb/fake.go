@@ -19,8 +19,14 @@ package awsnlb
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 )
+
+// defaultFakeListenerQuota is the AWS listener quota of one NLB, which the
+// fake enforces so a test proves the allocator never overfills an NLB.
+const defaultFakeListenerQuota = 50
 
 // FakeListener is one listener in the FakeClient.
 type FakeListener struct {
@@ -30,20 +36,32 @@ type FakeListener struct {
 	Quorum         string
 }
 
-// FakeClient is an in-memory Client for tests. It mirrors the SDK
+// FakeLB is one pool NLB in the FakeClient.
+type FakeLB struct {
+	Index   int
+	Name    string
+	ARN     string
+	DNSName string
+	// Listeners maps listener port to listener.
+	Listeners map[int32]FakeListener
+}
+
+// FakeClient is an in-memory multi-NLB Client for tests. It mirrors the SDK
 // implementation's idempotency rules and records every call in Calls.
 type FakeClient struct {
 	mu sync.Mutex
 
-	// LB is the fleet NLB, nil until EnsureLoadBalancer created it.
-	LB *LoadBalancer
+	// LBs maps pool index to the NLB, absent until EnsureLoadBalancerAt
+	// created it.
+	LBs map[int]*FakeLB
 	// TargetGroups maps target-group name to ARN.
 	TargetGroups map[string]string
-	// Listeners maps listener port to listener.
-	Listeners map[int32]FakeListener
 	// HealthByTG is the health TargetHealth reports per target-group ARN;
 	// unknown groups report zero targets.
 	HealthByTG map[string]Health
+	// MaxListeners is the listener quota per NLB; zero means the AWS limit
+	// of 50. A create beyond it fails like the real API would.
+	MaxListeners int
 	// Calls records method invocations in order.
 	Calls []string
 }
@@ -51,8 +69,8 @@ type FakeClient struct {
 // NewFakeClient returns an empty FakeClient.
 func NewFakeClient() *FakeClient {
 	return &FakeClient{
+		LBs:          map[int]*FakeLB{},
 		TargetGroups: map[string]string{},
-		Listeners:    map[int32]FakeListener{},
 		HealthByTG:   map[string]Health{},
 	}
 }
@@ -65,18 +83,50 @@ func (f *FakeClient) record(call string) {
 	f.Calls = append(f.Calls, call)
 }
 
-// EnsureLoadBalancer implements Client.
-func (f *FakeClient) EnsureLoadBalancer(_ context.Context, cfg Config) (LoadBalancer, error) {
+func (f *FakeClient) quota() int {
+	if f.MaxListeners > 0 {
+		return f.MaxListeners
+	}
+	return defaultFakeListenerQuota
+}
+
+// DescribePool implements Client.
+func (f *FakeClient) DescribePool(_ context.Context, _ Config) (Pool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("EnsureLoadBalancer")
-	if f.LB == nil {
-		f.LB = &LoadBalancer{
-			ARN:     fakeARN("loadbalancer/app", cfg.LoadBalancerName),
-			DNSName: cfg.LoadBalancerName + "-0123456789abcdef.elb.us-east-1.amazonaws.com",
+	f.record("DescribePool")
+	var pool Pool
+	for _, lb := range f.LBs {
+		p := PoolLB{Index: lb.Index, Name: lb.Name, ARN: lb.ARN, DNSName: lb.DNSName}
+		for _, l := range lb.Listeners {
+			p.Listeners = append(p.Listeners, PoolListener{
+				ARN: l.ARN, Port: l.Port, Quorum: l.Quorum, TargetGroupARN: l.TargetGroupARN,
+			})
 		}
+		slices.SortFunc(p.Listeners, func(a, b PoolListener) int { return int(a.Port - b.Port) })
+		pool.AddLB(p)
 	}
-	return *f.LB, nil
+	return pool, nil
+}
+
+// EnsureLoadBalancerAt implements Client.
+func (f *FakeClient) EnsureLoadBalancerAt(_ context.Context, cfg Config, index int) (LoadBalancer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(fmt.Sprintf("EnsureLoadBalancerAt/%d", index))
+	lb, ok := f.LBs[index]
+	if !ok {
+		name := PoolName(cfg.LoadBalancerName, index)
+		lb = &FakeLB{
+			Index:     index,
+			Name:      name,
+			ARN:       fakeARN("loadbalancer/net", name),
+			DNSName:   name + "-0123456789abcdef.elb.us-east-1.amazonaws.com",
+			Listeners: map[int32]FakeListener{},
+		}
+		f.LBs[index] = lb
+	}
+	return LoadBalancer{ARN: lb.ARN, DNSName: lb.DNSName}, nil
 }
 
 // EnsureTargetGroup implements Client.
@@ -94,44 +144,63 @@ func (f *FakeClient) EnsureTargetGroup(_ context.Context, _ Config, quorum strin
 }
 
 // EnsureListener implements Client.
-func (f *FakeClient) EnsureListener(_ context.Context, _ Config, _ string, quorum string, port int32, targetGroupARN string) error {
+func (f *FakeClient) EnsureListener(_ context.Context, _ Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record(fmt.Sprintf("EnsureListener/%s/%d", quorum, port))
-	if existing, ok := f.Listeners[port]; ok {
-		if existing.TargetGroupARN != targetGroupARN {
-			return ErrListenerConflict
-		}
-		return nil
+	lb := f.lbByARN(lbARN)
+	if lb == nil {
+		return "", fmt.Errorf("fake: no load balancer %s", lbARN)
 	}
-	f.Listeners[port] = FakeListener{
-		ARN:            fakeARN("listener/app", fmt.Sprintf("%s-%d", quorum, port)),
+	if existing, ok := lb.Listeners[port]; ok {
+		if existing.TargetGroupARN != targetGroupARN {
+			return "", ErrListenerConflict
+		}
+		return existing.ARN, nil
+	}
+	if len(lb.Listeners) >= f.quota() {
+		return "", fmt.Errorf("fake: TooManyListeners on %s (quota %d)", lb.Name, f.quota())
+	}
+	l := FakeListener{
+		ARN:            fakeARN("listener/net", fmt.Sprintf("%s/%s-%d", lb.Name, quorum, port)),
 		Port:           port,
 		TargetGroupARN: targetGroupARN,
 		Quorum:         quorum,
 	}
+	lb.Listeners[port] = l
+	return l.ARN, nil
+}
+
+// DeleteListener implements Client.
+func (f *FakeClient) DeleteListener(_ context.Context, listenerARN string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("DeleteListener/" + listenerARN)
+	for _, lb := range f.LBs {
+		for port, l := range lb.Listeners {
+			if l.ARN == listenerARN {
+				delete(lb.Listeners, port)
+			}
+		}
+	}
 	return nil
 }
 
-// DeleteQuorum implements Client.
-func (f *FakeClient) DeleteQuorum(_ context.Context, _ Config, quorum string) error {
+// DeleteTargetGroup implements Client.
+func (f *FakeClient) DeleteTargetGroup(_ context.Context, quorum string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("DeleteQuorum/" + quorum)
-
-	for port, l := range f.Listeners {
-		if l.Quorum == quorum {
-			delete(f.Listeners, port)
-		}
-	}
+	f.record("DeleteTargetGroup/" + quorum)
 	name := TargetGroupName(quorum)
 	arn, ok := f.TargetGroups[name]
 	if !ok {
 		return nil
 	}
-	for _, l := range f.Listeners {
-		if l.TargetGroupARN == arn {
-			return ErrTargetGroupInUse
+	for _, lb := range f.LBs {
+		for _, l := range lb.Listeners {
+			if l.TargetGroupARN == arn {
+				return ErrTargetGroupInUse
+			}
 		}
 	}
 	delete(f.TargetGroups, name)
@@ -148,16 +217,114 @@ func (f *FakeClient) TargetHealth(_ context.Context, targetGroupARN string) (Hea
 }
 
 // DeleteLoadBalancerIfEmpty implements Client.
-func (f *FakeClient) DeleteLoadBalancerIfEmpty(_ context.Context, _ Config) error {
+func (f *FakeClient) DeleteLoadBalancerIfEmpty(_ context.Context, _ Config, index int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("DeleteLoadBalancerIfEmpty")
-	if f.LB == nil {
+	f.record(fmt.Sprintf("DeleteLoadBalancerIfEmpty/%d", index))
+	lb, ok := f.LBs[index]
+	if !ok {
 		return nil
 	}
-	if len(f.Listeners) > 0 {
+	if len(lb.Listeners) > 0 {
 		return ErrLoadBalancerNotEmpty
 	}
-	f.LB = nil
+	delete(f.LBs, index)
 	return nil
+}
+
+func (f *FakeClient) lbByARN(arn string) *FakeLB {
+	for _, lb := range f.LBs {
+		if lb.ARN == arn {
+			return lb
+		}
+	}
+	return nil
+}
+
+// LBIndexes returns the indexes of the existing NLBs, ascending.
+func (f *FakeClient) LBIndexes() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]int, 0, len(f.LBs))
+	for i := range f.LBs {
+		out = append(out, i)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ListenerPorts returns the ports with a listener on NLB index, ascending.
+func (f *FakeClient) ListenerPorts(index int) []int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lb, ok := f.LBs[index]
+	if !ok {
+		return nil
+	}
+	out := make([]int32, 0, len(lb.Listeners))
+	for p := range lb.Listeners {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ListenerOf returns the NLB index and listener tagged for quorum.
+func (f *FakeClient) ListenerOf(quorum string) (int, FakeListener, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, lb := range f.LBs {
+		for _, l := range lb.Listeners {
+			if l.Quorum == quorum {
+				return lb.Index, l, true
+			}
+		}
+	}
+	return 0, FakeListener{}, false
+}
+
+// DNSName returns the DNS name of NLB index, empty when it does not exist.
+func (f *FakeClient) DNSName(index int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if lb, ok := f.LBs[index]; ok {
+		return lb.DNSName
+	}
+	return ""
+}
+
+// CallLog returns a copy of the recorded calls.
+func (f *FakeClient) CallLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.Calls)
+}
+
+// ResetCalls clears the call log.
+func (f *FakeClient) ResetCalls() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = nil
+}
+
+// CallsWithPrefix counts recorded calls whose name starts with prefix.
+func (f *FakeClient) CallsWithPrefix(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.Calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// SetHealth sets the health TargetHealth reports for quorum's target group.
+func (f *FakeClient) SetHealth(quorum string, h Health) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if arn, ok := f.TargetGroups[TargetGroupName(quorum)]; ok {
+		f.HealthByTG[arn] = h
+	}
 }

@@ -499,7 +499,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 				// pure image respin classifies in place until C3 keys
 				// classification on the measured line.
 				Members: 3, Image: newImage, DeliveredVersion: oldDelivered,
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local", Port: 22379},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local"},
 			},
 		}
 	})

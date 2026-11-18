@@ -189,7 +189,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 	// apiserver returns a created object with an empty status, which
 	// would otherwise wipe it.
 	persist := func() {
-		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local", Port: 22379}
+		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local"}
 		target := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Target...)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
 		q.Status.Placement.Target = target

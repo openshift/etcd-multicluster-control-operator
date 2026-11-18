@@ -106,7 +106,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault, UID: types.UID(name + "-uid")},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members: members, Image: fixtureImage, DeliveredVersion: fixtureDeliveredVersion,
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: name + "-vip.quorum.local", Port: 22379},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: name + "-vip.quorum.local"},
 			},
 		}
 	}

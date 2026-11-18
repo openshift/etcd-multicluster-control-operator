@@ -48,8 +48,32 @@ var apiCalls = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "ELB API attempts made by the aws-nlb provider, by operation and outcome (success, throttled, error).",
 }, []string{"operation", "outcome"})
 
+// poolListeners and poolSize are the pool-utilization surface (#36): listener
+// count per pool NLB against the per-NLB slot count, and the number of NLBs.
+var (
+	poolListeners = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "etcd_multicluster_aws_nlb_listeners",
+		Help: "Listeners on each NLB of the aws-nlb pool.",
+	}, []string{"load_balancer"})
+	poolSize = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "etcd_multicluster_aws_nlb_pool_size",
+		Help: "NLBs in the aws-nlb pool.",
+	})
+)
+
 func init() {
-	metrics.Registry.MustRegister(apiCalls)
+	metrics.Registry.MustRegister(apiCalls, poolListeners, poolSize)
+}
+
+// ObservePool publishes the pool snapshot to the utilization gauges. The
+// listener gauge is rebuilt whole, so an NLB that left the pool does not
+// linger at its last count.
+func ObservePool(p Pool) {
+	poolListeners.Reset()
+	for _, lb := range p.LBs {
+		poolListeners.WithLabelValues(lb.Name).Set(float64(len(lb.Listeners)))
+	}
+	poolSize.Set(float64(len(p.LBs)))
 }
 
 // callOutcome classifies the result of one ELB API attempt. Throttled is the

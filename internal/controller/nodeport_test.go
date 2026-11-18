@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,10 +28,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -99,78 +102,176 @@ var _ = Describe("member read-back ports", func() {
 	})
 })
 
-var _ = Describe("Endpoint port uniqueness", func() {
+var _ = Describe("External endpoint allocation", func() {
 	ctx := context.Background()
 
-	newQuorum := func(name, host string, port int32) *etcdclusterv1alpha1.EtcdCluster {
-		return &etcdclusterv1alpha1.EtcdCluster{
+	// A loopback host: the endpoint step's TCP probe is refused at once.
+	const vipHost = "127.0.0.1"
+
+	create := func(name, host string) *etcdclusterv1alpha1.EtcdCluster {
+		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members:          1,
 				Image:            fixtureImage,
 				DeliveredVersion: fixtureDeliveredVersion,
-				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: host, Port: port},
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: host},
 			},
 		}
-	}
-	create := func(name, host string, port int32) *etcdclusterv1alpha1.EtcdCluster {
-		q := newQuorum(name, host, port)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
-		DeferCleanup(func() {
-			var live etcdclusterv1alpha1.EtcdCluster
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live); err == nil {
-				live.Finalizers = nil
-				_ = k8sClient.Update(ctx, &live)
-				_ = k8sClient.Delete(ctx, &live)
-			}
-		})
+		DeferCleanup(func() { remove(ctx, q) })
 		return q
 	}
-	reconcileQuorum := func(q *etcdclusterv1alpha1.EtcdCluster) {
-		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+	newReconciler := func() *EtcdClusterReconciler {
+		return &EtcdClusterReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: record.NewFakeRecorder(100),
+			// Three ports on the host: a fourth quorum proves exhaustion.
+			PortRange: endpointalloc.PortRange{First: 22379, Last: 22381},
+		}
+	}
+	reconcileQuorum := func(r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster) {
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(q)})
 		Expect(err).NotTo(HaveOccurred())
 	}
-	endpointReady := func(q *etcdclusterv1alpha1.EtcdCluster) *metav1.Condition {
-		var live etcdclusterv1alpha1.EtcdCluster
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
-		return meta.FindStatusCondition(live.Status.Conditions, etcdclusterv1alpha1.ConditionEndpointReady)
+	live := func(q *etcdclusterv1alpha1.EtcdCluster) etcdclusterv1alpha1.EtcdCluster {
+		var l etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &l)).To(Succeed())
+		return l
 	}
+	endpointOf := func(q *etcdclusterv1alpha1.EtcdCluster) string { return live(q).Status.Endpoint }
+	endpointReady := func(q *etcdclusterv1alpha1.EtcdCluster) *metav1.Condition {
+		l := live(q)
+		return meta.FindStatusCondition(l.Status.Conditions, etcdclusterv1alpha1.ConditionEndpointReady)
+	}
+	// publish simulates another operator having published an endpoint.
+	publish := func(q *etcdclusterv1alpha1.EtcdCluster, url string) {
+		l := live(q)
+		l.Status.Endpoint = url
+		Expect(k8sClient.Status().Update(ctx, &l)).To(Succeed())
+	}
+	events := func(r *EtcdClusterReconciler) string {
+		rec := r.Recorder.(*record.FakeRecorder)
+		var out []string
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return strings.Join(out, "\n")
+			}
+		}
+	}
+	url := func(port int32) string { return endpointURL(vipHost, port) }
 
-	It("marks the newer quorum PortConflict when host and port collide", func() {
-		create("conf-a", "vip.example.test", 22379)
-		newer := create("conf-b", "vip.example.test", 22379)
+	It("gives three quorums on one host the first three ports of the range", func() {
+		r := newReconciler()
+		a, b, c := create("alloc-a", vipHost), create("alloc-b", vipHost), create("alloc-c", vipHost)
+		for _, q := range []*etcdclusterv1alpha1.EtcdCluster{a, b, c} {
+			reconcileQuorum(r, q)
+		}
 
-		reconcileQuorum(newer)
+		Expect(endpointOf(a)).To(Equal(url(22379)))
+		Expect(endpointOf(b)).To(Equal(url(22380)))
+		Expect(endpointOf(c)).To(Equal(url(22381)))
+		cond := endpointReady(a)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal("VIPUnreachable"), "the probe reports; it never gates")
+	})
 
-		cond := endpointReady(newer)
+	It("keeps a published port across passes", func() {
+		r := newReconciler()
+		a, b := create("sticky-a", vipHost), create("sticky-b", vipHost)
+		reconcileQuorum(r, a)
+		reconcileQuorum(r, b)
+
+		remove(ctx, a) // a lower port opens up; b must not move into it
+		reconcileQuorum(r, b)
+
+		Expect(endpointOf(b)).To(Equal(url(22380)))
+	})
+
+	It("hands the freed port of a deleted quorum to the next one", func() {
+		r := newReconciler()
+		a, b, c := create("free-a", vipHost), create("free-b", vipHost), create("free-c", vipHost)
+		for _, q := range []*etcdclusterv1alpha1.EtcdCluster{a, b, c} {
+			reconcileQuorum(r, q)
+		}
+
+		remove(ctx, b)
+		d := create("free-d", vipHost)
+		reconcileQuorum(r, d)
+
+		Expect(endpointOf(d)).To(Equal(url(22380)), "the middle quorum's exact port")
+		Expect(endpointOf(a)).To(Equal(url(22379)))
+		Expect(endpointOf(c)).To(Equal(url(22381)))
+	})
+
+	It("reports EndpointPortsExhausted when the range is full", func() {
+		r := newReconciler()
+		for _, n := range []string{"full-a", "full-b", "full-c"} {
+			reconcileQuorum(r, create(n, vipHost))
+		}
+		d := create("full-d", vipHost)
+
+		reconcileQuorum(r, d)
+
+		cond := endpointReady(d)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-		Expect(cond.Reason).To(Equal("PortConflict"))
-		Expect(cond.Message).To(ContainSubstring("default/conf-a"))
+		Expect(cond.Reason).To(Equal("EndpointPortsExhausted"))
+		Expect(endpointOf(d)).To(BeEmpty())
+		Expect(events(r)).To(ContainSubstring("EndpointPortsExhausted"))
 	})
 
-	It("leaves the older quorum alone", func() {
-		older := create("conf-a", "vip.example.test", 22379)
-		create("conf-b", "vip.example.test", 22379)
+	It("re-picks the newer quorum when an older one holds its port, and leaves the older alone", func() {
+		older, newer := create("conf-a", vipHost), create("conf-b", vipHost)
+		// Two operators raced the first pick on the shared host.
+		publish(older, url(22379))
+		publish(newer, url(22379))
+		r := newReconciler()
 
-		reconcileQuorum(older)
+		reconcileQuorum(r, older)
+		Expect(endpointOf(older)).To(Equal(url(22379)), "the older object keeps the endpoint")
+		Expect(events(r)).NotTo(ContainSubstring("EndpointReassigned"))
 
-		cond := endpointReady(older)
-		Expect(cond == nil || cond.Reason != "PortConflict").To(BeTrue(),
-			"only the newer quorum carries the conflict")
+		reconcileQuorum(r, newer)
+		Expect(endpointOf(newer)).To(Equal(url(22380)))
+		Expect(events(r)).To(ContainSubstring("EndpointReassigned"))
+		cond := endpointReady(newer)
+		Expect(cond == nil || cond.Reason != "EndpointPortsExhausted").To(BeTrue())
+
+		reconcileQuorum(r, newer)
+		Expect(endpointOf(newer)).To(Equal(url(22380)), "settled: no further moves")
 	})
 
-	It("lets quorums with distinct endpoint ports proceed", func() {
-		create("conf-a", "vip.example.test", 22379)
-		b := create("conf-b", "vip.example.test", 22381)
+	It("re-assigns when the declared host changes", func() {
+		r := newReconciler()
+		a := create("host-a", vipHost)
+		other := create("host-other", vipHost)
+		reconcileQuorum(r, other)
+		reconcileQuorum(r, a)
+		Expect(endpointOf(a)).To(Equal(endpointURL(vipHost, 22380)))
 
-		reconcileQuorum(b)
+		l := live(a)
+		l.Spec.Endpoint.Host = "localhost"
+		Expect(k8sClient.Update(ctx, &l)).To(Succeed())
+		reconcileQuorum(r, a)
 
-		cond := endpointReady(b)
-		Expect(cond == nil || cond.Reason != "PortConflict").To(BeTrue())
+		Expect(endpointOf(a)).To(Equal(endpointURL("localhost", 22379)), "the new host's own occupancy decides the port")
 	})
 })
+
+// remove deletes a quorum for good, clearing its finalizers first.
+func remove(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
+	var l etcdclusterv1alpha1.EtcdCluster
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &l); err == nil {
+		l.Finalizers = nil
+		_ = k8sClient.Update(ctx, &l)
+		_ = k8sClient.Delete(ctx, &l)
+	}
+}
 
 var _ = Describe("newerThan", func() {
 	at := func(seconds int64, name string) *etcdclusterv1alpha1.EtcdCluster {

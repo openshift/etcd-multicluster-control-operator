@@ -37,6 +37,7 @@ import (
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -103,7 +104,7 @@ type EtcdClusterReconciler struct {
 	// override (#18, ADR-0035).
 	AWSSTSRoleARN string
 
-	// AWSNLB configures the operator-owned fleet NLB. Nil (or incomplete)
+	// AWSNLB configures the operator-owned NLB pool. Nil (or incomplete)
 	// means the aws-nlb endpoint provider is unavailable: quorums that
 	// select it report EndpointReady=False/ProviderNotConfigured and
 	// crash nothing (ADR-0031).
@@ -111,10 +112,19 @@ type EtcdClusterReconciler struct {
 	// NLBClient is the AWS ELB API used by the aws-nlb provider. Nil when
 	// AWSNLB is unset; tests inject a fake.
 	NLBClient awsnlb.Client
-	// awsnlbMu serialises fleet-NLB creation across quorum reconciles:
-	// two quorums reconciling at once must create one NLB, not race two
-	// create calls (ADR-0031).
-	awsnlbMu sync.Mutex
+
+	// PortRange is the operator's --endpoint-port-range: every quorum's
+	// client port is assigned from it, for both providers (#36). Zero uses
+	// the default range.
+	PortRange endpointalloc.PortRange
+	// MaxNLBPool is the operator's --aws-nlb-max-pool: the most NLBs the
+	// aws-nlb pool may grow to. Zero uses the default.
+	MaxNLBPool int
+	// nlb is the aws-nlb pool snapshot and per-quorum slot cache, created on
+	// first use; its pool lock serialises slot assignment across concurrent
+	// reconciles.
+	nlb     *nlbPool
+	nlbOnce sync.Once
 
 	// updateGateTimeout and updateGateInterval bound one member's health
 	// gate during a controlled update. Zero uses the package defaults;
@@ -307,14 +317,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// replacement overlap is the mechanic working, not a violation.
 	r.verifyPlacement(&quorum, &status, policy, anchors, observed, placements)
 
-	// Single stable endpoint: for provider external publish the declared
-	// VIP URL and report its reachability with a TCP probe — the same
-	// check an L4 load balancer performs. EndpointReady is reported, never
-	// required for QuorumHealthy: a quorum whose VIP is down still has a
-	// healthy raft group. For provider aws-nlb ensureAWSNLB published the
-	// resolved NLB URL and derived EndpointReady from target health.
-	r.observeEndpoint(ctx, &quorum, &status)
-
 	if !allReady {
 		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
@@ -392,13 +394,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 // gate runs the gates that must hold before any member work: spec
 // validation (terminal until the spec changes), the aws-nlb provider's
-// operator-flag requirement, endpoint port uniqueness with the older quorum
-// winning, and the finalizer. proceed=false carries the result to return: a
-// requeue for the reported-not-failed cases, the bare result for an invalid
-// spec.
+// operator-flag requirement, and the finalizer. proceed=false carries the
+// result to return: a requeue for the reported-not-failed cases, the bare
+// result for an invalid spec.
 func (r *EtcdClusterReconciler) gate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (bool, ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	if err := r.validate(q); err != nil {
 		r.record(q, "Warning", "InvalidSpec", err.Error())
 		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
@@ -418,41 +417,26 @@ func (r *EtcdClusterReconciler) gate(ctx context.Context, q *etcdclusterv1alpha1
 		return false, ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 
-	// Endpoint uniqueness: a second quorum on the same VIP host:port would
-	// share a listener with the first. The older object keeps it; the newer
-	// reports the conflict and does no member work (ADR-0030).
-	other, err := r.endpointPortConflict(ctx, q)
-	if err != nil {
-		log.Error(err, "Failed to check endpoint port uniqueness")
-		return false, ctrl.Result{}, err
-	}
-	if other != nil {
-		msg := fmt.Sprintf("endpoint %s is already declared by %s/%s",
-			endpointDescription(q), other.Namespace, other.Name)
-		r.record(q, "Warning", "PortConflict", msg)
-		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-			metav1.ConditionFalse, "PortConflict", msg)
-		return false, ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
-
 	if err := r.ensureFinalizer(ctx, q); err != nil {
 		return false, ctrl.Result{}, err
 	}
 	return true, ctrl.Result{}, nil
 }
 
-// reconcileEndpointTier owns the provider-specific endpoint resources: the
-// fleet NLB, this quorum's target group and listener. It runs before
-// projection so the target-group ARN is known when the TargetGroupBindings
-// are rendered, and it releases them when a quorum switches away from
-// aws-nlb (ADR-0031). proceed=false carries the result to return.
+// reconcileEndpointTier is the one endpoint step of the pass, for both
+// providers: assign the quorum's port (aws-nlb: a slot on the NLB pool and its
+// listener and target group; external: a port on the declared VIP host),
+// publish status.endpoint, report EndpointReady. It runs first so the
+// target-group ARN is known when the TargetGroupBindings are rendered and the
+// endpoint host is known when PKI issues the SANs; it releases the pool
+// resources when a quorum switches away from aws-nlb (ADR-0031).
+// proceed=false carries the result to return.
 func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (string, bool, ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	if q.Spec.Endpoint.Provider != etcdclusterv1alpha1.EndpointProviderAWSNLB {
-		if !containsString(q.Finalizers, awsnlbFinalizerName) {
-			return "", true, ctrl.Result{}, nil
-		}
+	isNLB := q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB
+	switch {
+	case !isNLB && containsString(q.Finalizers, awsnlbFinalizerName):
 		// The quorum switched away from aws-nlb: release its bindings,
 		// listener and target group so they do not outlive the endpoint tier
 		// change.
@@ -465,29 +449,34 @@ func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *et
 		if err := r.Update(ctx, q); err != nil {
 			return "", false, ctrl.Result{}, err
 		}
-		return "", true, ctrl.Result{}, nil
+	case isNLB:
+		if err := r.ensureAWSNLBFinalizer(ctx, q); err != nil {
+			return "", false, ctrl.Result{}, err
+		}
 	}
 
-	if err := r.ensureAWSNLBFinalizer(ctx, q); err != nil {
-		return "", false, ctrl.Result{}, err
+	var targetGroupARN string
+	var err error
+	if isNLB {
+		var state awsnlbState
+		state, err = r.ensureAWSNLB(ctx, q)
+		targetGroupARN = state.TargetGroupARN
+	} else {
+		err = r.ensureExternalEndpoint(ctx, q)
 	}
-	state, err := r.ensureAWSNLB(ctx, q)
 	if err != nil {
-		if errors.Is(err, awsnlb.ErrListenerConflict) {
-			msg := fmt.Sprintf("listener port %d on the fleet NLB is already used by another quorum",
-				endpointPort(q.Spec.Endpoint))
-			r.record(q, "Warning", "PortConflict", msg)
-			setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-				metav1.ConditionFalse, "PortConflict", msg)
-			return "", false, ctrl.Result{RequeueAfter: requeueSteady}, nil
+		reason := reasonForEndpointError(q, err)
+		log.Error(err, "Failed to reconcile the endpoint", "reason", reason)
+		eventReason := reason
+		if reason == reasonProviderError && isNLB {
+			eventReason = "AWSNLBError"
 		}
-		log.Error(err, "Failed to reconcile the fleet NLB")
-		r.record(q, "Warning", "AWSNLBError", err.Error())
+		r.record(q, "Warning", eventReason, err.Error())
 		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-			metav1.ConditionFalse, "ProviderError", err.Error())
+			metav1.ConditionFalse, reason, err.Error())
 		return "", false, ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	return state.TargetGroupARN, true, ctrl.Result{}, nil
+	return targetGroupARN, true, ctrl.Result{}, nil
 }
 
 // observeMembers fills the member statuses and endpoints from the projected
@@ -609,37 +598,6 @@ func placementPlaneEntries(entries []etcdclusterv1alpha1.PlacementMember) map[st
 	return byPlane
 }
 
-// observeEndpoint publishes the quorum's single stable consumer endpoint and,
-// for the external provider, reports its reachability with a TCP probe — the
-// same check an L4 load balancer performs. EndpointReady is reported, never
-// required for QuorumHealthy: a quorum whose VIP is down still has a healthy
-// raft group. For aws-nlb ensureAWSNLB has already published the resolved NLB
-// URL and derived EndpointReady from target health.
-func (r *EtcdClusterReconciler) observeEndpoint(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus) {
-	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
-		status.Endpoint = q.Status.Endpoint
-		return
-	}
-	status.Endpoint = endpointURL(q.Spec.Endpoint)
-	if err := probeEndpoint(ctx, status.Endpoint); err != nil {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             "VIPUnreachable",
-			Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
-			ObservedGeneration: q.Generation,
-		})
-		return
-	}
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-		Status:             metav1.ConditionTrue,
-		Reason:             "VIPReachable",
-		Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
-		ObservedGeneration: q.Generation,
-	})
-}
-
 // placementFailed reports a failure to resolve the plane placements and
 // returns the requeue. A plane with no zone left for a new member is a
 // policy outcome, not an outage: the member is withheld and the cluster
@@ -729,7 +687,7 @@ func (r *EtcdClusterReconciler) finalize(ctx context.Context, q *etcdclusterv1al
 	if err := r.cleanupPKI(ctx, q); err != nil {
 		return err
 	}
-	// The fleet-NLB resources go after the planes' namespaces (and with
+	// The pool NLB resources go after the planes' namespaces (and with
 	// them the TargetGroupBindings) have been deleted, so the Load
 	// Balancer Controllers have deregistered membership first (ADR-0031).
 	if containsString(q.Finalizers, awsnlbFinalizerName) {

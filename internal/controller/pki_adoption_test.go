@@ -54,7 +54,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 	quorum := &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: pq, Namespace: metav1.NamespaceDefault},
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip, Port: 22379},
+			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip},
 			DeliveredVersion: fixtureDeliveredVersion,
 		},
 	}

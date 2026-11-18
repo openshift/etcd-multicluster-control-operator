@@ -43,7 +43,6 @@ var _ = Describe("Member serving certificates", func() {
 				DeliveredVersion: fixtureDeliveredVersion,
 				Endpoint: etcdclusterv1alpha1.EndpointSpec{
 					Host: host,
-					Port: 22379,
 				},
 			},
 		}

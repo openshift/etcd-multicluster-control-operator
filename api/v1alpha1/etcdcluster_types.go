@@ -35,9 +35,9 @@ const ConditionEndpointReady = "EndpointReady"
 const ConditionPlacementVerified = "PlacementVerified"
 
 // Endpoint providers. External means the VIP is provisioned outside the
-// operator (harness HAProxy, IaC NLB); the operator only declares and
-// health-reports it. AWSNLB means the operator owns the fleet AWS Network
-// Load Balancer and publishes its resolved URL in status.endpoint.
+// operator (harness HAProxy, IaC NLB); the operator picks its client port
+// and health-reports it. AWSNLB means the operator owns the fleet's pool of AWS
+// Network Load Balancers and publishes the resolved URL in status.endpoint.
 const (
 	EndpointProviderExternal = "external"
 	EndpointProviderAWSNLB   = "aws-nlb"
@@ -159,8 +159,9 @@ type EtcdClusterSpec struct {
 }
 
 // EndpointSpec declares the single stable client endpoint (VIP) that
-// fronts every member. Consumers (kube-apiservers) use this and never
-// the per-member URLs in status.endpoints.
+// fronts every member. The operator chooses the port and publishes the
+// consumer URL in status.endpoint; consumers (kube-apiservers) read only
+// status.endpoint and never the per-member URLs in status.endpoints.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.provider) && self.provider == 'aws-nlb') || (has(self.host) && self.host.size() > 0)",message="spec.endpoint.host is required unless spec.endpoint.provider is aws-nlb"
 // +kubebuilder:validation:MinProperties=1
@@ -170,28 +171,21 @@ type EndpointSpec struct {
 	// balancer's address is provider-generated, and declaring it here
 	// keeps the member certificate SANs stable across LB recreation. When
 	// provider is aws-nlb, host may be omitted: the operator resolves the
-	// fleet NLB's DNS name and publishes the consumer URL in
-	// status.endpoint. When set it must be at most 253 characters; an
-	// empty value is only valid with provider aws-nlb.
+	// DNS name of the pool NLB that fronts the quorum and publishes the
+	// consumer URL in status.endpoint. When set it must be at most 253
+	// characters; an empty value is only valid with provider aws-nlb.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Host string `json:"host,omitempty"`
 
-	// port is the VIP's client port. When omitted, the default is 2379.
-	// It must be between 1 and 65535, inclusive.
-	//
-	// +optional
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=65535
-	// +default=2379
-	Port int32 `json:"port,omitempty"`
-
 	// provider names who owns the VIP's implementation. External means
 	// the VIP is provisioned outside the operator (harness HAProxy, IaC
-	// NLB) and the operator only declares and health-reports it. When
-	// omitted, the default is external. Must be external or aws-nlb.
+	// NLB): the operator picks the client port on the declared host,
+	// publishes it in status.endpoint and health-reports it, and the
+	// VIP's owner reads the port from status.endpoint. When omitted, the
+	// default is external. Must be external or aws-nlb.
 	//
 	// +optional
 	// +kubebuilder:validation:Enum=external;aws-nlb
@@ -282,10 +276,12 @@ type EtcdClusterStatus struct {
 	ClientSecretName string `json:"clientSecretName,omitempty"`
 
 	// endpoint is the single stable client URL, ready for a consumer's
-	// --etcd-servers (for example https://cluster1-vip.example:2379). For
-	// provider external it is rendered from spec.endpoint; for provider
-	// aws-nlb it is the operator-resolved fleet NLB URL. It must be at
-	// least 1 and at most 320 characters.
+	// --etcd-servers (for example https://cluster1-vip.example:2379). The
+	// operator chooses its port and keeps it for the life of the quorum:
+	// for provider external the host is spec.endpoint.host, for provider
+	// aws-nlb it is the DNS name of the pool NLB holding the quorum's
+	// listener. When omitted, the endpoint has not been assigned yet. It
+	// must be at least 1 and at most 320 characters.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1

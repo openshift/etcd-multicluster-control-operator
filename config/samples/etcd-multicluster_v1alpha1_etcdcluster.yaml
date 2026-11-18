@@ -13,9 +13,10 @@ spec:
   # Delivered rung (X.Y.Z): patch moves roll in place, minor/major
   # replace members, and the value may never move backwards (#42).
   deliveredVersion: "5.1.0"
+  # The operator picks the client port on this host and publishes the
+  # consumer URL in status.endpoint (#36); the spec never carries a port.
   endpoint:
     host: cluster1-vip.quorum.local
-    port: 22379
   # Placement policy, immutable after creation: cluster (each member on a
   # distinct Dataplane, the default) or clusterZone (also a distinct
   # availability zone per member; needs zone-hydrated Dataplanes).

@@ -54,7 +54,7 @@ var _ = Describe("EtcdCluster status persistence", func() {
 				Members:          1,
 				Image:            fixtureImage,
 				DeliveredVersion: fixtureDeliveredVersion,
-				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP},
 			},
 			Status: etcdclusterv1alpha1.EtcdClusterStatus{
 				Conditions: []metav1.Condition{{

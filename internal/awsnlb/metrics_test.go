@@ -190,3 +190,54 @@ func TestLoadAWSConfigRetriesAdaptively(t *testing.T) {
 		t.Error("the ELB call counter middleware is not installed")
 	}
 }
+
+// gaugeValues gathers a gauge family from controller-runtime's registry:
+// label value (empty for an unlabelled gauge) -> value.
+func gaugeValues(t *testing.T, name, label string) map[string]float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering controller-runtime registry: %v", err)
+	}
+	out := map[string]float64{}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			key := ""
+			for _, l := range m.GetLabel() {
+				if l.GetName() == label {
+					key = l.GetValue()
+				}
+			}
+			out[key] = m.GetGauge().GetValue()
+		}
+	}
+	return out
+}
+
+// TestObservePoolSetsTheUtilizationGauges: the pool-utilization surface #36
+// asks for. A member that left the pool must not linger at its last count.
+func TestObservePoolSetsTheUtilizationGauges(t *testing.T) {
+	pool := testPool() // eqo-vip-0 with 2 listeners, eqo-vip-2 with 2
+	ObservePool(pool)
+	if got := gaugeValues(t, "etcd_multicluster_aws_nlb_pool_size", ""); got[""] != 2 {
+		t.Fatalf("pool size = %v, want 2", got)
+	}
+	got := gaugeValues(t, "etcd_multicluster_aws_nlb_listeners", "load_balancer")
+	if got["eqo-vip-0"] != 2 || got["eqo-vip-2"] != 2 || len(got) != 2 {
+		t.Fatalf("listeners per NLB = %v, want eqo-vip-0 and eqo-vip-2 at 2 each", got)
+	}
+
+	pool.RemoveLB(2)
+	pool.RemoveListener("l-a")
+	ObservePool(pool)
+	if got := gaugeValues(t, "etcd_multicluster_aws_nlb_pool_size", ""); got[""] != 1 {
+		t.Fatalf("pool size = %v, want 1", got)
+	}
+	got = gaugeValues(t, "etcd_multicluster_aws_nlb_listeners", "load_balancer")
+	if got["eqo-vip-0"] != 1 || len(got) != 1 {
+		t.Fatalf("listeners per NLB = %v, want only eqo-vip-0 at 1", got)
+	}
+}

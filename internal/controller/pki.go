@@ -94,9 +94,9 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	// connection's source is the dialer's pod IP and etcd's peer
 	// client-cert verification rejects an address no SAN names. A single
 	// cert serves both listeners and the peer client-auth role. For
-	// provider aws-nlb the VIP is the operator-resolved fleet NLB DNS
-	// name, published in status.endpoint before PKI runs (ADR-0031);
-	// spec.endpoint.host carries nothing then.
+	// provider aws-nlb the VIP is the DNS name of the pool NLB holding the
+	// quorum's listener, published in status.endpoint before PKI runs
+	// (ADR-0031); spec.endpoint.host carries nothing then.
 	vipSANs := endpointSANs(q.Spec.Endpoint)
 	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
 		vipSANs = urlSANs(q.Status.Endpoint)

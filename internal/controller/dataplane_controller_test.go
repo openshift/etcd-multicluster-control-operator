@@ -329,7 +329,7 @@ var _ = Describe("Dataplane controller", func() {
 		c.Spec.Members = int32(len(dps))
 		c.Spec.Image = fixtureImage
 		c.Spec.DeliveredVersion = fixtureDeliveredVersion
-		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com", Port: 22379}
+		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com"}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		for _, dp := range dps {
 			c.Status.Placement.Current = append(c.Status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
