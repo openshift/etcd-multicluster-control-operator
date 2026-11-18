@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -50,6 +51,20 @@ const (
 	// reports the target group in use.
 	deleteTargetGroupAttempts = 6
 	deleteTargetGroupInterval = 10 * time.Second
+
+	// describeTagsBatch is the most resource ARNs one DescribeTags call
+	// accepts.
+	describeTagsBatch = 20
+
+	// retryMaxAttempts bounds the SDK's adaptive retries of a throttled or
+	// transient ELB call (#37). Each retry spends a token of the account-wide
+	// ELB API bucket, so the bound is deliberately finite.
+	retryMaxAttempts = 6
+
+	// crossZoneAttribute is the load-balancer attribute the fleet NLB sets.
+	crossZoneAttribute = "load_balancing.cross_zone.enabled"
+	// trafficPort makes each target's health check use its registered port.
+	trafficPort = "traffic-port"
 )
 
 // elbv2API is the subset of *elbv2.Client used here. Testing the request
@@ -57,10 +72,12 @@ const (
 type elbv2API interface {
 	DescribeLoadBalancers(context.Context, *elbv2.DescribeLoadBalancersInput, ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancersOutput, error)
 	CreateLoadBalancer(context.Context, *elbv2.CreateLoadBalancerInput, ...func(*elbv2.Options)) (*elbv2.CreateLoadBalancerOutput, error)
+	DescribeLoadBalancerAttributes(context.Context, *elbv2.DescribeLoadBalancerAttributesInput, ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancerAttributesOutput, error)
 	ModifyLoadBalancerAttributes(context.Context, *elbv2.ModifyLoadBalancerAttributesInput, ...func(*elbv2.Options)) (*elbv2.ModifyLoadBalancerAttributesOutput, error)
 	DescribeTargetGroups(context.Context, *elbv2.DescribeTargetGroupsInput, ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupsOutput, error)
 	CreateTargetGroup(context.Context, *elbv2.CreateTargetGroupInput, ...func(*elbv2.Options)) (*elbv2.CreateTargetGroupOutput, error)
 	ModifyTargetGroup(context.Context, *elbv2.ModifyTargetGroupInput, ...func(*elbv2.Options)) (*elbv2.ModifyTargetGroupOutput, error)
+	DescribeTargetGroupAttributes(context.Context, *elbv2.DescribeTargetGroupAttributesInput, ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupAttributesOutput, error)
 	ModifyTargetGroupAttributes(context.Context, *elbv2.ModifyTargetGroupAttributesInput, ...func(*elbv2.Options)) (*elbv2.ModifyTargetGroupAttributesOutput, error)
 	DescribeListeners(context.Context, *elbv2.DescribeListenersInput, ...func(*elbv2.Options)) (*elbv2.DescribeListenersOutput, error)
 	CreateListener(context.Context, *elbv2.CreateListenerInput, ...func(*elbv2.Options)) (*elbv2.CreateListenerOutput, error)
@@ -179,7 +196,8 @@ func (c *sdkClient) EnsureLoadBalancer(ctx context.Context, cfg Config) (LoadBal
 	if err != nil {
 		return LoadBalancer{}, err
 	}
-	if lb == nil {
+	created := lb == nil
+	if created {
 		out, err := c.api.CreateLoadBalancer(ctx, &elbv2.CreateLoadBalancerInput{
 			Name:    aws.String(cfg.LoadBalancerName),
 			Type:    elbv2types.LoadBalancerTypeEnumNetwork,
@@ -198,16 +216,40 @@ func (c *sdkClient) EnsureLoadBalancer(ctx context.Context, cfg Config) (LoadBal
 			DNSName: aws.ToString(out.LoadBalancers[0].DNSName),
 		}
 	}
+	if err := c.ensureCrossZone(ctx, cfg.LoadBalancerName, lb.ARN, created); err != nil {
+		return LoadBalancer{}, err
+	}
+	return *lb, nil
+}
+
+// ensureCrossZone enables cross-zone load balancing. A load balancer just
+// created is set without a describe; an existing one is described first so a
+// converged fleet NLB costs no write call (#37: Modify* calls are the
+// expensive, tightly throttled ones).
+func (c *sdkClient) ensureCrossZone(ctx context.Context, name, arn string, created bool) error {
+	if !created {
+		out, err := c.api.DescribeLoadBalancerAttributes(ctx, &elbv2.DescribeLoadBalancerAttributesInput{
+			LoadBalancerArn: aws.String(arn),
+		})
+		if err != nil {
+			return fmt.Errorf("describing attributes of load balancer %s: %w", name, err)
+		}
+		for _, a := range out.Attributes {
+			if aws.ToString(a.Key) == crossZoneAttribute && aws.ToString(a.Value) == "true" {
+				return nil
+			}
+		}
+	}
 	if _, err := c.api.ModifyLoadBalancerAttributes(ctx, &elbv2.ModifyLoadBalancerAttributesInput{
-		LoadBalancerArn: aws.String(lb.ARN),
+		LoadBalancerArn: aws.String(arn),
 		Attributes: []elbv2types.LoadBalancerAttribute{{
-			Key:   aws.String("load_balancing.cross_zone.enabled"),
+			Key:   aws.String(crossZoneAttribute),
 			Value: aws.String("true"),
 		}},
 	}); err != nil {
-		return LoadBalancer{}, fmt.Errorf("enabling cross-zone load balancing on %s: %w", cfg.LoadBalancerName, err)
+		return fmt.Errorf("enabling cross-zone load balancing on %s: %w", name, err)
 	}
-	return *lb, nil
+	return nil
 }
 
 func (c *sdkClient) describeTargetGroup(ctx context.Context, name string) (*elbv2types.TargetGroup, error) {
@@ -243,7 +285,7 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 			TargetType:                 elbv2types.TargetTypeEnumIp,
 			VpcId:                      aws.String(cfg.VPCID),
 			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
-			HealthCheckPort:            aws.String("traffic-port"),
+			HealthCheckPort:            aws.String(trafficPort),
 			HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
 			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
 			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
@@ -271,29 +313,90 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 			return "", fmt.Errorf("target group %s already exists in VPC %s, but the fleet NLB is in VPC %s — delete the stale target group or change --aws-nlb-vpc-id (a target group's VPC is immutable)",
 				name, aws.ToString(existing.VpcId), cfg.VPCID)
 		}
-		if _, err := c.api.ModifyTargetGroup(ctx, &elbv2.ModifyTargetGroupInput{
-			TargetGroupArn:             aws.String(arn),
-			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
-			HealthCheckPort:            aws.String("traffic-port"),
-			HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
-			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
-			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
-			UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
-		}); err != nil {
-			return "", fmt.Errorf("converging target group %s health check: %w", name, err)
+		if err := c.convergeHealthCheck(ctx, name, existing); err != nil {
+			return "", err
 		}
 	}
 
-	if _, err := c.api.ModifyTargetGroupAttributes(ctx, &elbv2.ModifyTargetGroupAttributesInput{
-		TargetGroupArn: aws.String(arn),
-		Attributes: []elbv2types.TargetGroupAttribute{
-			{Key: aws.String("deregistration_delay.timeout_seconds"), Value: aws.String(deregistrationDelaySeconds)},
-			{Key: aws.String("deregistration_delay.connection_termination.enabled"), Value: aws.String("true")},
-		},
-	}); err != nil {
-		return "", fmt.Errorf("converging target group %s attributes: %w", name, err)
+	if err := c.convergeTargetGroupAttributes(ctx, name, arn, existing == nil); err != nil {
+		return "", err
 	}
 	return arn, nil
+}
+
+// healthCheckConverged reports whether tg already carries the fleet health
+// check (ADR-0029 floor).
+func healthCheckConverged(tg *elbv2types.TargetGroup) bool {
+	return tg.HealthCheckProtocol == elbv2types.ProtocolEnumTcp &&
+		aws.ToString(tg.HealthCheckPort) == trafficPort &&
+		aws.ToInt32(tg.HealthCheckIntervalSeconds) == healthCheckIntervalSeconds &&
+		aws.ToInt32(tg.HealthCheckTimeoutSeconds) == healthCheckTimeoutSeconds &&
+		aws.ToInt32(tg.HealthyThresholdCount) == healthyThresholdCount &&
+		aws.ToInt32(tg.UnhealthyThresholdCount) == unhealthyThresholdCount
+}
+
+// convergeHealthCheck modifies the health check of an existing target group
+// only when the DescribeTargetGroups answer already in hand shows drift, so a
+// converged group costs no write call (#37).
+func (c *sdkClient) convergeHealthCheck(ctx context.Context, name string, tg *elbv2types.TargetGroup) error {
+	if healthCheckConverged(tg) {
+		return nil
+	}
+	if _, err := c.api.ModifyTargetGroup(ctx, &elbv2.ModifyTargetGroupInput{
+		TargetGroupArn:             tg.TargetGroupArn,
+		HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
+		HealthCheckPort:            aws.String(trafficPort),
+		HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
+		HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
+		HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
+		UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
+	}); err != nil {
+		return fmt.Errorf("converging target group %s health check: %w", name, err)
+	}
+	return nil
+}
+
+// convergeTargetGroupAttributes sets the fleet's deregistration attributes. A
+// target group just created is set without a describe; an existing one is
+// described first and modified only on drift (#37).
+func (c *sdkClient) convergeTargetGroupAttributes(ctx context.Context, name, arn string, created bool) error {
+	want := []elbv2types.TargetGroupAttribute{
+		{Key: aws.String("deregistration_delay.timeout_seconds"), Value: aws.String(deregistrationDelaySeconds)},
+		{Key: aws.String("deregistration_delay.connection_termination.enabled"), Value: aws.String("true")},
+	}
+	if !created {
+		out, err := c.api.DescribeTargetGroupAttributes(ctx, &elbv2.DescribeTargetGroupAttributesInput{
+			TargetGroupArn: aws.String(arn),
+		})
+		if err != nil {
+			return fmt.Errorf("describing attributes of target group %s: %w", name, err)
+		}
+		if attributesConverged(out.Attributes, want) {
+			return nil
+		}
+	}
+	if _, err := c.api.ModifyTargetGroupAttributes(ctx, &elbv2.ModifyTargetGroupAttributesInput{
+		TargetGroupArn: aws.String(arn),
+		Attributes:     want,
+	}); err != nil {
+		return fmt.Errorf("converging target group %s attributes: %w", name, err)
+	}
+	return nil
+}
+
+// attributesConverged reports whether every wanted attribute is present with
+// the wanted value. Attributes the fleet does not manage are ignored.
+func attributesConverged(have, want []elbv2types.TargetGroupAttribute) bool {
+	current := make(map[string]string, len(have))
+	for _, a := range have {
+		current[aws.ToString(a.Key)] = aws.ToString(a.Value)
+	}
+	for _, a := range want {
+		if current[aws.ToString(a.Key)] != aws.ToString(a.Value) {
+			return false
+		}
+	}
+	return true
 }
 
 // listenerForwardTarget returns the target group a listener's default
@@ -351,20 +454,15 @@ func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, quorum string)
 		if err != nil && !isNotFound(err) {
 			return fmt.Errorf("describing listeners on %s: %w", lbARN, err)
 		}
+		arns := make([]string, 0, len(out.Listeners))
 		for _, l := range out.Listeners {
-			arn := aws.ToString(l.ListenerArn)
-			tagOut, err := c.api.DescribeTags(ctx, &elbv2.DescribeTagsInput{
-				ResourceArns: []string{arn},
-			})
-			if err != nil {
-				if isNotFound(err) {
-					continue
-				}
-				return fmt.Errorf("describing tags of listener %s: %w", arn, err)
-			}
-			if len(tagOut.TagDescriptions) == 0 || tagValue(tagOut.TagDescriptions[0].Tags, "etcdcluster") != quorum {
-				continue
-			}
+			arns = append(arns, aws.ToString(l.ListenerArn))
+		}
+		owned, err := c.listenersOwnedBy(ctx, arns, quorum)
+		if err != nil {
+			return err
+		}
+		for _, arn := range owned {
 			if _, err := c.api.DeleteListener(ctx, &elbv2.DeleteListenerInput{
 				ListenerArn: aws.String(arn),
 			}); err != nil && !isNotFound(err) {
@@ -393,6 +491,51 @@ func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, quorum string)
 	}
 	return fmt.Errorf("deleting target group %s for %s after %d attempts: %w",
 		TargetGroupName(quorum), quorum, c.retries, lastErr)
+}
+
+// listenersOwnedBy returns the listeners among arns tagged etcdcluster=quorum.
+// Tags are read describeTagsBatch ARNs per call (#37: one call per 20
+// listeners instead of one per listener).
+func (c *sdkClient) listenersOwnedBy(ctx context.Context, arns []string, quorum string) ([]string, error) {
+	var owned []string
+	for batch := range slices.Chunk(arns, describeTagsBatch) {
+		descs, err := c.describeTags(ctx, batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range descs {
+			if tagValue(d.Tags, "etcdcluster") == quorum {
+				owned = append(owned, aws.ToString(d.ResourceArn))
+			}
+		}
+	}
+	return owned, nil
+}
+
+// describeTags reads the tags of one batch of listeners. A batch naming a
+// listener deleted since the list fails whole with ListenerNotFound; it is
+// then re-read one listener at a time, skipping the vanished ones, so a race
+// cannot hide the quorum's own listeners.
+func (c *sdkClient) describeTags(ctx context.Context, batch []string) ([]elbv2types.TagDescription, error) {
+	out, err := c.api.DescribeTags(ctx, &elbv2.DescribeTagsInput{ResourceArns: batch})
+	if err == nil {
+		return out.TagDescriptions, nil
+	}
+	if !isNotFound(err) {
+		return nil, fmt.Errorf("describing tags of %d listener(s): %w", len(batch), err)
+	}
+	if len(batch) == 1 {
+		return nil, nil
+	}
+	var descs []elbv2types.TagDescription
+	for _, arn := range batch {
+		one, err := c.describeTags(ctx, []string{arn})
+		if err != nil {
+			return nil, err
+		}
+		descs = append(descs, one...)
+	}
+	return descs, nil
 }
 
 func tagValue(tags []elbv2types.Tag, key string) string {

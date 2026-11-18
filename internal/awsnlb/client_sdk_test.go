@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,20 +55,22 @@ const (
 // mockELB records the request construction of the SDK client without any
 // network. Every operation returns an empty success unless a test sets it.
 type mockELB struct {
-	describeLoadBalancersFn        func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error)
-	createLoadBalancerFn           func(*elbv2.CreateLoadBalancerInput) (*elbv2.CreateLoadBalancerOutput, error)
-	modifyLoadBalancerAttributesFn func(*elbv2.ModifyLoadBalancerAttributesInput) (*elbv2.ModifyLoadBalancerAttributesOutput, error)
-	describeTargetGroupsFn         func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error)
-	createTargetGroupFn            func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error)
-	modifyTargetGroupFn            func(*elbv2.ModifyTargetGroupInput) (*elbv2.ModifyTargetGroupOutput, error)
-	modifyTargetGroupAttributesFn  func(*elbv2.ModifyTargetGroupAttributesInput) (*elbv2.ModifyTargetGroupAttributesOutput, error)
-	describeListenersFn            func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error)
-	createListenerFn               func(*elbv2.CreateListenerInput) (*elbv2.CreateListenerOutput, error)
-	describeTagsFn                 func(*elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error)
-	deleteListenerFn               func(*elbv2.DeleteListenerInput) (*elbv2.DeleteListenerOutput, error)
-	deleteTargetGroupFn            func(*elbv2.DeleteTargetGroupInput) (*elbv2.DeleteTargetGroupOutput, error)
-	deleteLoadBalancerFn           func(*elbv2.DeleteLoadBalancerInput) (*elbv2.DeleteLoadBalancerOutput, error)
-	describeTargetHealthFn         func(*elbv2.DescribeTargetHealthInput) (*elbv2.DescribeTargetHealthOutput, error)
+	describeLoadBalancersFn          func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error)
+	createLoadBalancerFn             func(*elbv2.CreateLoadBalancerInput) (*elbv2.CreateLoadBalancerOutput, error)
+	modifyLoadBalancerAttributesFn   func(*elbv2.ModifyLoadBalancerAttributesInput) (*elbv2.ModifyLoadBalancerAttributesOutput, error)
+	describeLoadBalancerAttributesFn func(*elbv2.DescribeLoadBalancerAttributesInput) (*elbv2.DescribeLoadBalancerAttributesOutput, error)
+	describeTargetGroupAttributesFn  func(*elbv2.DescribeTargetGroupAttributesInput) (*elbv2.DescribeTargetGroupAttributesOutput, error)
+	describeTargetGroupsFn           func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error)
+	createTargetGroupFn              func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error)
+	modifyTargetGroupFn              func(*elbv2.ModifyTargetGroupInput) (*elbv2.ModifyTargetGroupOutput, error)
+	modifyTargetGroupAttributesFn    func(*elbv2.ModifyTargetGroupAttributesInput) (*elbv2.ModifyTargetGroupAttributesOutput, error)
+	describeListenersFn              func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error)
+	createListenerFn                 func(*elbv2.CreateListenerInput) (*elbv2.CreateListenerOutput, error)
+	describeTagsFn                   func(*elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error)
+	deleteListenerFn                 func(*elbv2.DeleteListenerInput) (*elbv2.DeleteListenerOutput, error)
+	deleteTargetGroupFn              func(*elbv2.DeleteTargetGroupInput) (*elbv2.DeleteTargetGroupOutput, error)
+	deleteLoadBalancerFn             func(*elbv2.DeleteLoadBalancerInput) (*elbv2.DeleteLoadBalancerOutput, error)
+	describeTargetHealthFn           func(*elbv2.DescribeTargetHealthInput) (*elbv2.DescribeTargetHealthOutput, error)
 }
 
 func (m *mockELB) DescribeLoadBalancers(_ context.Context, in *elbv2.DescribeLoadBalancersInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancersOutput, error) {
@@ -89,6 +92,20 @@ func (m *mockELB) ModifyLoadBalancerAttributes(_ context.Context, in *elbv2.Modi
 		return m.modifyLoadBalancerAttributesFn(in)
 	}
 	return &elbv2.ModifyLoadBalancerAttributesOutput{}, nil
+}
+
+func (m *mockELB) DescribeLoadBalancerAttributes(_ context.Context, in *elbv2.DescribeLoadBalancerAttributesInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancerAttributesOutput, error) {
+	if m.describeLoadBalancerAttributesFn != nil {
+		return m.describeLoadBalancerAttributesFn(in)
+	}
+	return &elbv2.DescribeLoadBalancerAttributesOutput{}, nil
+}
+
+func (m *mockELB) DescribeTargetGroupAttributes(_ context.Context, in *elbv2.DescribeTargetGroupAttributesInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupAttributesOutput, error) {
+	if m.describeTargetGroupAttributesFn != nil {
+		return m.describeTargetGroupAttributesFn(in)
+	}
+	return &elbv2.DescribeTargetGroupAttributesOutput{}, nil
 }
 
 func (m *mockELB) DescribeTargetGroups(_ context.Context, in *elbv2.DescribeTargetGroupsInput, _ ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupsOutput, error) {
@@ -475,14 +492,18 @@ func TestSDKDeleteQuorum(t *testing.T) {
 		}}, nil
 	}
 	mock.describeTagsFn = func(in *elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error) {
-		quorum := "other"
-		if in.ResourceArns[0] == testListenerID {
-			quorum = testQuorum
+		var out elbv2.DescribeTagsOutput
+		for _, arn := range in.ResourceArns {
+			quorum := "other"
+			if arn == testListenerID {
+				quorum = testQuorum
+			}
+			out.TagDescriptions = append(out.TagDescriptions, elbv2types.TagDescription{
+				ResourceArn: aws.String(arn),
+				Tags:        []elbv2types.Tag{{Key: aws.String(testTagCluster), Value: aws.String(quorum)}},
+			})
 		}
-		return &elbv2.DescribeTagsOutput{TagDescriptions: []elbv2types.TagDescription{{
-			ResourceArn: aws.String(in.ResourceArns[0]),
-			Tags:        []elbv2types.Tag{{Key: aws.String(testTagCluster), Value: aws.String(quorum)}},
-		}}}, nil
+		return &out, nil
 	}
 	mock.deleteListenerFn = func(in *elbv2.DeleteListenerInput) (*elbv2.DeleteListenerOutput, error) {
 		deletedListeners = append(deletedListeners, aws.ToString(in.ListenerArn))
@@ -599,6 +620,283 @@ func TestSDKDeleteLoadBalancerIfEmpty(t *testing.T) {
 		}
 		if deleted != testLBARN {
 			t.Fatalf("deleted load balancer = %q", deleted)
+		}
+	})
+}
+
+// existingLB returns a mock whose fleet NLB already exists with the given
+// cross-zone attribute value, counting ModifyLoadBalancerAttributes calls.
+func existingLB(crossZone string, modifies *int) *mockELB {
+	mock := &mockELB{}
+	mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
+		return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
+			LoadBalancerArn: aws.String(testLBARN),
+			DNSName:         aws.String("eqo-vip.elb.amazonaws.com"),
+		}}}, nil
+	}
+	mock.describeLoadBalancerAttributesFn = func(in *elbv2.DescribeLoadBalancerAttributesInput) (*elbv2.DescribeLoadBalancerAttributesOutput, error) {
+		if aws.ToString(in.LoadBalancerArn) != testLBARN {
+			return nil, fmt.Errorf("DescribeLoadBalancerAttributes ARN = %q", aws.ToString(in.LoadBalancerArn))
+		}
+		return &elbv2.DescribeLoadBalancerAttributesOutput{Attributes: []elbv2types.LoadBalancerAttribute{
+			{Key: aws.String("deletion_protection.enabled"), Value: aws.String("false")},
+			{Key: aws.String("load_balancing.cross_zone.enabled"), Value: aws.String(crossZone)},
+		}}, nil
+	}
+	mock.modifyLoadBalancerAttributesFn = func(*elbv2.ModifyLoadBalancerAttributesInput) (*elbv2.ModifyLoadBalancerAttributesOutput, error) {
+		*modifies++
+		return &elbv2.ModifyLoadBalancerAttributesOutput{}, nil
+	}
+	return mock
+}
+
+func TestSDKEnsureLoadBalancerChecksBeforeSetting(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cross-zone already enabled issues no modify", func(t *testing.T) {
+		var modifies int
+		lb, err := newSDKClient(existingLB("true", &modifies)).EnsureLoadBalancer(ctx, testConfig())
+		if err != nil {
+			t.Fatalf("EnsureLoadBalancer: %v", err)
+		}
+		if lb.ARN != testLBARN {
+			t.Fatalf("EnsureLoadBalancer = %+v", lb)
+		}
+		if modifies != 0 {
+			t.Fatalf("ModifyLoadBalancerAttributes calls = %d, want 0", modifies)
+		}
+	})
+
+	t.Run("cross-zone disabled is enabled exactly once", func(t *testing.T) {
+		var modifies int
+		if _, err := newSDKClient(existingLB("false", &modifies)).EnsureLoadBalancer(ctx, testConfig()); err != nil {
+			t.Fatalf("EnsureLoadBalancer: %v", err)
+		}
+		if modifies != 1 {
+			t.Fatalf("ModifyLoadBalancerAttributes calls = %d, want 1", modifies)
+		}
+	})
+
+	t.Run("a new load balancer is set without a describe", func(t *testing.T) {
+		var modifies int
+		mock := existingLB("false", &modifies)
+		mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
+			return nil, &elbv2types.LoadBalancerNotFoundException{}
+		}
+		mock.createLoadBalancerFn = func(*elbv2.CreateLoadBalancerInput) (*elbv2.CreateLoadBalancerOutput, error) {
+			return &elbv2.CreateLoadBalancerOutput{LoadBalancers: []elbv2types.LoadBalancer{{
+				LoadBalancerArn: aws.String(testLBARN),
+			}}}, nil
+		}
+		mock.describeLoadBalancerAttributesFn = func(*elbv2.DescribeLoadBalancerAttributesInput) (*elbv2.DescribeLoadBalancerAttributesOutput, error) {
+			t.Fatal("DescribeLoadBalancerAttributes must not be called for a load balancer just created")
+			return nil, nil
+		}
+		if _, err := newSDKClient(mock).EnsureLoadBalancer(ctx, testConfig()); err != nil {
+			t.Fatalf("EnsureLoadBalancer: %v", err)
+		}
+		if modifies != 1 {
+			t.Fatalf("ModifyLoadBalancerAttributes calls = %d, want 1", modifies)
+		}
+	})
+}
+
+// callCounts tallies the target-group write calls of one EnsureTargetGroup.
+type callCounts struct {
+	modifyTargetGroup, modifyAttributes, describeAttributes int
+}
+
+// existingTG returns a mock whose target group exists in the fleet VPC with
+// the given health-check interval and deregistration attributes.
+func existingTG(interval int32, attrs map[string]string, calls *callCounts) *mockELB {
+	mock := &mockELB{}
+	mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
+		return &elbv2.DescribeTargetGroupsOutput{TargetGroups: []elbv2types.TargetGroup{{
+			TargetGroupArn:             aws.String(testTGExisting),
+			VpcId:                      aws.String(testVPCAlt),
+			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
+			HealthCheckPort:            aws.String("traffic-port"),
+			HealthCheckIntervalSeconds: aws.Int32(interval),
+			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
+			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
+			UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
+		}}}, nil
+	}
+	mock.describeTargetGroupAttributesFn = func(in *elbv2.DescribeTargetGroupAttributesInput) (*elbv2.DescribeTargetGroupAttributesOutput, error) {
+		calls.describeAttributes++
+		if aws.ToString(in.TargetGroupArn) != testTGExisting {
+			return nil, fmt.Errorf("DescribeTargetGroupAttributes ARN = %q", aws.ToString(in.TargetGroupArn))
+		}
+		out := &elbv2.DescribeTargetGroupAttributesOutput{}
+		for k, v := range attrs {
+			out.Attributes = append(out.Attributes, elbv2types.TargetGroupAttribute{Key: aws.String(k), Value: aws.String(v)})
+		}
+		return out, nil
+	}
+	mock.modifyTargetGroupFn = func(*elbv2.ModifyTargetGroupInput) (*elbv2.ModifyTargetGroupOutput, error) {
+		calls.modifyTargetGroup++
+		return &elbv2.ModifyTargetGroupOutput{}, nil
+	}
+	mock.modifyTargetGroupAttributesFn = func(*elbv2.ModifyTargetGroupAttributesInput) (*elbv2.ModifyTargetGroupAttributesOutput, error) {
+		calls.modifyAttributes++
+		return &elbv2.ModifyTargetGroupAttributesOutput{}, nil
+	}
+	return mock
+}
+
+func matchingTGAttributes() map[string]string {
+	return map[string]string{
+		"deregistration_delay.timeout_seconds":                "0",
+		"deregistration_delay.connection_termination.enabled": "true",
+		"stickiness.enabled":                                  "false",
+	}
+}
+
+func TestSDKEnsureTargetGroupChecksBeforeSetting(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a converged target group issues no modify", func(t *testing.T) {
+		var calls callCounts
+		arn, err := newSDKClient(existingTG(healthCheckIntervalSeconds, matchingTGAttributes(), &calls)).
+			EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379)
+		if err != nil {
+			t.Fatalf("EnsureTargetGroup: %v", err)
+		}
+		if arn != testTGExisting {
+			t.Fatalf("EnsureTargetGroup ARN = %q", arn)
+		}
+		if calls.modifyTargetGroup != 0 || calls.modifyAttributes != 0 {
+			t.Fatalf("ModifyTargetGroup/ModifyTargetGroupAttributes calls = %d/%d, want 0/0",
+				calls.modifyTargetGroup, calls.modifyAttributes)
+		}
+	})
+
+	t.Run("a drifted health-check interval is modified once", func(t *testing.T) {
+		var calls callCounts
+		if _, err := newSDKClient(existingTG(30, matchingTGAttributes(), &calls)).
+			EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379); err != nil {
+			t.Fatalf("EnsureTargetGroup: %v", err)
+		}
+		if calls.modifyTargetGroup != 1 || calls.modifyAttributes != 0 {
+			t.Fatalf("ModifyTargetGroup/ModifyTargetGroupAttributes calls = %d/%d, want 1/0",
+				calls.modifyTargetGroup, calls.modifyAttributes)
+		}
+	})
+
+	t.Run("drifted attributes are modified once", func(t *testing.T) {
+		var calls callCounts
+		attrs := matchingTGAttributes()
+		attrs["deregistration_delay.timeout_seconds"] = "300"
+		if _, err := newSDKClient(existingTG(healthCheckIntervalSeconds, attrs, &calls)).
+			EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379); err != nil {
+			t.Fatalf("EnsureTargetGroup: %v", err)
+		}
+		if calls.modifyTargetGroup != 0 || calls.modifyAttributes != 1 {
+			t.Fatalf("ModifyTargetGroup/ModifyTargetGroupAttributes calls = %d/%d, want 0/1",
+				calls.modifyTargetGroup, calls.modifyAttributes)
+		}
+	})
+
+	t.Run("a new target group sets attributes without a describe", func(t *testing.T) {
+		var calls callCounts
+		mock := existingTG(healthCheckIntervalSeconds, nil, &calls)
+		mock.describeTargetGroupsFn = func(*elbv2.DescribeTargetGroupsInput) (*elbv2.DescribeTargetGroupsOutput, error) {
+			return nil, &elbv2types.TargetGroupNotFoundException{}
+		}
+		mock.createTargetGroupFn = func(*elbv2.CreateTargetGroupInput) (*elbv2.CreateTargetGroupOutput, error) {
+			return &elbv2.CreateTargetGroupOutput{TargetGroups: []elbv2types.TargetGroup{{
+				TargetGroupArn: aws.String(testTGExisting),
+			}}}, nil
+		}
+		if _, err := newSDKClient(mock).EnsureTargetGroup(ctx, testConfig(), testQuorum, 2379); err != nil {
+			t.Fatalf("EnsureTargetGroup: %v", err)
+		}
+		if calls.describeAttributes != 0 || calls.modifyTargetGroup != 0 || calls.modifyAttributes != 1 {
+			t.Fatalf("describe/modify/modifyAttributes calls = %d/%d/%d, want 0/0/1",
+				calls.describeAttributes, calls.modifyTargetGroup, calls.modifyAttributes)
+		}
+	})
+}
+
+// listenersFixture returns n listeners, every third one tagged for testQuorum.
+func listenersFixture(n int) (listeners []elbv2types.Listener, mine []string) {
+	for i := range n {
+		arn := fmt.Sprintf("listener-%d", i)
+		listeners = append(listeners, elbv2types.Listener{ListenerArn: aws.String(arn), Port: aws.Int32(int32(2379 + i))})
+		if i%3 == 0 {
+			mine = append(mine, arn)
+		}
+	}
+	return listeners, mine
+}
+
+func TestSDKDeleteQuorumBatchesDescribeTags(t *testing.T) {
+	ctx := context.Background()
+	listeners, mine := listenersFixture(45)
+
+	newMock := func(tagsFn func(*elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error), deleted *[]string) *mockELB {
+		mock := &mockELB{}
+		mock.describeLoadBalancersFn = func(*elbv2.DescribeLoadBalancersInput) (*elbv2.DescribeLoadBalancersOutput, error) {
+			return &elbv2.DescribeLoadBalancersOutput{LoadBalancers: []elbv2types.LoadBalancer{{
+				LoadBalancerArn: aws.String(testLBARN),
+			}}}, nil
+		}
+		mock.describeListenersFn = func(*elbv2.DescribeListenersInput) (*elbv2.DescribeListenersOutput, error) {
+			return &elbv2.DescribeListenersOutput{Listeners: listeners}, nil
+		}
+		mock.describeTagsFn = tagsFn
+		mock.deleteListenerFn = func(in *elbv2.DeleteListenerInput) (*elbv2.DeleteListenerOutput, error) {
+			*deleted = append(*deleted, aws.ToString(in.ListenerArn))
+			return &elbv2.DeleteListenerOutput{}, nil
+		}
+		return mock
+	}
+	describe := func(arns []string) *elbv2.DescribeTagsOutput {
+		out := &elbv2.DescribeTagsOutput{}
+		for _, arn := range arns {
+			quorum := "other"
+			if slices.Contains(mine, arn) {
+				quorum = testQuorum
+			}
+			out.TagDescriptions = append(out.TagDescriptions, elbv2types.TagDescription{
+				ResourceArn: aws.String(arn),
+				Tags:        []elbv2types.Tag{{Key: aws.String(testTagCluster), Value: aws.String(quorum)}},
+			})
+		}
+		return out
+	}
+
+	t.Run("45 listeners take 3 DescribeTags calls of at most 20", func(t *testing.T) {
+		var sizes []int
+		var deleted []string
+		mock := newMock(func(in *elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error) {
+			sizes = append(sizes, len(in.ResourceArns))
+			return describe(in.ResourceArns), nil
+		}, &deleted)
+		if err := newSDKClient(mock).DeleteQuorum(ctx, testConfig(), testQuorum); err != nil {
+			t.Fatalf("DeleteQuorum: %v", err)
+		}
+		if !slices.Equal(sizes, []int{20, 20, 5}) {
+			t.Fatalf("DescribeTags batch sizes = %v, want [20 20 5]", sizes)
+		}
+		if !slices.Equal(deleted, mine) {
+			t.Fatalf("deleted listeners = %v, want exactly the quorum's %v", deleted, mine)
+		}
+	})
+
+	t.Run("a vanished listener in a batch falls back to one call per listener", func(t *testing.T) {
+		var deleted []string
+		mock := newMock(func(in *elbv2.DescribeTagsInput) (*elbv2.DescribeTagsOutput, error) {
+			if slices.Contains(in.ResourceArns, "listener-1") {
+				return nil, &elbv2types.ListenerNotFoundException{}
+			}
+			return describe(in.ResourceArns), nil
+		}, &deleted)
+		if err := newSDKClient(mock).DeleteQuorum(ctx, testConfig(), testQuorum); err != nil {
+			t.Fatalf("DeleteQuorum: %v", err)
+		}
+		if !slices.Equal(deleted, mine) {
+			t.Fatalf("deleted listeners = %v, want exactly the quorum's %v", deleted, mine)
 		}
 	})
 }
