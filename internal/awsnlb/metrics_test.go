@@ -1,0 +1,166 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package awsnlb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
+	"github.com/aws/smithy-go"
+	dto "github.com/prometheus/client_model/go"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+)
+
+// stubHTTP answers every ELB request with the next canned response, so the
+// real SDK middleware stack runs without a network.
+type stubHTTP struct {
+	responses []*http.Response
+	requests  int
+}
+
+func (s *stubHTTP) Do(*http.Request) (*http.Response, error) {
+	resp := s.responses[min(s.requests, len(s.responses)-1)]
+	s.requests++
+	return resp, nil
+}
+
+func xmlResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"text/xml"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+const elbNamespace = "http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"
+
+func errorXML(code string) string {
+	return fmt.Sprintf(`<ErrorResponse xmlns=%q><Error><Type>Sender</Type><Code>%s</Code>`+
+		`<Message>Rate exceeded</Message></Error><RequestId>req-1</RequestId></ErrorResponse>`, elbNamespace, code)
+}
+
+func counterValue(t *testing.T, operation, outcome string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := apiCalls.WithLabelValues(operation, outcome).Write(&m); err != nil {
+		t.Fatalf("reading counter: %v", err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+func TestCallOutcome(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"no error", nil, outcomeSuccess},
+		{"Throttling", &smithy.GenericAPIError{Code: "Throttling"}, outcomeThrottled},
+		{"ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException"}, outcomeThrottled},
+		{"wrapped throttle", fmt.Errorf("operation error: %w", &smithy.GenericAPIError{Code: "Throttling"}), outcomeThrottled},
+		{"other API error", &smithy.GenericAPIError{Code: "AccessDenied"}, outcomeError},
+		{"transport error", errors.New("connection reset"), outcomeError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := callOutcome(tc.err); got != tc.want {
+				t.Fatalf("callOutcome(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAPICallsMetricIsRegistered(t *testing.T) {
+	// A vector with no children is not gathered; touch one.
+	apiCalls.WithLabelValues("DescribeTargetHealth", outcomeSuccess).Add(0)
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering controller-runtime registry: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() == "etcd_multicluster_aws_elb_api_calls_total" {
+			return
+		}
+	}
+	t.Fatal("etcd_multicluster_aws_elb_api_calls_total is not in metrics.Registry")
+}
+
+// TestCallCounterCountsEveryAttempt drives a real elbv2 client: the counter
+// sees each HTTP attempt (the unit of ELB API throttling), labelled with the
+// SDK operation name, including a throttle that a retry then absorbs.
+func TestCallCounterCountsEveryAttempt(t *testing.T) {
+	ctx := context.Background()
+	const op = "DescribeTargetHealth"
+	const emptyHealth = `<DescribeTargetHealthResponse xmlns="` + elbNamespace + `">` +
+		`<DescribeTargetHealthResult><TargetHealthDescriptions/></DescribeTargetHealthResult>` +
+		`<ResponseMetadata><RequestId>req-2</RequestId></ResponseMetadata></DescribeTargetHealthResponse>`
+
+	stub := &stubHTTP{responses: []*http.Response{
+		xmlResponse(http.StatusBadRequest, errorXML("Throttling")),
+		xmlResponse(http.StatusOK, emptyHealth),
+	}}
+	client := elbv2.NewFromConfig(aws.Config{
+		Region:           testRegion,
+		Credentials:      aws.AnonymousCredentials{},
+		HTTPClient:       stub,
+		APIOptions:       awsAPIOptions(),
+		RetryMaxAttempts: 2,
+	})
+
+	throttled := counterValue(t, op, outcomeThrottled)
+	success := counterValue(t, op, outcomeSuccess)
+	if _, err := client.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: aws.String(testTGARN)}); err != nil {
+		t.Fatalf("DescribeTargetHealth: %v", err)
+	}
+	if stub.requests != 2 {
+		t.Fatalf("HTTP attempts = %d, want 2 (throttle, then retry)", stub.requests)
+	}
+	if got := counterValue(t, op, outcomeThrottled) - throttled; got != 1 {
+		t.Errorf("throttled count delta = %v, want 1", got)
+	}
+	if got := counterValue(t, op, outcomeSuccess) - success; got != 1 {
+		t.Errorf("success count delta = %v, want 1", got)
+	}
+}
+
+func TestCallCounterCountsAPIError(t *testing.T) {
+	ctx := context.Background()
+	const op = "DescribeTargetHealth"
+	stub := &stubHTTP{responses: []*http.Response{xmlResponse(http.StatusForbidden, errorXML("AccessDenied"))}}
+	client := elbv2.NewFromConfig(aws.Config{
+		Region:           testRegion,
+		Credentials:      aws.AnonymousCredentials{},
+		HTTPClient:       stub,
+		APIOptions:       awsAPIOptions(),
+		RetryMaxAttempts: 1,
+	})
+
+	before := counterValue(t, op, outcomeError)
+	if _, err := client.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: aws.String(testTGARN)}); err == nil {
+		t.Fatal("DescribeTargetHealth must surface AccessDenied")
+	}
+	if got := counterValue(t, op, outcomeError) - before; got != 1 {
+		t.Errorf("error count delta = %v, want 1", got)
+	}
+}
