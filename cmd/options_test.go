@@ -17,7 +17,11 @@ limitations under the License.
 package main
 
 import (
+	"strings"
 	"testing"
+
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 )
 
 func TestAWSNLBConfig(t *testing.T) {
@@ -60,5 +64,53 @@ func TestCacheOptions(t *testing.T) {
 	}
 	if _, ok := got.DefaultNamespaces["hub2"]; !ok {
 		t.Fatalf("expected the cache scoped to hub2, got %v", got.DefaultNamespaces)
+	}
+}
+
+func TestEndpointOptions(t *testing.T) {
+	const fullRange = endpointalloc.DefaultPortRange
+	nlb := func(name string) *awsnlb.Config {
+		return awsnlbConfig("us-east-1", name, "vpc-123", "subnet-a", "", "")
+	}
+	cases := []struct {
+		name     string
+		rng      string
+		maxPool  int
+		cfg      *awsnlb.Config
+		want     endpointalloc.PortRange
+		wantText string // substring of the error; empty means success
+	}{
+		{name: "defaults without aws-nlb", rng: fullRange, maxPool: 10,
+			want: endpointalloc.PortRange{First: 2379, Last: 2428}},
+		{name: "external may use a wide range", rng: "20000-20999", maxPool: 10,
+			want: endpointalloc.PortRange{First: 20000, Last: 20999}},
+		{name: "fifty slots fit one NLB", rng: fullRange, maxPool: 10, cfg: nlb("eqo-vip"),
+			want: endpointalloc.PortRange{First: 2379, Last: 2428}},
+		{name: "a narrow range proves spill-over", rng: "2379-2381", maxPool: 10, cfg: nlb("eqo-vip"),
+			want: endpointalloc.PortRange{First: 2379, Last: 2381}},
+		{name: "fifty-one slots exceed the listener quota", rng: "2379-2429", maxPool: 10, cfg: nlb("eqo-vip"),
+			wantText: "50"},
+		{name: "pool base of 29 characters fits", rng: fullRange, maxPool: 10, cfg: nlb(strings.Repeat("a", 29)),
+			want: endpointalloc.PortRange{First: 2379, Last: 2428}},
+		{name: "pool base of 30 characters does not", rng: fullRange, maxPool: 10, cfg: nlb(strings.Repeat("a", 30)),
+			wantText: "29"},
+		{name: "malformed range", rng: "2379", maxPool: 10, wantText: "--endpoint-port-range"},
+		{name: "reversed range", rng: "2428-2379", maxPool: 10, wantText: "--endpoint-port-range"},
+		{name: "max pool of zero", rng: fullRange, maxPool: 0, wantText: "--aws-nlb-max-pool"},
+		{name: "max pool beyond the 50 member names", rng: fullRange, maxPool: 51, wantText: "--aws-nlb-max-pool"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := endpointOptions(c.rng, c.maxPool, c.cfg)
+			if c.wantText != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantText) {
+					t.Fatalf("endpointOptions = %v, want an error containing %q", err, c.wantText)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("endpointOptions = %+v, %v; want %+v", got, err, c.want)
+			}
+		})
 	}
 }

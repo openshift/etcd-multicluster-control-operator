@@ -47,6 +47,7 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fips"
 	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
@@ -65,6 +66,10 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+// awsnlbListenerQuota is the AWS listener quota of one NLB; it is not
+// adjustable, so it bounds the endpoint port range of an aws-nlb pool.
+const awsnlbListenerQuota = 50
+
 // nolint:gocyclo
 func main() {
 	var metricsAddr string
@@ -79,6 +84,8 @@ func main() {
 	var watchNamespace string
 	var awsRegion, awsSTSRoleARN, awsNLBName, awsNLBVPCID, awsNLBSubnets string
 	var awsNLBAssumeRoleARN, awsNLBExternalID string
+	var endpointPortRange string
+	var awsNLBMaxPool int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -106,7 +113,7 @@ func main() {
 		"Restrict the controller cache to one namespace (empty watches all). "+
 			"Multiple hubs on one management cluster use this to own disjoint quorums.")
 	flag.StringVar(&awsRegion, "aws-region", "",
-		"AWS region of the operator-owned fleet NLB, and the default region for "+
+		"AWS region of the operator-owned NLB pool, and the default region for "+
 			"Dataplanes using spec.sts when their own region is empty. Setting the "+
 			"--aws-nlb-* flags together enables the aws-nlb endpoint provider; quorums "+
 			"selecting it without these flags report ProviderNotConfigured.")
@@ -115,18 +122,27 @@ func main() {
 			"their own spec.sts.roleARN is empty. A Dataplane's roleARN overrides this "+
 			"flag for that plane. No bare role names are resolved.")
 	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
-		"Name of the operator-owned fleet NLB (at most 32 characters, conventionally <fleet>-vip).")
+		"Base name of the operator-owned NLB pool (at most 29 characters, conventionally <fleet>-vip): "+
+			"pool member i is <base>-<i>, for example eqo-vip-0, eqo-vip-1.")
 	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
-		"VPC ID the fleet NLB lives in — a member VPC, never only the management cluster's (ADR-0010).")
+		"VPC ID the NLB pool lives in — a member VPC, never only the management cluster's (ADR-0010).")
 	flag.StringVar(&awsNLBSubnets, "aws-nlb-subnets", "",
-		"Comma-separated private subnet IDs the fleet NLB is placed across.")
+		"Comma-separated private subnet IDs each pool NLB is placed across.")
 	flag.StringVar(&awsNLBAssumeRoleARN, "aws-nlb-assume-role-arn", "",
-		"IAM role ARN to assume for fleet NLB operations when the NLB lives in a "+
+		"IAM role ARN to assume for pool NLB operations when the NLBs live in a "+
 			"different AWS account than the management cluster. Empty keeps the default "+
 			"credential chain (IRSA, environment or shared profile).")
 	flag.StringVar(&awsNLBExternalID, "aws-nlb-external-id", "",
 		"External ID the assumed role's trust policy requires. Ignored unless "+
 			"--aws-nlb-assume-role-arn is set.")
+	flag.StringVar(&endpointPortRange, "endpoint-port-range", endpointalloc.DefaultPortRange,
+		"Inclusive first-last range every quorum's client port is assigned from, for both endpoint "+
+			"providers. With aws-nlb the range is the listener-port set of each pool NLB, so its size "+
+			"must be at most 50 (the NLB listener quota); with external it is the port set of the "+
+			"declared VIP host.")
+	flag.IntVar(&awsNLBMaxPool, "aws-nlb-max-pool", endpointalloc.DefaultMaxPool,
+		"Most NLBs the aws-nlb pool may grow to (1-50). A quorum that finds every port of every pool "+
+			"NLB taken reports EndpointReady=False/PoolExhausted.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -151,6 +167,11 @@ func main() {
 	// when every flag is present, so a kind or external-VIP deployment
 	// never touches AWS (ADR-0031).
 	awsnlbCfg := awsnlbConfig(awsRegion, awsNLBName, awsNLBVPCID, awsNLBSubnets, awsNLBAssumeRoleARN, awsNLBExternalID)
+	portRange, err := endpointOptions(endpointPortRange, awsNLBMaxPool, awsnlbCfg)
+	if err != nil {
+		setupLog.Error(err, "Invalid endpoint flags")
+		os.Exit(1)
+	}
 	var nlbClient awsnlb.Client
 	if awsnlbCfg != nil && awsnlbCfg.Configured() {
 		nlb, err := awsnlb.NewClient(context.Background(), *awsnlbCfg)
@@ -269,6 +290,8 @@ func main() {
 		Scheme:        mgr.GetScheme(),
 		AWSNLB:        awsnlbCfg,
 		NLBClient:     nlbClient,
+		PortRange:     portRange,
+		MaxNLBPool:    awsNLBMaxPool,
 		AWSRegion:     awsRegion,
 		AWSSTSRoleARN: awsSTSRoleARN,
 	}).SetupWithManager(mgr); err != nil {
@@ -318,7 +341,7 @@ func main() {
 // management cluster with disjoint quorum ownership (ADR-0009): each hub
 // watches only its own namespace, so two hubs never reconcile the same
 // EtcdCluster. An empty value keeps the cache cluster-wide.
-// awsnlbConfig builds the fleet NLB configuration from the operator
+// awsnlbConfig builds the NLB pool configuration from the operator
 // flags. No flag set means the provider is absent (nil), so quorums using
 // provider aws-nlb report ProviderNotConfigured. A partial set still
 // yields a Config so the startup log can report exactly what is missing.
@@ -340,6 +363,37 @@ func awsnlbConfig(region, name, vpcID, subnets, assumeRoleARN, externalID string
 		AssumeRoleARN:    assumeRoleARN,
 		ExternalID:       externalID,
 	}
+}
+
+// endpointOptions parses and validates the endpoint flags. The port range
+// feeds both providers' allocator; with the aws-nlb provider configured its
+// size is the number of listeners per pool NLB, which AWS caps at 50, and the
+// pool base must leave room for the "-<index>" suffix inside the 32-character
+// NLB name limit.
+func endpointOptions(portRange string, maxPool int, nlb *awsnlb.Config) (endpointalloc.PortRange, error) {
+	rng, err := endpointalloc.ParsePortRange(portRange)
+	if err != nil {
+		return endpointalloc.PortRange{}, fmt.Errorf("--endpoint-port-range: %w", err)
+	}
+	if maxPool < 1 || maxPool > awsnlb.MaxPoolSize {
+		return endpointalloc.PortRange{}, fmt.Errorf("--aws-nlb-max-pool %d must be between 1 and %d",
+			maxPool, awsnlb.MaxPoolSize)
+	}
+	if nlb == nil {
+		return rng, nil
+	}
+	if len(nlb.LoadBalancerName) > awsnlb.MaxPoolBaseLength {
+		return endpointalloc.PortRange{}, fmt.Errorf(
+			"--aws-nlb-name %q has %d characters; at most %d "+
+				"(pool members are <name>-<index> within the 32-character NLB name limit)",
+			nlb.LoadBalancerName, len(nlb.LoadBalancerName), awsnlb.MaxPoolBaseLength)
+	}
+	if nlb.Configured() && rng.Size() > awsnlbListenerQuota {
+		return endpointalloc.PortRange{}, fmt.Errorf(
+			"--endpoint-port-range %s has %d ports; with the aws-nlb provider at most %d (the listener quota of one NLB)",
+			rng, rng.Size(), awsnlbListenerQuota)
+	}
+	return rng, nil
 }
 
 func cacheOptions(namespace string) cache.Options {
