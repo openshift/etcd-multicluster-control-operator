@@ -82,6 +82,12 @@ type Config struct {
 	// ExternalID is the external ID the assumed role's trust policy may
 	// require. Ignored unless RoleARN is set (parity with awsnlb).
 	ExternalID string
+	// QPS and Burst are the client-side rate limit of the plane's
+	// Kubernetes client (the operator's --dataplane-qps/--dataplane-burst).
+	// Zero keeps the client-go defaults (5 and 10). They do not select the
+	// cluster, so no cache key uses them.
+	QPS   float32
+	Burst int
 }
 
 // eksAPI is the subset of *eks.Client used here, so tests stay offline.
@@ -272,6 +278,8 @@ func (b *builder) restConfig(ctx context.Context) (*rest.Config, error) {
 	}
 	return &rest.Config{
 		Host:            info.endpoint,
+		QPS:             b.cfg.QPS,
+		Burst:           b.cfg.Burst,
 		TLSClientConfig: rest.TLSClientConfig{CAData: info.caData},
 		WrapTransport: func(base http.RoundTripper) http.RoundTripper {
 			return &roundTripper{base: base, token: b.token}

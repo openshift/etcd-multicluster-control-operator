@@ -329,3 +329,61 @@ func TestDataplaneCacheZonesErrors(t *testing.T) {
 		}
 	})
 }
+
+const testKubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- name: plane
+  cluster:
+    server: https://plane.example.test:6443
+contexts:
+- name: plane
+  context: {cluster: plane, user: admin}
+current-context: plane
+users:
+- name: admin
+  user: {token: test}
+`
+
+// TestDataplaneCachePlaneLimits covers --dataplane-qps/--dataplane-burst on
+// both client builders: the STS path carries them on the awssts.Config, the
+// kubeconfig path sets them on the parsed rest.Config. Unset keeps client-go's
+// defaults (zero values).
+func TestDataplaneCachePlaneLimits(t *testing.T) {
+	limits := PlaneLimits{QPS: 50, Burst: 100}
+
+	t.Run("sts", func(t *testing.T) {
+		builder := &fakeSTSBuilder{client: fake.NewClientBuilder().Build(), endpoint: testEndpoint}
+		cache := newDataplaneCache("us-east-2", "")
+		cache.limits = limits
+		cache.buildSTS = builder.build
+		if _, err := cache.dpClient(context.Background(), nil, stsDataplane("", testRoleARN)); err != nil {
+			t.Fatalf("dpClient() error: %v", err)
+		}
+		if got := builder.configs[0]; got.QPS != 50 || got.Burst != 100 {
+			t.Errorf("awssts.Config QPS/Burst = %v/%d, want 50/100", got.QPS, got.Burst)
+		}
+	})
+
+	t.Run("kubeconfig", func(t *testing.T) {
+		cache := newDataplaneCache("", "")
+		cache.limits = limits
+		cfg, err := cache.kubeconfigRESTConfig([]byte(testKubeconfig))
+		if err != nil {
+			t.Fatalf("kubeconfigRESTConfig() error: %v", err)
+		}
+		if cfg.QPS != 50 || cfg.Burst != 100 {
+			t.Errorf("rest.Config QPS/Burst = %v/%d, want 50/100", cfg.QPS, cfg.Burst)
+		}
+	})
+
+	t.Run("unset", func(t *testing.T) {
+		cfg, err := newDataplaneCache("", "").kubeconfigRESTConfig([]byte(testKubeconfig))
+		if err != nil {
+			t.Fatalf("kubeconfigRESTConfig() error: %v", err)
+		}
+		if cfg.QPS != 0 || cfg.Burst != 0 {
+			t.Errorf("unset limits must leave the client-go defaults, got QPS/Burst %v/%d", cfg.QPS, cfg.Burst)
+		}
+	})
+}

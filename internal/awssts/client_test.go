@@ -227,6 +227,30 @@ func TestRestConfigTLS(t *testing.T) {
 	}
 }
 
+// The client-go defaults (QPS 5, burst 10) are one worker's fan-out across a
+// plane; the operator's --dataplane-qps/--dataplane-burst ride on the Config.
+func TestRestConfigClientRateLimit(t *testing.T) {
+	fake := &fakeEKS{endpoint: "https://limits.eks.amazonaws.com", ca: base64.StdEncoding.EncodeToString([]byte("ca"))}
+
+	b := testBuilder(t, fake)
+	b.cfg.QPS, b.cfg.Burst = 50, 100
+	cfg, err := b.restConfig(context.Background())
+	if err != nil {
+		t.Fatalf("restConfig() error: %v", err)
+	}
+	if cfg.QPS != 50 || cfg.Burst != 100 {
+		t.Errorf("QPS/Burst = %v/%d, want 50/100", cfg.QPS, cfg.Burst)
+	}
+
+	unset, err := testBuilder(t, fake).restConfig(context.Background())
+	if err != nil {
+		t.Fatalf("restConfig() error: %v", err)
+	}
+	if unset.QPS != 0 || unset.Burst != 0 {
+		t.Errorf("an unset limit must leave the client-go defaults, got QPS/Burst %v/%d", unset.QPS, unset.Burst)
+	}
+}
+
 func TestDescribeClusterCached(t *testing.T) {
 	now := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
 	fake := &fakeEKS{endpoint: "https://abc.eks.amazonaws.com", ca: base64.StdEncoding.EncodeToString([]byte("ca"))}
