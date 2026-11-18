@@ -146,8 +146,11 @@ type EtcdClusterReconciler struct {
 	nlbOnce sync.Once
 
 	// updateGateTimeout and updateGateInterval bound one member's health
-	// gate during a controlled update. Zero uses the package defaults;
-	// tests shrink them so a failing gate returns quickly.
+	// gate during a controlled update; the timeout is also how long an
+	// in-place successor has to gate before it is rolled back (ADR-0044
+	// D4). Zero uses the package defaults; tests shrink them so a failing
+	// gate returns quickly, or stretch the timeout so a fresh successor is
+	// never past its deadline.
 	updateGateTimeout  time.Duration
 	updateGateInterval time.Duration
 

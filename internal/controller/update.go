@@ -40,7 +40,11 @@ import (
 )
 
 const (
-	updateGateTimeout  = 180 * time.Second // per member
+	// updateGateTimeout is the gate budget per member: the replacement
+	// engine's blocking gates wait that long, and an in-place step's
+	// successor is past its deadline that long after it was created
+	// (stepDeadlinePassed).
+	updateGateTimeout  = 180 * time.Second
 	updateGateInterval = 5 * time.Second
 
 	// patchDeleteTimeout bounds the wait for a patch-replaced Member's
@@ -176,18 +180,22 @@ func recordApplied(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alph
 // on the success path of a roll, never by fall-through; a non-zero
 // requeue result is returned for the caller to hand back unchanged.
 //
-// A failed gate stops the roll for THIS pass (ND6): an in-place member is
-// rolled back first, Updating reads False/HealthGateFailed naming the
-// member, the applied state stays where it was, and the error is
-// returned. Nothing holds the roll: controller-runtime requeues the
-// quorum under its default per-object exponential backoff (5ms doubling
-// to a 1000s ceiling, reset by the next successful pass), and the next
-// pass classifies afresh and retries — re-gating every member already at
-// target, restarting or replacing only the rest. Each in-place attempt
-// costs a restart window and a rollback, and a failed attempt itself
-// spans at least two gate budgets, so retries are minutes apart from the
-// start and settle at the ceiling. A spec change takes effect on the next
-// pass like any other (ADR-0040).
+// The in-place mechanic is a step machine (ADR-0044): each pass acts on at
+// most one member and returns, so a roll takes several passes and the
+// quorum's MembersReady and QuorumHealthy gates stand between every two
+// steps. A successor that has not gated by its deadline is rolled back —
+// by the pre-gate hook when the quorum is held earlier in the pass, by the
+// step otherwise — Updating reads False/HealthGateFailed naming the
+// member, the applied state stays where it was, and the error is returned
+// (ND6, ADR-0040 V7). Nothing holds the roll: controller-runtime requeues
+// the quorum under its default per-object exponential backoff (5ms
+// doubling to a 1000s ceiling, reset by the next successful pass), and a
+// later pass classifies afresh and retries the step — re-gating every
+// member already at target, replacing only the rest. Each in-place attempt
+// costs a restart window and a rollback, and a failed attempt itself spans
+// at least one gate budget, so retries are minutes apart from the start
+// and settle at the ceiling. A spec change takes effect on the next pass
+// like any other (ADR-0040).
 func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
 
@@ -953,7 +961,9 @@ type quorumProbe interface {
 
 // gateCadence bounds one member's health gate: the reconciler's fields
 // when set (tests shrink them so a failing gate returns quickly), the
-// package defaults otherwise.
+// package defaults otherwise. The timeout is also the in-place step's
+// deadline (stepDeadlinePassed); the interval is only the blocking gates'
+// poll.
 func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) {
 	if r.updateGateTimeout > 0 {
 		timeout = r.updateGateTimeout
@@ -1507,9 +1517,10 @@ func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etc
 	// strands the successor — its pod waits on the bootstrap flags, so it
 	// never turns ready, and the passes that would retry this refresh stop
 	// at MembersStarting before the update phase (observed live on EKS:
-	// act A4's successor waited until the suite was stopped). Everything
-	// else in the successor's spec was saved from its predecessor, so the
-	// list and its state are the whole write.
+	// act A4's successor waited until the suite was stopped) — which is why
+	// the pre-gate hook retries it before that gate (ADR-0044 D5).
+	// Everything else in the successor's spec was saved from its
+	// predecessor, so the list and its state are the whole write.
 	base := qm.DeepCopy()
 	qm.Spec.InitialCluster = want
 	qm.Spec.InitialClusterState = state
