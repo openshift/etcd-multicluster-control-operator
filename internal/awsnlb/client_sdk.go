@@ -103,12 +103,29 @@ type sdkClient struct {
 // the source credentials and the client instead assumes that role, which is
 // how a management account reaches a fleet NLB in a data-plane account.
 func NewClient(ctx context.Context, cfg Config) (Client, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.Region))
+	awsCfg, err := loadAWSConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config for region %s: %w", cfg.Region, err)
+		return nil, err
 	}
 	awsCfg.Credentials = credentialsFor(awsCfg, cfg)
 	return newSDKClient(elbv2.NewFromConfig(awsCfg)), nil
+}
+
+// loadAWSConfig resolves the default AWS config for cfg's region with the
+// operator's ELB call policy (#37): adaptive client-side rate limiting with
+// bounded retries, so throttled calls back off instead of hammering the
+// account-wide bucket, and the call-counter middleware.
+func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithRegion(cfg.Region),
+		awsconfig.WithRetryMode(aws.RetryModeAdaptive),
+		awsconfig.WithRetryMaxAttempts(retryMaxAttempts),
+	)
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("loading AWS config for region %s: %w", cfg.Region, err)
+	}
+	awsCfg.APIOptions = append(awsCfg.APIOptions, awsAPIOptions()...)
+	return awsCfg, nil
 }
 
 // credentialsFor resolves the credentials the ELBv2 client uses. With no

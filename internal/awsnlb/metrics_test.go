@@ -164,3 +164,22 @@ func TestCallCounterCountsAPIError(t *testing.T) {
 		t.Errorf("error count delta = %v, want 1", got)
 	}
 }
+
+func TestLoadAWSConfigRetriesAdaptively(t *testing.T) {
+	awsCfg, err := loadAWSConfig(context.Background(), testConfig())
+	if err != nil {
+		t.Fatalf("loadAWSConfig: %v", err)
+	}
+	if awsCfg.RetryMode != aws.RetryModeAdaptive {
+		t.Errorf("RetryMode = %q, want %q", awsCfg.RetryMode, aws.RetryModeAdaptive)
+	}
+	if awsCfg.RetryMaxAttempts != 6 {
+		t.Errorf("RetryMaxAttempts = %d, want 6", awsCfg.RetryMaxAttempts)
+	}
+	if awsCfg.Region != testRegion {
+		t.Errorf("Region = %q, want %q", awsCfg.Region, testRegion)
+	}
+	if len(awsCfg.APIOptions) == 0 {
+		t.Error("the ELB call counter middleware is not installed")
+	}
+}
