@@ -670,6 +670,8 @@ var _ = Describe("in-place update engine (#42)", func() {
 		reported map[int]string
 		// seen accumulates the events the recorder has been drained of.
 		seen []string
+		// probes is the number of quorum probes the last update pass built.
+		probes int
 	)
 
 	// newReconciler builds a reconciler with no memory of any earlier one: a
@@ -822,26 +824,23 @@ var _ = Describe("in-place update engine (#42)", func() {
 		return st
 	}
 
-	// runUpdateWith runs one update pass whose roll probes through roll
-	// and whose post-roll refresh probes through refresh.
-	runUpdateWith := func(roll, refresh quorumProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
-		calls := 0
+	// runUpdateOn runs one update pass over st, probing the quorum through
+	// probe; probes counts the probes the pass built.
+	runUpdateOn := func(probe quorumProbe, st *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
+		probes = 0
 		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
-			calls++
-			if calls > 1 {
-				return refresh, nil
-			}
-			return roll, nil
+			probes++
+			return probe, nil
 		}
 		ps, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
-		st := buildStatus()
-		res, err := r.reconcileUpdate(ctx, q, ps, st)
-		return st, res, err
+		return r.reconcileUpdate(ctx, q, ps, st)
 	}
 
 	runUpdate := func(probe quorumProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
-		return runUpdateWith(probe, probe)
+		st := buildStatus()
+		res, err := runUpdateOn(probe, st)
+		return st, res, err
 	}
 
 	liveQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
@@ -1336,11 +1335,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(m.Spec.Image).To(Equal(newImage))
 		})
 
-		It("publishes the members' live endpoints, health and versions after a roll that moved their ports", func() {
-			// Every successor's Service is recreated with new NodePorts.
-			// The status the pass started from names the pre-roll ports;
-			// keyed by them, every member would publish dead endpoints,
-			// Health=Unknown and an empty serverVersion until the next pass.
+		It("publishes what the pass observed on the pass that completes a roll that moved the members' ports, probing once", func() {
+			// Every successor's Service is recreated with new NodePorts. The
+			// pass that completes the roll acted on no member, so the status
+			// observeMembers built from the Members at its start already names
+			// the live ports; the phase publishes it as it stands and does not
+			// probe the quorum a second time to rebuild it.
 			movedClient := func(i int) int32 { return 32000 + int32(i) }
 			movedPeer := func(i int) int32 { return 31000 + int32(i) }
 			movedEp := func(i int) string { return fmt.Sprintf("https://%s:%d", ip(i), movedClient(i)) }
@@ -1356,18 +1356,31 @@ var _ = Describe("in-place update engine (#42)", func() {
 			for i := 1; i <= 3; i++ {
 				probe.statuses[movedEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: 3}
 			}
-
-			st, _, err := rollOut(probe)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(st.AppliedImage).To(Equal(newImage))
-			Expect(st.Endpoints).To(Equal([]string{movedEp(1), movedEp(2), movedEp(3)}))
-			for i := 1; i <= 3; i++ {
-				ms := st.MemberStatuses[i-1]
-				Expect(ms.ClientEndpoint).To(Equal(movedEp(i)), "member %d publishes its new client endpoint", i)
-				Expect(ms.PeerEndpoint).To(Equal(fmt.Sprintf("https://%s:%d", ip(i), movedPeer(i))))
-				Expect(ms.ServerVersion).To(Equal(fixtureVersion), "member %d reports its operand version", i)
-				Expect(ms.Health).To(Equal("Healthy"))
+			for pass := 1; pass <= 3; pass++ {
+				_, res, err := runUpdate(probe)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.RequeueAfter).To(Equal(requeuePKI), "pass %d", pass)
 			}
+
+			By("the done pass, over the status the next pass's observeMembers builds from the live Members")
+			st := buildStatus()
+			st.Endpoints = nil
+			for i := range st.MemberStatuses {
+				ms := &st.MemberStatuses[i]
+				ms.ClientEndpoint = movedEp(i + 1)
+				ms.PeerEndpoint = fmt.Sprintf("https://%s:%d", ip(i+1), movedPeer(i+1))
+				ms.Health = "Healthy"
+				st.Endpoints = append(st.Endpoints, ms.ClientEndpoint)
+			}
+			want := st.DeepCopy()
+			res, err := runUpdateOn(probe, st)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(probes).To(Equal(1), "one probe: the roll's own; no post-roll refresh")
+			Expect(st.AppliedImage).To(Equal(newImage))
+			want.AppliedImage, want.AppliedVersion = newImage, oldDelivered
+			Expect(st.Endpoints).To(Equal(want.Endpoints))
+			Expect(st.MemberStatuses).To(Equal(want.MemberStatuses), "endpoints, health and versions are published as observed")
 		})
 	})
 
@@ -1638,11 +1651,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 	})
 
 	Context("placementEndpoints (#43)", func() {
-		It("names the same client endpoints liveMemberEndpoints reads from the Member objects", func() {
-			// Four shapes the two readers must agree on: a published member, a
-			// member whose Service has not published its client NodePort, a
-			// retiring member, and an in-flight successor (the replacement
-			// engine probes through it, so it stays in the set).
+		It("names the client endpoints of the non-retiring members that published one", func() {
+			// Four shapes: a published member, a member whose Service has not
+			// published its client NodePort, a retiring member, and an
+			// in-flight successor (the replacement engine probes through it,
+			// so it stays in the set). Every update probe is built from this
+			// set, with no read of the Member objects.
 			newPlane(1, nil, liveMember(1, oldImage, true))
 			unpublished := liveMember(2, oldImage, true)
 			unpublished.Status.ClientNodePort = 0
@@ -1665,9 +1679,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
 
-			got := placementEndpoints(ps)
-			Expect(got).To(Equal(liveClientURLs(r.liveMemberEndpoints(ctx, q, ps))))
-			Expect(got).To(Equal([]string{clientEp(1), clientEp(1)}),
+			Expect(placementEndpoints(ps)).To(Equal([]string{clientEp(1), clientEp(1)}),
 				"the published member and the in-flight successor; not the unpublished or the retiring member")
 		})
 	})
