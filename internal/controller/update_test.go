@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,6 +178,114 @@ func TestGateSatisfied(t *testing.T) {
 	}
 }
 
+// TestGateUnmet pins the reason each unmet observation reports: the step
+// machine surfaces it in the Updating condition while it waits, and
+// gateSatisfied is exactly "no reason".
+func TestGateUnmet(t *testing.T) {
+	const (
+		target = "img-new"
+		ep     = "https://10.0.0.1:30001"
+	)
+	raft := &etcdserverpb.Member{ID: 1, Name: "q-dp1", ClientURLs: []string{ep}}
+	baseline := []uint64{1, 2, 3}
+	ready := metav1.ConditionTrue
+
+	tests := []struct {
+		name   string
+		member *memberv1alpha1.Member
+		raft   *etcdserverpb.Member
+		snap   *healthSnapshot
+		ids    []uint64
+		want   string // substring of the reason; "" means satisfied
+	}{
+		{"no Member", nil, raft, gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "Member is not readable"},
+		{"not on the target image", gatedMember("img-old", ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "reports image img-old, not img-new"},
+		{"pod not ready", gatedMember(target, metav1.ConditionFalse), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "pod is not ready"},
+		{"no raft entry", gatedMember(target, ready), nil,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "not in the raft member list"},
+		{"learner", gatedMember(target, ready), &etcdserverpb.Member{ID: 9, IsLearner: true},
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, "still a learner"},
+		{"quorum unhealthy", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, false), baseline, "quorum is not healthy"},
+		{"member set changed", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), []uint64{1, 2, 3, 4}, "member set changed"},
+		{"version disagrees", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: updEtcdDrift}, true), baseline, "reports etcd " + updEtcdDrift},
+		{"satisfied", gatedMember(target, ready), raft,
+			gatedSnapshot(map[string]string{ep: fixtureVersion}, true), baseline, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := gateUnmet(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion)
+			if tt.want == "" {
+				if got != "" {
+					t.Fatalf("gateUnmet() = %q, want satisfied", got)
+				}
+			} else if !strings.Contains(got, tt.want) {
+				t.Fatalf("gateUnmet() = %q, want it to contain %q", got, tt.want)
+			}
+			if sat := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion); sat != (got == "") {
+				t.Fatalf("gateSatisfied() = %v disagrees with gateUnmet() = %q", sat, got)
+			}
+		})
+	}
+}
+
+// TestStepDeadlinePassed pins the watchdog's clock (ADR-0044 D4): a pure
+// function of the quorum and the Member, so it survives an operator restart.
+func TestStepDeadlinePassed(t *testing.T) {
+	const (
+		spec    = "img-new"
+		applied = "img-old"
+		timeout = 180 * time.Second
+	)
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	created := func(age time.Duration) metav1.Time { return metav1.NewTime(now.Add(-age)) }
+	successor := func(image string, age time.Duration, annotated bool) *memberv1alpha1.Member {
+		m := &memberv1alpha1.Member{}
+		m.Spec.Image = image
+		m.CreationTimestamp = created(age)
+		if annotated {
+			m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid-predecessor"}
+		}
+		return m
+	}
+	quorum := func(specImage, appliedImage string) *etcdclusterv1alpha1.EtcdCluster {
+		q := &etcdclusterv1alpha1.EtcdCluster{}
+		q.Spec.Image = specImage
+		q.Status.AppliedImage = appliedImage
+		return q
+	}
+
+	tests := []struct {
+		name string
+		q    *etcdclusterv1alpha1.EtcdCluster
+		m    *memberv1alpha1.Member
+		want bool
+	}{
+		{"no replaced-from annotation: not a roll's successor", quorum(spec, applied), successor(spec, time.Hour, false), false},
+		{"member still on the applied image (a rollback's successor)", quorum(spec, applied), successor(applied, time.Hour, true), false},
+		{"image already applied: the roll is over", quorum(spec, spec), successor(spec, time.Hour, true), false},
+		{"nothing applied yet (fresh cluster): nothing to roll back to", quorum(spec, ""), successor(spec, time.Hour, true), false},
+		{"within the deadline", quorum(spec, applied), successor(spec, timeout-time.Second, true), false},
+		{"exactly at the deadline", quorum(spec, applied), successor(spec, timeout, true), false},
+		{"past the deadline", quorum(spec, applied), successor(spec, timeout+time.Second, true), true},
+		{"no creationTimestamp: the age is unknown, never past", quorum(spec, applied), &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid"}},
+			Spec:       memberv1alpha1.MemberSpec{Image: spec},
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stepDeadlinePassed(tt.q, tt.m, now, timeout); got != tt.want {
+				t.Errorf("stepDeadlinePassed() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTrailingEtcdVersion(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -327,6 +436,10 @@ const (
 	updPodRunning = "PodRunning"
 	updRunning    = "Running"
 
+	// uidSuccessor is the UID the specs give an in-flight replacement's
+	// successor Member.
+	uidSuccessor = "uid-successor"
+
 	// Delivered rungs and operand versions the update specs move between
 	// (the healthy quorum runs fixtureVersion).
 	oldDelivered   = "5.0.0"
@@ -341,6 +454,23 @@ type planeClient struct {
 	actions  []string
 	retained []bool // spec.retainData of the stored object at each patch
 	created  int
+	// age backdates the creationTimestamp the plane stamps on a created
+	// Member (the API server always stamps one; the fake does not): the
+	// in-place step's deadline reads it.
+	age time.Duration
+	// deleteLag keeps a deleted Member visible to this many reads before it
+	// is gone, the way its finalizer holds it while the retained data is
+	// released. goneChecks counts the reads that still saw it, and
+	// createdBeforeGone records a Member created while its predecessor was
+	// still visible: together they show a pass awaited the delete and
+	// created the successor inside itself.
+	deleteLag         int
+	lagging           *client.ObjectKey
+	lagLeft           int
+	goneChecks        int
+	createdBeforeGone bool
+	// onCreate runs after a Member is created and settled.
+	onCreate func()
 	// canaryVersion settles a created canary pod as succeeded with this
 	// etcd version's --version output, the way a plane's kubelet would;
 	// empty leaves the pod pending.
@@ -368,7 +498,29 @@ func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client
 	return nil
 }
 
+func (p *planeClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if p.lagging != nil && *p.lagging == key {
+		if p.lagLeft > 0 {
+			p.lagLeft--
+			p.goneChecks++
+			return p.Client.Get(ctx, key, obj, opts...) // still held by its finalizer
+		}
+		victim := &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		if err := p.Client.Delete(ctx, victim); err != nil {
+			return err
+		}
+		p.lagging = nil
+	}
+	return p.Client.Get(ctx, key, obj, opts...)
+}
+
 func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if m, ok := obj.(*memberv1alpha1.Member); ok && p.deleteLag > 0 {
+		key := client.ObjectKeyFromObject(m)
+		p.lagging, p.lagLeft = &key, p.deleteLag
+		p.actions = append(p.actions, actDelete)
+		return nil
+	}
 	if err := p.Client.Delete(ctx, obj, opts...); err != nil {
 		return err
 	}
@@ -388,6 +540,12 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		p.created++
 		m.UID = types.UID(fmt.Sprintf("uid-created-%d", p.created))
 	}
+	if m, ok := obj.(*memberv1alpha1.Member); ok && m.CreationTimestamp.IsZero() {
+		m.CreationTimestamp = metav1.NewTime(time.Now().Add(-p.age))
+	}
+	if _, ok := obj.(*memberv1alpha1.Member); ok && p.lagging != nil {
+		p.createdBeforeGone = true
+	}
 	if err := p.Client.Create(ctx, obj, opts...); err != nil {
 		return err
 	}
@@ -402,6 +560,9 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		if err := p.Update(ctx, m); err != nil {
 			return err
 		}
+	}
+	if _, ok := obj.(*memberv1alpha1.Member); ok && p.onCreate != nil {
+		p.onCreate()
 	}
 	// A canary pod settles the moment it is created when the plane
 	// simulates the binary executing (#44): the next pass reads a
@@ -425,6 +586,40 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		}
 	}
 	return nil
+}
+
+// countEventsFor counts the recorded events ("<type> <reason> <message>") with
+// the reason whose message contains text.
+func countEventsFor(recorded []string, reason, text string) int {
+	n := 0
+	for _, e := range recorded {
+		if strings.Contains(e, " "+reason+" ") && strings.Contains(e, text) {
+			n++
+		}
+	}
+	return n
+}
+
+// unlistable answers every etcd read but the membership, which fails: a
+// quorum that is reachable on paper and answers nothing.
+type unlistable struct{ *gateProbe }
+
+func (u *unlistable) MemberList(context.Context, ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	return nil, errors.New("etcdserver: request timed out")
+}
+
+// flakyList answers like its gateProbe until failing is set, then no longer
+// lists the membership: a quorum that stops answering mid-pass.
+type flakyList struct {
+	*gateProbe
+	failing bool
+}
+
+func (f *flakyList) MemberList(ctx context.Context, opts ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	if f.failing {
+		return nil, errors.New("etcdserver: no leader")
+	}
+	return f.gateProbe.MemberList(ctx, opts...)
 }
 
 // gateProbe answers the update engine's etcd reads: membership from a
@@ -473,11 +668,15 @@ var _ = Describe("in-place update engine (#42)", func() {
 		// reported overrides the operand version member i reports in the
 		// status the pass starts from (fixtureVersion when unset).
 		reported map[int]string
+		// seen accumulates the events the recorder has been drained of.
+		seen []string
+		// probes is the number of quorum probes the last update pass built.
+		probes int
 	)
 
-	BeforeEach(func() {
-		remote = map[string]client.Client{}
-		reported = map[int]string{}
+	// newReconciler builds a reconciler with no memory of any earlier one: a
+	// fresh dataplane cache over the same planes and the same recorder.
+	newReconciler := func() *EtcdClusterReconciler {
 		cache := newDataplaneCache(testAWSRegion, "")
 		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
 			c, ok := remote[cfg.ClusterName]
@@ -486,11 +685,18 @@ var _ = Describe("in-place update engine (#42)", func() {
 			}
 			return c, "https://" + cfg.ClusterName, nil
 		}
-		events = record.NewFakeRecorder(100)
-		r = &EtcdClusterReconciler{
+		return &EtcdClusterReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache, Recorder: events,
 			updateGateTimeout: 300 * time.Millisecond, updateGateInterval: 20 * time.Millisecond,
 		}
+	}
+
+	BeforeEach(func() {
+		remote = map[string]client.Client{}
+		reported = map[int]string{}
+		seen = nil
+		events = record.NewFakeRecorder(200)
+		r = newReconciler()
 		q = &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: updQuorum, Namespace: metav1.NamespaceDefault, UID: "upd-uid"},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
@@ -499,7 +705,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 				// pure image respin classifies in place until C3 keys
 				// classification on the measured line.
 				Members: 3, Image: newImage, DeliveredVersion: oldDelivered,
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local", Port: 22379},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.upd.local"},
 			},
 		}
 	})
@@ -605,7 +811,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 	buildStatus := func() *etcdclusterv1alpha1.EtcdClusterStatus {
 		st := &etcdclusterv1alpha1.EtcdClusterStatus{}
-		for i := 1; i <= 3; i++ {
+		for i := 1; i <= int(q.Spec.Members); i++ {
 			v := fixtureVersion
 			if rv, ok := reported[i]; ok {
 				v = rv
@@ -618,33 +824,23 @@ var _ = Describe("in-place update engine (#42)", func() {
 		return st
 	}
 
-	// runUpdateWith runs one update pass whose roll probes through roll
-	// and whose post-roll refresh probes through refresh.
-	runUpdateWith := func(roll, refresh *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
-		calls := 0
+	// runUpdateOn runs one update pass over st, probing the quorum through
+	// probe; probes counts the probes the pass built.
+	runUpdateOn := func(probe quorumProbe, st *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
+		probes = 0
 		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
-			calls++
-			if calls > 1 {
-				return refresh, nil
-			}
-			return roll, nil
+			probes++
+			return probe, nil
 		}
 		ps, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
+		return r.reconcileUpdate(ctx, q, ps, st)
+	}
+
+	runUpdate := func(probe quorumProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
 		st := buildStatus()
-		res, err := r.reconcileUpdate(ctx, q, ps, st)
+		res, err := runUpdateOn(probe, st)
 		return st, res, err
-	}
-
-	runUpdate := func(probe *gateProbe) (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
-		return runUpdateWith(probe, probe)
-	}
-
-	// unreachable answers the membership but no endpoint's status.
-	unreachable := func() *gateProbe {
-		g := healthyProbe(3)
-		g.statuses = map[string]*clientv3.StatusResponse{}
-		return g
 	}
 
 	liveQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
@@ -658,6 +854,49 @@ var _ = Describe("in-place update engine (#42)", func() {
 		Expect(remote["eqo-"+plane(i)].Get(ctx, client.ObjectKey{Namespace: updQuorum, Name: member(i)}, &m)).To(Succeed())
 		return &m
 	}
+
+	// liveVoters is the bootstrap list a joined member holds in a healthy
+	// three-voter quorum.
+	liveVoters := []memberv1alpha1.MemberPeer{
+		{Name: member(1), PeerURL: peerURL(1)},
+		{Name: member(2), PeerURL: peerURL(2)},
+		{Name: member(3), PeerURL: peerURL(3)},
+	}
+	// joined gives a Member the live voters as its bootstrap list, so the
+	// step's idempotent refresh has nothing to write.
+	joined := func(m *memberv1alpha1.Member) *memberv1alpha1.Member {
+		m.Spec.InitialCluster = append([]memberv1alpha1.MemberPeer{}, liveVoters...)
+		return m
+	}
+	// stepped is a Member as an in-place step leaves it: replaced-from set,
+	// created age ago.
+	stepped := func(i int, image string, ready bool, age time.Duration) *memberv1alpha1.Member {
+		m := liveMember(i, image, ready)
+		m.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: fmt.Sprintf("uid-predecessor-%d", i)}
+		m.CreationTimestamp = metav1.NewTime(time.Now().Add(-age))
+		return m
+	}
+	// withProbe makes the update engine probe the quorum through probe.
+	withProbe := func(probe quorumProbe) {
+		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+			return probe, nil
+		}
+	}
+	// allEvents drains the recorder into seen and returns everything seen.
+	allEvents := func() []string {
+		for {
+			select {
+			case e := <-events.Events:
+				seen = append(seen, e)
+			default:
+				return seen
+			}
+		}
+	}
+	// countEvents counts the recorded events with the reason; countEventsFor
+	// also requires the message to contain text.
+	countEvents := func(reason string) int { return countEventsFor(allEvents(), reason, "") }
+	countEventsOf := func(reason, text string) int { return countEventsFor(allEvents(), reason, text) }
 
 	// hubSecrets creates the hub PKI Secrets an in-place roll needs: the
 	// roll refreshes each member's bootstrap list, which projects it — and
@@ -675,50 +914,433 @@ var _ = Describe("in-place update engine (#42)", func() {
 		}
 	}
 
-	Context("in-place roll", func() {
-		BeforeEach(hubSecrets)
+	// The in-place roll is a stateless step machine (ADR-0044): each pass acts
+	// on at most one member, behind the same MembersReady and QuorumHealthy
+	// gates every pass runs behind, and records the roll only on the pass
+	// that finds every member on the target image and gated.
+	Context("in-place roll, one member per pass (#43)", func() {
+		BeforeEach(func() {
+			hubSecrets()
+			// The step machine never blocks on the gate: the deadline is the
+			// successor's age against this budget, so a hand-aged Member is
+			// past it and a fresh one is not.
+			r.updateGateTimeout = time.Hour
+		})
 
-		It("replaces every member through retention and advances the applied state on success", func() {
+		stepActions := []string{actPatch, actDelete, actCreate, actRefresh}
+		planeActions := func(i int) []string { return remote["eqo-"+plane(i)].(*planeClient).actions }
+		untouched := func(is ...int) {
+			for _, i := range is {
+				Expect(planeActions(i)).To(BeEmpty(), "plane %d", i)
+				Expect(memberAt(i).UID).To(Equal(uid(i)), "member %d is the original", i)
+			}
+		}
+		// rollOut runs passes until one completes the roll or fails.
+		rollOut := func(probe quorumProbe) (st *etcdclusterv1alpha1.EtcdClusterStatus, passes int, err error) {
+			for passes = 1; passes <= 10; passes++ {
+				var res ctrl.Result
+				st, res, err = runUpdate(probe)
+				if err != nil || res.RequeueAfter == 0 {
+					return st, passes, err
+				}
+			}
+			Fail("the roll did not finish in 10 passes")
+			return st, passes, err
+		}
+		updatingCondition := func() *metav1.Condition {
+			return meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+		}
+		threePlanes := func(settle func(*memberv1alpha1.Member)) {
 			for i := 1; i <= 3; i++ {
-				newPlane(i, settleOnImage(newImage), liveMember(i, oldImage, true))
+				newPlane(i, settle, liveMember(i, oldImage, true))
 			}
 			persistApplied(oldImage, oldDelivered)
+		}
 
-			st, _, err := runUpdateWith(healthyProbe(3), unreachable())
+		It("acts on exactly one member per pass: the first non-leader, through retention", func() {
+			threePlanes(settleOnImage(newImage))
+
+			st, res, err := runUpdate(healthyProbe(3))
 			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the pass requeues; it does not wait for the member")
+			Expect(st.AppliedImage).To(BeEmpty(), "a roll in flight records nothing")
 
+			By("one latch, one Delete, one Create carrying replaced-from, and the successor's list")
+			Expect(planeActions(1)).To(Equal(stepActions))
+			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
+			m := memberAt(1)
+			Expect(m.Spec.Image).To(Equal(newImage))
+			Expect(m.Spec.RetainData).To(BeFalse())
+			Expect(m.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{NodeName: node(1), Address: ip(1)}))
+			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(1))))
+			Expect(m.UID).NotTo(Equal(uid(1)))
+			untouched(2, 3)
+
+			By("Updating reads True/InPlaceRolling and names the member")
+			cond := updatingCondition()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal("InPlaceRolling"))
+			Expect(cond.Message).To(ContainSubstring(member(1)))
+			Expect(cond.Message).To(ContainSubstring("1/3"))
+			Expect(countEvents("MemberUpdating")).To(Equal(1))
+			Expect(countEvents("MemberReplacedInPlace")).To(Equal(1))
+			Expect(countEvents("MemberUpdated")).To(BeZero(), "the member is not healthy on the target yet")
+		})
+
+		It("waits, taking no action, while the successor is not ready", func() {
+			newPlane(1, nil, joined(stepped(1, newImage, false, 0)))
+			newPlane(2, nil, liveMember(2, oldImage, true))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(st.AppliedImage).To(BeEmpty())
+			untouched(1, 2, 3)
+
+			cond := updatingCondition()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal("InPlaceRolling"))
+			Expect(cond.Message).To(ContainSubstring("waiting for member " + member(1)))
+			Expect(cond.Message).To(ContainSubstring("pod is not ready"))
+			Expect(countEvents("MemberUpdating")).To(BeZero())
+			Expect(countEvents("MemberUpdated")).To(BeZero())
+		})
+
+		It("rolls one member per pass, and records the roll on the pass that finds every member gated", func() {
+			threePlanes(settleOnImage(newImage))
+			probe := healthyProbe(3) // member 3 leads
+
+			for acted := 1; acted <= 3; acted++ {
+				st, res, err := runUpdate(probe)
+				Expect(err).NotTo(HaveOccurred(), "pass %d", acted)
+				Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "pass %d", acted)
+				Expect(st.AppliedImage).To(BeEmpty(), "pass %d", acted)
+				for i := 1; i <= 3; i++ {
+					if i <= acted {
+						Expect(planeActions(i)).To(Equal(stepActions), "after pass %d, member %d", acted, i)
+					} else {
+						Expect(planeActions(i)).To(BeEmpty(), "after pass %d, member %d", acted, i)
+					}
+				}
+			}
+
+			By("the leader was rolled last, so the fourth pass has nothing left to act on")
+			st, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
 			Expect(st.AppliedImage).To(Equal(newImage))
 			Expect(st.AppliedVersion).To(Equal(oldDelivered))
-
-			live := liveQuorum()
-			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			for i := 1; i <= 3; i++ {
+				Expect(planeActions(i)).To(Equal(stepActions), "the done pass touches no member")
+				Expect(memberAt(i).Spec.Image).To(Equal(newImage))
+				Expect(memberAt(i).Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(i))))
+			}
+			cond := updatingCondition()
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(cond.Reason).To(Equal("Completed"))
-			// The post-roll refresh cannot reach the quorum, so the pass
-			// returns on the requeue path — and the phase itself
-			// persists the applied fields there: a completed roll whose
-			// record is dropped would be re-classified and rolled again
-			// (observed live before the fix).
-			Expect(live.Status.AppliedImage).To(Equal(newImage), "a completed roll's applied state is recorded even on the requeue path")
 
+			By("exactly one MemberUpdating, MemberReplacedInPlace and MemberUpdated per member")
+			Expect(countEvents("MemberUpdating")).To(Equal(3))
+			Expect(countEvents("MemberReplacedInPlace")).To(Equal(3))
+			Expect(countEvents("MemberUpdated")).To(Equal(3))
 			for i := 1; i <= 3; i++ {
-				m := memberAt(i)
-				Expect(m.Spec.Image).To(Equal(newImage))
-				Expect(m.Spec.RetainData).To(BeFalse())
-				Expect(m.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)}))
-				Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(i))))
+				Expect(countEventsOf("MemberUpdated", member(i)+" is healthy")).To(Equal(1), "member %d", i)
 			}
-			Expect(remote["eqo-"+plane(1)].(*planeClient).actions).To(Equal(
-				[]string{actPatch, actDelete, actCreate, actRefresh}))
-			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true}))
 		})
 
-		It("publishes the members' live endpoints, health and versions after a roll that moved their ports", func() {
-			// Every successor's Service is recreated with new NodePorts.
-			// The status the pass started from names the pre-roll ports;
-			// keyed by them, every member would publish dead endpoints,
-			// Health=Unknown and an empty serverVersion until the next pass.
+		It("rolls the leader last wherever it sits in the placement order", func() {
+			threePlanes(settleOnImage(newImage))
+			probe := healthyProbe(1) // member 1 leads: the order is 2, 3, 1
+
+			for acted, want := range []int{2, 3, 1} {
+				_, res, err := runUpdate(probe)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+				Expect(planeActions(want)).To(Equal(stepActions), "pass %d acts on member %d", acted+1, want)
+			}
+			st, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(countEvents("MemberUpdated")).To(Equal(3))
+		})
+
+		It("completes a single-voter quorum", func() {
+			q.Spec.Members = 1
+			newPlane(1, settleOnImage(newImage), liveMember(1, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+			solo := voter(1, member(1), peerURL(1))
+			solo.ClientURLs = []string{clientEp(1)}
+			probe := &gateProbe{
+				fakeCluster: &fakeCluster{members: []*etcdserverpb.Member{solo}},
+				statuses:    map[string]*clientv3.StatusResponse{clientEp(1): {Version: fixtureVersion, Leader: 1}},
+			}
+
+			st, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(planeActions(1)).To(Equal(stepActions))
+			Expect(st.AppliedImage).To(BeEmpty())
+
+			st, res, err = runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(planeActions(1)).To(Equal(stepActions), "the second pass only gates")
+			Expect(countEvents("MemberUpdated")).To(Equal(1))
+		})
+
+		It("continues from observed state when the reconciler restarts mid-roll", func() {
+			threePlanes(settleOnImage(newImage))
+			probe := healthyProbe(3)
+
+			_, _, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(planeActions(1)).To(Equal(stepActions))
+
+			By("a fresh reconciler holds none of the first one's memory")
+			r = newReconciler()
+			r.updateGateTimeout = time.Hour
+			_, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(planeActions(1)).To(Equal(stepActions), "member 1 was gated, not rolled again")
+			Expect(planeActions(2)).To(Equal(stepActions), "the step moved on to member 2")
+			untouched(3)
+
+			By("and finishes the roll")
+			st, _, err := rollOut(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(countEvents("MemberUpdated")).To(Equal(3), "one per member although two reconcilers ran the roll")
+		})
+
+		It("gives every successor a bootstrap list naming the live voters (#42, ND2)", func() {
+			// The members' saved lists name only themselves plus a retired
+			// peer — the shape a member that joined alone carries; a
+			// successor restarting on retained data with that list fails
+			// etcd's member-set validation ("member count is unequal").
+			for i := 1; i <= 3; i++ {
+				m := liveMember(i, oldImage, true)
+				m.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
+					{Name: member(i), PeerURL: peerURL(i)},
+					{Name: member(i) + "-retired", PeerURL: "https://10.99.0.1:2380"},
+				}
+				newPlane(i, settleOnImage(newImage), m)
+			}
+			persistApplied(oldImage, oldDelivered)
+
+			st, _, err := rollOut(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(Equal(newImage))
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).Spec.InitialCluster).To(ConsistOf(liveVoters),
+					"member %d's list must name the live membership, not its join-time set", i)
+			}
+		})
+
+		It("leaves the peer port to lag repair: the step commits no MemberUpdate, the next pass does (#42 ND2, ADR-0044 D6)", func() {
+			// The successor's Service is recreated, so its peer NodePort
+			// differs from the predecessor's and the raft still names the old
+			// one. The re-adoption is the next pass's lag repair, which runs
+			// before membership and projection with fresh ports.
+			newPeer := func(i int) int32 { return 31000 + int32(i) }
+			for i := 1; i <= 3; i++ {
+				settle := func(m *memberv1alpha1.Member) {
+					settleOnImage(newImage)(m)
+					m.Status.PeerNodePort = newPeer(i)
+				}
+				newPlane(i, settle, liveMember(i, oldImage, true))
+			}
+			persistApplied(oldImage, oldDelivered)
+			probe := healthyProbe(3)
+
+			_, _, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(probe.updates).To(BeEmpty(), "the update phase re-adopts nothing")
+
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.readvertise(ctx, q, probe, ps)).To(Succeed())
+			Expect(probe.updates).To(ConsistOf(fmt.Sprintf("1=https://%s:%d", ip(1), newPeer(1))),
+				"the lag repair of the next pass commits the successor's new peer port")
+		})
+
+		It("does not fail the step when the successor's Service has not published its peer port", func() {
+			r.updatePortTimeout = 50 * time.Millisecond
+			settle := func(m *memberv1alpha1.Member) {
+				settleOnImage(newImage)(m)
+				m.Status.PeerNodePort = 0
+			}
+			newPlane(1, settle, liveMember(1, oldImage, true))
+			newPlane(2, nil, liveMember(2, oldImage, true))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			started := time.Now()
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(time.Since(started)).To(BeNumerically("<", 5*time.Second), "the port wait is bounded")
+			Expect(memberAt(1).Spec.Image).To(Equal(newImage))
+		})
+
+		It("leaves a bootstrap list that could not be refreshed to the hook (#50): the step still succeeds", func() {
+			probe := &flakyList{gateProbe: healthyProbe(3)}
+			pc := newPlane(1, settleOnImage(newImage), liveMember(1, oldImage, true))
+			newPlane(2, nil, liveMember(2, oldImage, true))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+			// The quorum stops answering the moment the successor exists, the
+			// way a single voter's does while it is down.
+			pc.onCreate = func() { probe.failing = true }
+
+			_, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred(), "a list refresh that cannot reach the quorum is not the step's failure")
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(memberAt(1).Spec.InitialCluster).To(BeEmpty(), "the successor still waits for its bootstrap flags")
+
+			By("the pre-gate hook of the next pass, with the quorum back, writes the list")
+			probe.failing = false
+			withProbe(probe)
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.reconcileInPlaceHook(ctx, q, ps)).To(Succeed())
+			Expect(memberAt(1).Spec.InitialCluster).To(ConsistOf(liveVoters))
+		})
+
+		It("rolls a successor that never turns ready back past its deadline, then retries the step (#27, ND6)", func() {
+			// The plane keeps reporting the old image: no successor ever
+			// gates, and each is created already past its deadline.
+			for i := 1; i <= 3; i++ {
+				pc := newPlane(i, settleOnImage(oldImage), liveMember(i, oldImage, true))
+				pc.age = 2 * time.Hour
+			}
+			persistApplied(oldImage, oldDelivered)
+			probe := healthyProbe(3)
+
+			By("pass 1 replaces the first member and returns")
+			_, res, err := runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(planeActions(1)).To(Equal(stepActions))
+
+			By("pass 2 finds its gate unmet past the deadline: rolled back, the error returned, HealthGateFailed")
+			_, res, err = runUpdate(probe)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(res).To(Equal(ctrl.Result{}), "no hand-rolled requeue: the backoff is controller-runtime's")
+			Expect(planeActions(1)).To(Equal(append(append([]string{}, stepActions...), stepActions...)),
+				"forward replacement, then the rollback, each with its bootstrap refresh")
+			Expect(remote["eqo-"+plane(1)].(*planeClient).retained).To(Equal([]bool{true, true}),
+				"the retention latch lands before the delete, forward and rollback alike")
+			m := memberAt(1)
+			Expect(m.Spec.Image).To(Equal(oldImage), "rolled back to the applied image")
+			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).NotTo(BeEmpty())
+			live := liveQuorum()
+			Expect(live.Status.AppliedImage).To(Equal(oldImage), "#27: the applied image must not advance past a failed gate")
+			Expect(live.Status.AppliedVersion).To(Equal(oldDelivered))
+			cond := updatingCondition()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("HealthGateFailed"))
+			Expect(cond.Message).To(ContainSubstring(member(1)))
+			Expect(countEvents("MemberRolledBack")).To(Equal(1))
+			untouched(2, 3)
+
+			By("pass 3 reaches the rolled-back member on the applied image and tries the step again")
+			_, res, err = runUpdate(probe)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(planeActions(1)).To(HaveLen(3*len(stepActions)), "the retry replaces the member forward again")
+			Expect(countEvents("MemberUpdating")).To(Equal(2))
+			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage), "the applied state still holds")
+			untouched(2, 3)
+		})
+
+		It("holds the roll, rolling nothing back, while a member already on the target image is not ready (#27)", func() {
+			newPlane(1, nil, joined(liveMember(1, newImage, true)))  // already rolled, healthy
+			newPlane(2, nil, joined(liveMember(2, newImage, false))) // already on the target, pod not ready
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred(), "a member that never was this roll's successor has no deadline")
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(st.AppliedImage).To(BeEmpty(), "a member that never gated holds the applied state back")
+			Expect(updatingCondition().Message).To(ContainSubstring(member(2)))
+			untouched(1, 2, 3)
+			Expect(memberAt(2).Spec.Image).To(Equal(newImage))
+		})
+
+		It("gates a member already on the target image before it acts on a later one, wherever the leader is", func() {
+			// Leader-last order is 2, 3, 1 here: member 1 sits AFTER the one
+			// the step would replace, so a walk that acts at the first member
+			// not on the target would never gate it.
+			newPlane(1, nil, joined(liveMember(1, newImage, false))) // on the target, pod not ready
+			newPlane(2, nil, joined(liveMember(2, newImage, true)))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			_, res, err := runUpdate(healthyProbe(1))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			untouched(1, 2, 3)
+			Expect(updatingCondition().Message).To(ContainSubstring("waiting for member " + member(1)))
+		})
+
+		It("rolls an unready successor back from the update phase too, when the hook has not run", func() {
+			newPlane(1, settleOnImage(oldImage), joined(stepped(1, newImage, false, 2*time.Hour)))
+			newPlane(2, nil, liveMember(2, oldImage, true))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			_, _, err := runUpdate(healthyProbe(3))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(memberAt(1).Spec.Image).To(Equal(oldImage))
+			Expect(updatingCondition().Reason).To(Equal("HealthGateFailed"))
+			untouched(2, 3)
+		})
+
+		It("deletes, awaits the delete and creates the successor inside ONE pass, never across two (plan §3)", func() {
+			// If a pass ended between the delete and the create, the next pass's
+			// projection would recreate the Member as a plain shell without
+			// replaced-from, and the join-wipe would delete the retained WAL.
+			// The plane here keeps the Member visible for one read after its
+			// delete, the way its finalizer holds it.
+			pc := newPlane(1, settleOnImage(newImage), liveMember(1, oldImage, true))
+			pc.deleteLag = 1
+			newPlane(2, nil, liveMember(2, oldImage, true))
+			newPlane(3, nil, liveMember(3, oldImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			_, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+
+			By("the one pass saw the Member still there after its delete, then gone, then created the successor")
+			Expect(pc.goneChecks).To(Equal(1), "the pass polled the deletion inside itself")
+			Expect(pc.createdBeforeGone).To(BeFalse(), "the successor was created only once the predecessor was gone")
+			Expect(pc.actions).To(Equal(stepActions), "latch, delete, create and refresh in one call")
+			m := memberAt(1)
+			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(1))),
+				"the successor carries the replaced-from the join-wipe checks")
+			Expect(m.UID).NotTo(Equal(uid(1)))
+			Expect(m.Spec.Image).To(Equal(newImage))
+		})
+
+		It("publishes what the pass observed on the pass that completes a roll that moved the members' ports, probing once", func() {
+			// Every successor's Service is recreated with new NodePorts. The
+			// pass that completes the roll acted on no member, so the status
+			// observeMembers built from the Members at its start already names
+			// the live ports; the phase publishes it as it stands and does not
+			// probe the quorum a second time to rebuild it.
 			movedClient := func(i int) int32 { return 32000 + int32(i) }
 			movedPeer := func(i int) int32 { return 31000 + int32(i) }
 			movedEp := func(i int) string { return fmt.Sprintf("https://%s:%d", ip(i), movedClient(i)) }
@@ -734,168 +1356,331 @@ var _ = Describe("in-place update engine (#42)", func() {
 			for i := 1; i <= 3; i++ {
 				probe.statuses[movedEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: 3}
 			}
+			for pass := 1; pass <= 3; pass++ {
+				_, res, err := runUpdate(probe)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.RequeueAfter).To(Equal(requeuePKI), "pass %d", pass)
+			}
 
-			st, res, err := runUpdate(probe)
+			By("the done pass, over the status the next pass's observeMembers builds from the live Members")
+			st := buildStatus()
+			st.Endpoints = nil
+			for i := range st.MemberStatuses {
+				ms := &st.MemberStatuses[i]
+				ms.ClientEndpoint = movedEp(i + 1)
+				ms.PeerEndpoint = fmt.Sprintf("https://%s:%d", ip(i+1), movedPeer(i+1))
+				ms.Health = "Healthy"
+				st.Endpoints = append(st.Endpoints, ms.ClientEndpoint)
+			}
+			want := st.DeepCopy()
+			res, err := runUpdateOn(probe, st)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res).To(Equal(ctrl.Result{}), "the refresh reaches the quorum on its live endpoints")
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(probes).To(Equal(1), "one probe: the roll's own; no post-roll refresh")
 			Expect(st.AppliedImage).To(Equal(newImage))
-			Expect(st.Endpoints).To(Equal([]string{movedEp(1), movedEp(2), movedEp(3)}))
-			for i := 1; i <= 3; i++ {
-				ms := st.MemberStatuses[i-1]
-				Expect(ms.ClientEndpoint).To(Equal(movedEp(i)), "member %d publishes its new client endpoint", i)
-				Expect(ms.PeerEndpoint).To(Equal(fmt.Sprintf("https://%s:%d", ip(i), movedPeer(i))))
-				Expect(ms.ServerVersion).To(Equal(fixtureVersion), "member %d reports its operand version", i)
-				Expect(ms.Health).To(Equal("Healthy"))
-			}
+			want.AppliedImage, want.AppliedVersion = newImage, oldDelivered
+			Expect(st.Endpoints).To(Equal(want.Endpoints))
+			Expect(st.MemberStatuses).To(Equal(want.MemberStatuses), "endpoints, health and versions are published as observed")
 		})
+	})
 
-		It("refreshes every rolled member's bootstrap list from the live membership (#42, ND2)", func() {
-			// The members' saved lists name only themselves — the shape a
-			// member that joined alone carries; a successor restarting on
-			// retained data with that list fails etcd's member-set
-			// validation ("member count is unequal").
-			for i := 1; i <= 3; i++ {
-				m := liveMember(i, oldImage, true)
-				m.Spec.InitialCluster = []memberv1alpha1.MemberPeer{
-					{Name: member(i), PeerURL: peerURL(i)},
-					{Name: member(i) + "-retired", PeerURL: "https://10.99.0.1:2380"},
-				}
-				newPlane(i, settleOnImage(newImage), m)
-			}
-			persistApplied(oldImage, oldDelivered)
-
-			st, _, err := runUpdate(healthyProbe(3))
+	Context("in-place hook (#43, #50)", func() {
+		runHook := func() ([]memberPlacement, error) {
+			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(st.AppliedImage).To(Equal(newImage))
+			return ps, r.reconcileInPlaceHook(ctx, q, ps)
+		}
+		actions := func(i int) []string { return remote["eqo-"+plane(i)].(*planeClient).actions }
+		// strandedPlane gives plane i a Member on newImage with no bootstrap
+		// list, the shape of a successor whose list was never refreshed.
+		strandedPlane := func(i int) {
+			m := liveMember(i, newImage, true)
+			m.Spec.InitialCluster = nil
+			newPlane(i, nil, m)
+		}
 
-			By("every successor's bootstrap list names exactly the live voters")
-			want := []memberv1alpha1.MemberPeer{
-				{Name: member(1), PeerURL: peerURL(1)},
-				{Name: member(2), PeerURL: peerURL(2)},
-				{Name: member(3), PeerURL: peerURL(3)},
-			}
-			for i := 1; i <= 3; i++ {
-				Expect(memberAt(i).Spec.InitialCluster).To(ConsistOf(want),
-					"member %d's list must name the live membership, not its join-time set", i)
-			}
+		Context("recovery (#50)", func() {
+			It("refreshes the bootstrap list of a joined voter that has none", func() {
+				// A successor whose creating pass could not refresh its list (the
+				// quorum was unreachable) waits for its bootstrap flags: the
+				// pass that would retry stops at MembersStarting, so the hook is
+				// the only thing that can.
+				newPlane(1, nil, liveMember(1, newImage, true))
+				strandedPlane(2)
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(memberAt(2).Spec.InitialCluster).To(ConsistOf(liveVoters))
+				Expect(actions(2)).To(Equal([]string{actRefresh}))
+				Expect(actions(1)).To(BeEmpty(), "a member that holds a list is left alone")
+				Expect(actions(3)).To(BeEmpty())
+				Expect(allEvents()).To(ContainElement(ContainSubstring("MemberBootstrapRefreshed")))
+			})
+
+			It("marks the pass's placement bootstrapped, so projection does not treat the member as a founder", func() {
+				newPlane(1, nil, liveMember(1, newImage, true))
+				strandedPlane(2)
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				ps, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				for _, p := range ps {
+					Expect(p.Bootstrapped).To(BeTrue(), "member %s", p.Member)
+				}
+			})
+
+			It("leaves a learner and a member the quorum does not list to the membership engine", func() {
+				strandedPlane(1)
+				strandedPlane(2)
+				strandedPlane(3)
+				persistApplied(newImage, oldDelivered)
+				probe := healthyProbe(3)
+				probe.members[1].IsLearner = true // member 2 is still a learner
+				probe.members = probe.members[:2] // member 3 is not in the raft at all
+				withProbe(probe)
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(actions(1)).To(Equal([]string{actRefresh}))
+				Expect(memberAt(1).Spec.InitialCluster).To(ConsistOf(
+					memberv1alpha1.MemberPeer{Name: member(1), PeerURL: peerURL(1)}))
+				Expect(actions(2)).To(BeEmpty())
+				Expect(actions(3)).To(BeEmpty())
+			})
+
+			It("skips silently while the quorum is unreachable", func() {
+				strandedPlane(1)
+				strandedPlane(2)
+				strandedPlane(3)
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+					return nil, errors.New("no member answers")
+				}
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred(), "an unreachable quorum is the health gate's to report, not the hook's")
+				for i := 1; i <= 3; i++ {
+					Expect(actions(i)).To(BeEmpty())
+				}
+			})
+
+			It("skips silently when the member list cannot be read", func() {
+				strandedPlane(1)
+				persistApplied(newImage, oldDelivered)
+				withProbe(&unlistable{healthyProbe(3)})
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("dials nothing when no member has published a client endpoint", func() {
+				// The real client path (no injected probe): a founding quorum has
+				// no endpoint to dial, and a dial would block the pass.
+				m := liveMember(1, newImage, true)
+				m.Spec.InitialCluster = nil
+				m.Status.ClientNodePort = 0
+				newPlane(1, nil, m)
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = nil
+
+				started := time.Now()
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(time.Since(started)).To(BeNumerically("<", 3*time.Second))
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("has nothing to do in a steady quorum", func() {
+				for i := 1; i <= 3; i++ {
+					newPlane(i, nil, liveMember(i, newImage, true))
+				}
+				persistApplied(newImage, oldDelivered)
+				r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+					Fail("a steady quorum must not even build a probe")
+					return nil, nil
+				}
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+			})
 		})
 
-		It("leaves the applied state unchanged when the gate can never pass, and rolls the member back (#27)", func() {
-			// The plane keeps reporting the old image: the successor never
-			// comes up on the target, so the gate can never pass.
-			for i := 1; i <= 3; i++ {
-				newPlane(i, settleOnImage(oldImage), liveMember(i, oldImage, true))
-			}
-			persistApplied(oldImage, oldDelivered)
+		Context("watchdog", func() {
+			// rolledBackTo asserts the member was replaced back to image
+			// through the retention path and the pass failed the gate.
+			expectRolledBack := func(err error, i int) {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(i)))
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage))
+				Expect(memberAt(i).Annotations[memberv1alpha1.AnnotationReplacedFrom]).NotTo(BeEmpty())
+				Expect(actions(i)).To(Equal([]string{actPatch, actDelete, actCreate, actRefresh}))
 
-			_, _, err := runUpdate(healthyProbe(3))
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
-
-			live := liveQuorum()
-			Expect(live.Status.AppliedImage).To(Equal(oldImage), "#27: the applied image must not advance past a failed gate")
-			Expect(live.Status.AppliedVersion).To(Equal(oldDelivered))
-			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
-			Expect(cond).NotTo(BeNil())
-			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-			Expect(cond.Reason).To(Equal("HealthGateFailed"))
-			Expect(cond.Message).To(ContainSubstring(member(1)))
-
-			By("the member is rolled back to the applied image through the same retention path")
-			m := memberAt(1)
-			Expect(m.Spec.Image).To(Equal(oldImage))
-			Expect(m.Spec.RetainData).To(BeFalse())
-			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).NotTo(BeEmpty())
-
-			By("the roll stops: the remaining members are untouched")
-			for _, i := range []int{2, 3} {
-				untouched := memberAt(i)
-				Expect(untouched.UID).To(Equal(uid(i)))
-				Expect(untouched.Spec.Image).To(Equal(oldImage))
+				cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal("HealthGateFailed"))
+				Expect(cond.Message).To(ContainSubstring(member(i)))
+				Expect(allEvents()).To(ContainElement(ContainSubstring("MemberRolledBack")))
 			}
 
-			By("the retention latch lands before the delete, forward and rollback alike")
-			pc := remote["eqo-"+plane(1)].(*planeClient)
-			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate, actRefresh, actPatch, actDelete, actCreate, actRefresh}))
-			Expect(pc.retained).To(Equal([]bool{true, true}))
+			It("rolls back a successor that never turned ready, although the pass would stop at MembersStarting", func() {
+				newPlane(1, settleOnImage(oldImage), stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+
+				expectRolledBack(err, 1)
+				Expect(actions(2)).To(BeEmpty(), "the pass ends at the one member")
+				Expect(actions(3)).To(BeEmpty())
+			})
+
+			It("waits while the successor is within its deadline", func() {
+				r.updateGateTimeout = time.Hour
+				newPlane(1, nil, stepped(1, newImage, false, 0))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("leaves a successor whose gate holds alone, however old it is", func() {
+				newPlane(1, nil, stepped(1, newImage, true, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("does nothing once the image is applied", func() {
+				newPlane(1, nil, stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, newImage, true))
+				newPlane(3, nil, liveMember(3, newImage, true))
+				persistApplied(newImage, oldDelivered) // the roll is over
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(actions(1)).To(BeEmpty())
+			})
+
+			It("does not touch an in-place successor while a replacement is in flight", func() {
+				newPlane(1, nil, stepped(1, newImage, false, 2*time.Hour))
+				newPlane(2, nil, liveMember(2, oldImage, true))
+				newPlane(3, nil, liveMember(3, oldImage, true))
+				persistApplied(oldImage, oldDelivered)
+				successor := liveMember(2, newImage, true)
+				successor.Name = member(2) + memberSuffixA
+				successor.Spec.MemberName = successor.Name
+				successor.UID = "uid-replacement"
+				successor.Annotations = map[string]string{successorOfAnnotation: member(2)}
+				Expect(remote["eqo-"+plane(2)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
+				withProbe(healthyProbe(3))
+
+				_, err := runHook()
+				Expect(err).NotTo(HaveOccurred(), "the replacement engine owns a roll that has a successor in flight")
+				Expect(actions(1)).To(BeEmpty())
+			})
 		})
+	})
 
-		It("retries a failed gate on the next pass instead of holding the roll (ND6: per-pass stop, backoff retry)", func() {
-			// The plane keeps reporting the old image: every attempt fails
-			// its gate and rolls the member back.
-			for i := 1; i <= 3; i++ {
-				newPlane(i, settleOnImage(oldImage), liveMember(i, oldImage, true))
-			}
-			persistApplied(oldImage, oldDelivered)
-
-			_, res, err := runUpdate(healthyProbe(3))
-			Expect(err).To(HaveOccurred(), "a failed gate returns the error: controller-runtime requeues with backoff")
-			Expect(res).To(Equal(ctrl.Result{}), "no hand-rolled requeue: the backoff is controller-runtime's")
-			pc := remote["eqo-"+plane(1)].(*planeClient)
-			Expect(pc.actions).To(HaveLen(8), "forward replacement, then rollback, each with its bootstrap refresh")
-
-			By("the next pass — same spec, Updating=False/HealthGateFailed — tries again, it does not park")
-			cond := meta.FindStatusCondition(liveQuorum().Status.Conditions, conditionUpdating)
-			Expect(cond.Reason).To(Equal("HealthGateFailed"))
-			_, _, err = runUpdate(healthyProbe(3))
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
-			Expect(pc.actions).To(HaveLen(16), "the retry replaces the member forward again, then rolls it back again")
-			Expect(liveQuorum().Status.AppliedImage).To(Equal(oldImage), "the applied state still holds")
-			for _, i := range []int{2, 3} {
-				Expect(memberAt(i).UID).To(Equal(uid(i)), "the retry stops at the same member: the rest stay untouched")
-			}
-		})
-
-		It("re-adopts each successor's new peer NodePort into the raft before the next member is rolled (#42, ND2)", func() {
-			// The successor's Service is recreated, so its peer NodePort
-			// differs from the predecessor's. Without the re-adoption the
-			// raft keeps naming the dead old port: the restarted member is
-			// reachable only through its own outbound connections, and the
-			// quorum partitions once the last original member is replaced.
-			newPort := func(i int) int32 { return 31000 + int32(i) }
-			settleOnPort := func(image string, port int32) func(*memberv1alpha1.Member) {
-				return func(m *memberv1alpha1.Member) {
-					settleOnImage(image)(m)
-					m.Status.PeerNodePort = port
+	Context("gateObserve (#43)", func() {
+		observe := func(i int, probe *gateProbe) (bool, string) {
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			for _, p := range ps {
+				if p.Member == member(i) {
+					return r.gateObserve(ctx, q, probe, remote["eqo-"+plane(i)], p, memberIDsOf(probe.members), newImage)
 				}
 			}
-			for i := 1; i <= 3; i++ {
-				newPlane(i, settleOnPort(newImage, newPort(i)), liveMember(i, oldImage, true))
-			}
+			Fail("no placement for member")
+			return false, ""
+		}
+
+		It("makes one observation and says why the gate is unmet, without waiting", func() {
+			newPlane(1, nil, liveMember(1, newImage, false)) // on the target, pod not ready
+			persistApplied(oldImage, oldDelivered)
+
+			// A blocking gate would sleep to its (hour-long) deadline.
+			r.updateGateTimeout, r.updateGateInterval = time.Hour, time.Hour
+			started := time.Now()
+			ok, why := observe(1, healthyProbe(3))
+			Expect(ok).To(BeFalse())
+			Expect(why).To(ContainSubstring("pod is not ready"))
+			Expect(time.Since(started)).To(BeNumerically("<", 5*time.Second))
+		})
+
+		It("is satisfied by a ready member on the target image in a healthy quorum", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			ok, why := observe(1, healthyProbe(3))
+			Expect(ok).To(BeTrue(), why)
+			Expect(why).To(BeEmpty())
+		})
+
+		It("reports an unreadable quorum as unmet, not as an error", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))
 			persistApplied(oldImage, oldDelivered)
 
 			probe := healthyProbe(3)
-			st, _, err := runUpdate(probe)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(st.AppliedImage).To(Equal(newImage))
-
-			for i := 1; i <= 3; i++ {
-				Expect(probe.updates).To(ContainElement(
-					fmt.Sprintf("%d=https://%s:%d", uint64(i), ip(i), newPort(i))),
-					"the successor's new peer port must be committed before the next member is rolled")
-			}
+			probe.statuses = map[string]*clientv3.StatusResponse{} // no endpoint answers
+			ok, why := observe(1, probe)
+			Expect(ok).To(BeFalse())
+			Expect(why).To(ContainSubstring("quorum is not healthy"))
 		})
+	})
 
-		It("gates a member already on the target image instead of skipping it (#27)", func() {
-			newPlane(1, nil, liveMember(1, newImage, true))  // already rolled, healthy
-			newPlane(2, nil, liveMember(2, newImage, false)) // already rolled, pod not ready
+	Context("placementEndpoints (#43)", func() {
+		It("names the client endpoints of the non-retiring members that published one", func() {
+			// Four shapes: a published member, a member whose Service has not
+			// published its client NodePort, a retiring member, and an
+			// in-flight successor (the replacement engine probes through it,
+			// so it stays in the set). Every update probe is built from this
+			// set, with no read of the Member objects.
+			newPlane(1, nil, liveMember(1, oldImage, true))
+			unpublished := liveMember(2, oldImage, true)
+			unpublished.Status.ClientNodePort = 0
+			newPlane(2, nil, unpublished)
 			newPlane(3, nil, liveMember(3, oldImage, true))
-			persistApplied(oldImage, oldDelivered)
+			q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{
+				{Name: plane(1), Member: member(1)},
+				{Name: plane(2), Member: member(2)},
+				{Name: plane(3), Member: member(3)},
+			}
+			q.Status.Placement.Target = q.Status.Placement.Target[:2] // member 3 retires
 
-			_, _, err := runUpdate(healthyProbe(3))
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(member(2)))
+			successor := liveMember(1, newImage, true)
+			successor.Name = member(1) + memberSuffixA
+			successor.Spec.MemberName = successor.Name
+			successor.UID = uidSuccessor
+			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
+			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
 
-			live := liveQuorum()
-			Expect(live.Status.AppliedImage).To(Equal(oldImage), "a member that never gated holds the applied state back")
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
 
-			By("member 3 was never reached: the roll stopped at the ungated member 2")
-			Expect(memberAt(3).UID).To(Equal(uid(3)))
-			Expect(memberAt(3).Spec.Image).To(Equal(oldImage))
-
-			By("member 2 is rolled back to the applied image")
-			Expect(memberAt(2).Spec.Image).To(Equal(oldImage))
+			Expect(placementEndpoints(ps)).To(Equal([]string{clientEp(1), clientEp(1)}),
+				"the published member and the in-flight successor; not the unpublished or the retiring member")
 		})
 	})
 
@@ -1034,7 +1819,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			successor := liveMember(1, newImage, true)
 			successor.Name = member(1) + memberSuffixA
 			successor.Spec.MemberName = successor.Name
-			successor.UID = "uid-successor"
+			successor.UID = uidSuccessor
 			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
 			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
 			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())
@@ -1186,11 +1971,13 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
 
-			By("the second pass reads the measurement and rolls")
+			By("the second pass reads the measurement and starts the roll: one member")
 			st, res, err := runUpdate(healthyProbe(3))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res).To(Equal(ctrl.Result{}))
-			Expect(st.AppliedImage).To(Equal(newImage))
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(st.AppliedImage).To(BeEmpty(), "one member rolled so far")
+			Expect(memberAt(1).Spec.Image).To(Equal(newImage))
+			Expect(memberAt(2).Spec.Image).To(Equal(oldImage))
 			// The persistence trap (#44, §6.4): the measurement was
 			// persisted directly on the live object mid-pass, and the
 			// status under construction was built before it — the mirror
@@ -1208,8 +1995,18 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(built.Status).To(Equal(metav1.ConditionTrue))
 			Expect(built.Reason).To(Equal(reasonVerified))
 			for i := 1; i <= 3; i++ {
-				Expect(memberAt(i).Spec.Image).To(Equal(newImage))
 				Expect(canaries(i)).To(BeEmpty(), "the measured canary pods are deleted")
+			}
+
+			By("later passes finish the roll")
+			for pass := 0; pass < 6 && res.RequeueAfter > 0; pass++ {
+				st, res, err = runUpdate(healthyProbe(3))
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(res).To(Equal(ctrl.Result{}))
+			Expect(st.AppliedImage).To(Equal(newImage))
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).Spec.Image).To(Equal(newImage))
 			}
 
 			live := liveQuorum()
@@ -1276,7 +2073,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			successor := liveMember(1, newImage, true)
 			successor.Name = member(1) + memberSuffixA
 			successor.Spec.MemberName = successor.Name
-			successor.UID = "uid-successor"
+			successor.UID = uidSuccessor
 			successor.Annotations = map[string]string{successorOfAnnotation: member(1)}
 			successor.Spec.DataDir = memberv1alpha1.DefaultDataDir(updQuorum, successor.Name)
 			Expect(remote["eqo-"+plane(1)].(*planeClient).Client.Create(ctx, successor)).To(Succeed())

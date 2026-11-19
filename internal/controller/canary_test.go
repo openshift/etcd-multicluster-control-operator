@@ -392,7 +392,7 @@ var _ = Describe("etcd-version canary (#44)", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: canQuorum, Namespace: metav1.NamespaceDefault, UID: "can-uid"},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members: 3, Image: canImageSpec, DeliveredVersion: fixtureDeliveredVersion,
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.can.local", Port: 22379},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.can.local"},
 			},
 		}
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())

@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -50,6 +52,20 @@ const (
 	// reports the target group in use.
 	deleteTargetGroupAttempts = 6
 	deleteTargetGroupInterval = 10 * time.Second
+
+	// describeTagsBatch is the most resource ARNs one DescribeTags call
+	// accepts.
+	describeTagsBatch = 20
+
+	// retryMaxAttempts bounds the SDK's adaptive retries of a throttled or
+	// transient ELB call (#37). Each retry spends a token of the account-wide
+	// ELB API bucket, so the bound is deliberately finite.
+	retryMaxAttempts = 6
+
+	// crossZoneAttribute is the load-balancer attribute each pool NLB sets.
+	crossZoneAttribute = "load_balancing.cross_zone.enabled"
+	// trafficPort makes each target's health check use its registered port.
+	trafficPort = "traffic-port"
 )
 
 // elbv2API is the subset of *elbv2.Client used here. Testing the request
@@ -57,10 +73,12 @@ const (
 type elbv2API interface {
 	DescribeLoadBalancers(context.Context, *elbv2.DescribeLoadBalancersInput, ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancersOutput, error)
 	CreateLoadBalancer(context.Context, *elbv2.CreateLoadBalancerInput, ...func(*elbv2.Options)) (*elbv2.CreateLoadBalancerOutput, error)
+	DescribeLoadBalancerAttributes(context.Context, *elbv2.DescribeLoadBalancerAttributesInput, ...func(*elbv2.Options)) (*elbv2.DescribeLoadBalancerAttributesOutput, error)
 	ModifyLoadBalancerAttributes(context.Context, *elbv2.ModifyLoadBalancerAttributesInput, ...func(*elbv2.Options)) (*elbv2.ModifyLoadBalancerAttributesOutput, error)
 	DescribeTargetGroups(context.Context, *elbv2.DescribeTargetGroupsInput, ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupsOutput, error)
 	CreateTargetGroup(context.Context, *elbv2.CreateTargetGroupInput, ...func(*elbv2.Options)) (*elbv2.CreateTargetGroupOutput, error)
 	ModifyTargetGroup(context.Context, *elbv2.ModifyTargetGroupInput, ...func(*elbv2.Options)) (*elbv2.ModifyTargetGroupOutput, error)
+	DescribeTargetGroupAttributes(context.Context, *elbv2.DescribeTargetGroupAttributesInput, ...func(*elbv2.Options)) (*elbv2.DescribeTargetGroupAttributesOutput, error)
 	ModifyTargetGroupAttributes(context.Context, *elbv2.ModifyTargetGroupAttributesInput, ...func(*elbv2.Options)) (*elbv2.ModifyTargetGroupAttributesOutput, error)
 	DescribeListeners(context.Context, *elbv2.DescribeListenersInput, ...func(*elbv2.Options)) (*elbv2.DescribeListenersOutput, error)
 	CreateListener(context.Context, *elbv2.CreateListenerInput, ...func(*elbv2.Options)) (*elbv2.CreateListenerOutput, error)
@@ -84,14 +102,31 @@ type sdkClient struct {
 // credentials come from IRSA on the management cluster with no code
 // (ADR-0031). When Config.AssumeRoleARN is set, the default chain supplies
 // the source credentials and the client instead assumes that role, which is
-// how a management account reaches a fleet NLB in a data-plane account.
+// how a management account reaches the pool NLBs in a data-plane account.
 func NewClient(ctx context.Context, cfg Config) (Client, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.Region))
+	awsCfg, err := loadAWSConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config for region %s: %w", cfg.Region, err)
+		return nil, err
 	}
 	awsCfg.Credentials = credentialsFor(awsCfg, cfg)
 	return newSDKClient(elbv2.NewFromConfig(awsCfg)), nil
+}
+
+// loadAWSConfig resolves the default AWS config for cfg's region with the
+// operator's ELB call policy (#37): adaptive client-side rate limiting with
+// bounded retries, so throttled calls back off instead of hammering the
+// account-wide bucket, and the call-counter middleware.
+func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithRegion(cfg.Region),
+		awsconfig.WithRetryMode(aws.RetryModeAdaptive),
+		awsconfig.WithRetryMaxAttempts(retryMaxAttempts),
+	)
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("loading AWS config for region %s: %w", cfg.Region, err)
+	}
+	awsCfg.APIOptions = append(awsCfg.APIOptions, awsAPIOptions()...)
+	return awsCfg, nil
 }
 
 // credentialsFor resolves the credentials the ELBv2 client uses. With no
@@ -173,41 +208,67 @@ func (c *sdkClient) describeLoadBalancer(ctx context.Context, name string) (*Loa
 	}, nil
 }
 
-// EnsureLoadBalancer implements Client.
-func (c *sdkClient) EnsureLoadBalancer(ctx context.Context, cfg Config) (LoadBalancer, error) {
-	lb, err := c.describeLoadBalancer(ctx, cfg.LoadBalancerName)
+// EnsureLoadBalancerAt implements Client.
+func (c *sdkClient) EnsureLoadBalancerAt(ctx context.Context, cfg Config, index int) (LoadBalancer, error) {
+	name := PoolName(cfg.LoadBalancerName, index)
+	lb, err := c.describeLoadBalancer(ctx, name)
 	if err != nil {
 		return LoadBalancer{}, err
 	}
-	if lb == nil {
+	created := lb == nil
+	if created {
 		out, err := c.api.CreateLoadBalancer(ctx, &elbv2.CreateLoadBalancerInput{
-			Name:    aws.String(cfg.LoadBalancerName),
+			Name:    aws.String(name),
 			Type:    elbv2types.LoadBalancerTypeEnumNetwork,
 			Scheme:  elbv2types.LoadBalancerSchemeEnumInternal,
 			Subnets: cfg.SubnetIDs,
 			Tags:    tags(cfg.Fleet(), ""),
 		})
 		if err != nil {
-			return LoadBalancer{}, fmt.Errorf("creating load balancer %s: %w", cfg.LoadBalancerName, err)
+			return LoadBalancer{}, fmt.Errorf("creating load balancer %s: %w", name, err)
 		}
 		if len(out.LoadBalancers) == 0 {
-			return LoadBalancer{}, fmt.Errorf("creating load balancer %s returned no load balancer", cfg.LoadBalancerName)
+			return LoadBalancer{}, fmt.Errorf("creating load balancer %s returned no load balancer", name)
 		}
 		lb = &LoadBalancer{
 			ARN:     aws.ToString(out.LoadBalancers[0].LoadBalancerArn),
 			DNSName: aws.ToString(out.LoadBalancers[0].DNSName),
 		}
 	}
+	if err := c.ensureCrossZone(ctx, name, lb.ARN, created); err != nil {
+		return LoadBalancer{}, err
+	}
+	return *lb, nil
+}
+
+// ensureCrossZone enables cross-zone load balancing. A load balancer just
+// created is set without a describe; an existing one is described first so a
+// converged pool NLB costs no write call (#37: Modify* calls are the
+// expensive, tightly throttled ones).
+func (c *sdkClient) ensureCrossZone(ctx context.Context, name, arn string, created bool) error {
+	if !created {
+		out, err := c.api.DescribeLoadBalancerAttributes(ctx, &elbv2.DescribeLoadBalancerAttributesInput{
+			LoadBalancerArn: aws.String(arn),
+		})
+		if err != nil {
+			return fmt.Errorf("describing attributes of load balancer %s: %w", name, err)
+		}
+		for _, a := range out.Attributes {
+			if aws.ToString(a.Key) == crossZoneAttribute && aws.ToString(a.Value) == "true" {
+				return nil
+			}
+		}
+	}
 	if _, err := c.api.ModifyLoadBalancerAttributes(ctx, &elbv2.ModifyLoadBalancerAttributesInput{
-		LoadBalancerArn: aws.String(lb.ARN),
+		LoadBalancerArn: aws.String(arn),
 		Attributes: []elbv2types.LoadBalancerAttribute{{
-			Key:   aws.String("load_balancing.cross_zone.enabled"),
+			Key:   aws.String(crossZoneAttribute),
 			Value: aws.String("true"),
 		}},
 	}); err != nil {
-		return LoadBalancer{}, fmt.Errorf("enabling cross-zone load balancing on %s: %w", cfg.LoadBalancerName, err)
+		return fmt.Errorf("enabling cross-zone load balancing on %s: %w", name, err)
 	}
-	return *lb, nil
+	return nil
 }
 
 func (c *sdkClient) describeTargetGroup(ctx context.Context, name string) (*elbv2types.TargetGroup, error) {
@@ -243,7 +304,7 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 			TargetType:                 elbv2types.TargetTypeEnumIp,
 			VpcId:                      aws.String(cfg.VPCID),
 			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
-			HealthCheckPort:            aws.String("traffic-port"),
+			HealthCheckPort:            aws.String(trafficPort),
 			HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
 			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
 			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
@@ -268,32 +329,93 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 		// cue point: a stale dp1-VPC eqo-three-tg survived a teardown and
 		// bricked the quorum's endpoint reconcile until manual deletion.
 		if aws.ToString(existing.VpcId) != cfg.VPCID {
-			return "", fmt.Errorf("target group %s already exists in VPC %s, but the fleet NLB is in VPC %s — delete the stale target group or change --aws-nlb-vpc-id (a target group's VPC is immutable)",
+			return "", fmt.Errorf("target group %s already exists in VPC %s, but the pool is in VPC %s — delete the stale target group or change --aws-nlb-vpc-id (a target group's VPC is immutable)",
 				name, aws.ToString(existing.VpcId), cfg.VPCID)
 		}
-		if _, err := c.api.ModifyTargetGroup(ctx, &elbv2.ModifyTargetGroupInput{
-			TargetGroupArn:             aws.String(arn),
-			HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
-			HealthCheckPort:            aws.String("traffic-port"),
-			HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
-			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
-			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
-			UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
-		}); err != nil {
-			return "", fmt.Errorf("converging target group %s health check: %w", name, err)
+		if err := c.convergeHealthCheck(ctx, name, existing); err != nil {
+			return "", err
 		}
 	}
 
-	if _, err := c.api.ModifyTargetGroupAttributes(ctx, &elbv2.ModifyTargetGroupAttributesInput{
-		TargetGroupArn: aws.String(arn),
-		Attributes: []elbv2types.TargetGroupAttribute{
-			{Key: aws.String("deregistration_delay.timeout_seconds"), Value: aws.String(deregistrationDelaySeconds)},
-			{Key: aws.String("deregistration_delay.connection_termination.enabled"), Value: aws.String("true")},
-		},
-	}); err != nil {
-		return "", fmt.Errorf("converging target group %s attributes: %w", name, err)
+	if err := c.convergeTargetGroupAttributes(ctx, name, arn, existing == nil); err != nil {
+		return "", err
 	}
 	return arn, nil
+}
+
+// healthCheckConverged reports whether tg already carries the fleet health
+// check (ADR-0029 floor).
+func healthCheckConverged(tg *elbv2types.TargetGroup) bool {
+	return tg.HealthCheckProtocol == elbv2types.ProtocolEnumTcp &&
+		aws.ToString(tg.HealthCheckPort) == trafficPort &&
+		aws.ToInt32(tg.HealthCheckIntervalSeconds) == healthCheckIntervalSeconds &&
+		aws.ToInt32(tg.HealthCheckTimeoutSeconds) == healthCheckTimeoutSeconds &&
+		aws.ToInt32(tg.HealthyThresholdCount) == healthyThresholdCount &&
+		aws.ToInt32(tg.UnhealthyThresholdCount) == unhealthyThresholdCount
+}
+
+// convergeHealthCheck modifies the health check of an existing target group
+// only when the DescribeTargetGroups answer already in hand shows drift, so a
+// converged group costs no write call (#37).
+func (c *sdkClient) convergeHealthCheck(ctx context.Context, name string, tg *elbv2types.TargetGroup) error {
+	if healthCheckConverged(tg) {
+		return nil
+	}
+	if _, err := c.api.ModifyTargetGroup(ctx, &elbv2.ModifyTargetGroupInput{
+		TargetGroupArn:             tg.TargetGroupArn,
+		HealthCheckProtocol:        elbv2types.ProtocolEnumTcp,
+		HealthCheckPort:            aws.String(trafficPort),
+		HealthCheckIntervalSeconds: aws.Int32(healthCheckIntervalSeconds),
+		HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
+		HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
+		UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
+	}); err != nil {
+		return fmt.Errorf("converging target group %s health check: %w", name, err)
+	}
+	return nil
+}
+
+// convergeTargetGroupAttributes sets the fleet's deregistration attributes. A
+// target group just created is set without a describe; an existing one is
+// described first and modified only on drift (#37).
+func (c *sdkClient) convergeTargetGroupAttributes(ctx context.Context, name, arn string, created bool) error {
+	want := []elbv2types.TargetGroupAttribute{
+		{Key: aws.String("deregistration_delay.timeout_seconds"), Value: aws.String(deregistrationDelaySeconds)},
+		{Key: aws.String("deregistration_delay.connection_termination.enabled"), Value: aws.String("true")},
+	}
+	if !created {
+		out, err := c.api.DescribeTargetGroupAttributes(ctx, &elbv2.DescribeTargetGroupAttributesInput{
+			TargetGroupArn: aws.String(arn),
+		})
+		if err != nil {
+			return fmt.Errorf("describing attributes of target group %s: %w", name, err)
+		}
+		if attributesConverged(out.Attributes, want) {
+			return nil
+		}
+	}
+	if _, err := c.api.ModifyTargetGroupAttributes(ctx, &elbv2.ModifyTargetGroupAttributesInput{
+		TargetGroupArn: aws.String(arn),
+		Attributes:     want,
+	}); err != nil {
+		return fmt.Errorf("converging target group %s attributes: %w", name, err)
+	}
+	return nil
+}
+
+// attributesConverged reports whether every wanted attribute is present with
+// the wanted value. Attributes the fleet does not manage are ignored.
+func attributesConverged(have, want []elbv2types.TargetGroupAttribute) bool {
+	current := make(map[string]string, len(have))
+	for _, a := range have {
+		current[aws.ToString(a.Key)] = aws.ToString(a.Value)
+	}
+	for _, a := range want {
+		if current[aws.ToString(a.Key)] != aws.ToString(a.Value) {
+			return false
+		}
+	}
+	return true
 }
 
 // listenerForwardTarget returns the target group a listener's default
@@ -306,23 +428,23 @@ func listenerForwardTarget(l elbv2types.Listener) string {
 }
 
 // EnsureListener implements Client.
-func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) error {
+func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error) {
 	out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
 		LoadBalancerArn: aws.String(lbARN),
 	})
 	if err != nil {
-		return fmt.Errorf("describing listeners on %s: %w", lbARN, err)
+		return "", fmt.Errorf("describing listeners on %s: %w", lbARN, err)
 	}
 	for _, l := range out.Listeners {
 		if aws.ToInt32(l.Port) != port {
 			continue
 		}
 		if current := listenerForwardTarget(l); current != targetGroupARN {
-			return fmt.Errorf("%w: port %d forwards to %s, not %s", ErrListenerConflict, port, current, targetGroupARN)
+			return "", fmt.Errorf("%w: port %d forwards to %s, not %s", ErrListenerConflict, port, current, targetGroupARN)
 		}
-		return nil
+		return aws.ToString(l.ListenerArn), nil
 	}
-	if _, err := c.api.CreateListener(ctx, &elbv2.CreateListenerInput{
+	created, err := c.api.CreateListener(ctx, &elbv2.CreateListenerInput{
 		LoadBalancerArn: aws.String(lbARN),
 		Protocol:        elbv2types.ProtocolEnumTcp,
 		Port:            aws.Int32(port),
@@ -331,48 +453,125 @@ func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quoru
 			TargetGroupArn: aws.String(targetGroupARN),
 		}},
 		Tags: tags(cfg.Fleet(), quorum),
-	}); err != nil {
-		return fmt.Errorf("creating listener :%d for %s: %w", port, quorum, err)
+	})
+	if err != nil {
+		return "", fmt.Errorf("creating listener :%d for %s: %w", port, quorum, err)
+	}
+	if len(created.Listeners) == 0 {
+		return "", fmt.Errorf("creating listener :%d for %s returned no listener", port, quorum)
+	}
+	return aws.ToString(created.Listeners[0].ListenerArn), nil
+}
+
+// DescribePool implements Client.
+func (c *sdkClient) DescribePool(ctx context.Context, cfg Config) (Pool, error) {
+	var pool Pool
+	pattern := regexp.MustCompile("^" + regexp.QuoteMeta(cfg.LoadBalancerName) + `-\d+$`)
+	var marker *string
+	for {
+		out, err := c.api.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{Marker: marker})
+		if err != nil {
+			return Pool{}, fmt.Errorf("listing load balancers: %w", err)
+		}
+		for _, lb := range out.LoadBalancers {
+			name := aws.ToString(lb.LoadBalancerName)
+			if !pattern.MatchString(name) {
+				continue
+			}
+			index, ok := poolIndex(cfg.LoadBalancerName, name)
+			if !ok {
+				continue
+			}
+			// Same rule as target groups: a pool member in another VPC could
+			// never forward to this fleet's groups, and CreateListener would
+			// fail forever with a confusing InvalidConfigurationRequest.
+			if vpc := aws.ToString(lb.VpcId); vpc != cfg.VPCID {
+				return Pool{}, fmt.Errorf("load balancer %s is in VPC %s, but the pool is in VPC %s — delete it or change --aws-nlb-vpc-id (a load balancer's VPC is immutable)",
+					name, vpc, cfg.VPCID)
+			}
+			pool.LBs = append(pool.LBs, PoolLB{
+				Index:   index,
+				Name:    name,
+				ARN:     aws.ToString(lb.LoadBalancerArn),
+				DNSName: aws.ToString(lb.DNSName),
+			})
+		}
+		if marker = out.NextMarker; aws.ToString(marker) == "" {
+			break
+		}
+	}
+	slices.SortFunc(pool.LBs, func(a, b PoolLB) int { return a.Index - b.Index })
+	for i := range pool.LBs {
+		listeners, err := c.poolListeners(ctx, pool.LBs[i].ARN)
+		if err != nil {
+			return Pool{}, err
+		}
+		pool.LBs[i].Listeners = listeners
+	}
+	return pool, nil
+}
+
+// poolListeners lists one NLB's listeners with their quorum tags. Tags are
+// read describeTagsBatch ARNs per call (#37: one call per 20 listeners
+// instead of one per listener).
+func (c *sdkClient) poolListeners(ctx context.Context, lbARN string) ([]PoolListener, error) {
+	var listeners []PoolListener
+	var marker *string
+	for {
+		out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
+			LoadBalancerArn: aws.String(lbARN),
+			Marker:          marker,
+		})
+		if err != nil {
+			if isNotFound(err) {
+				return nil, nil // deleted since the list
+			}
+			return nil, fmt.Errorf("describing listeners on %s: %w", lbARN, err)
+		}
+		for _, l := range out.Listeners {
+			listeners = append(listeners, PoolListener{
+				ARN:            aws.ToString(l.ListenerArn),
+				Port:           aws.ToInt32(l.Port),
+				TargetGroupARN: listenerForwardTarget(l),
+			})
+		}
+		if marker = out.NextMarker; aws.ToString(marker) == "" {
+			break
+		}
+	}
+
+	byARN := make(map[string]int, len(listeners))
+	arns := make([]string, 0, len(listeners))
+	for i, l := range listeners {
+		byARN[l.ARN] = i
+		arns = append(arns, l.ARN)
+	}
+	for batch := range slices.Chunk(arns, describeTagsBatch) {
+		descs, err := c.describeTags(ctx, batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range descs {
+			if i, ok := byARN[aws.ToString(d.ResourceArn)]; ok {
+				listeners[i].Quorum = tagValue(d.Tags, "etcdcluster")
+			}
+		}
+	}
+	return listeners, nil
+}
+
+// DeleteListener implements Client.
+func (c *sdkClient) DeleteListener(ctx context.Context, listenerARN string) error {
+	if _, err := c.api.DeleteListener(ctx, &elbv2.DeleteListenerInput{
+		ListenerArn: aws.String(listenerARN),
+	}); err != nil && !isNotFound(err) {
+		return fmt.Errorf("deleting listener %s: %w", listenerARN, err)
 	}
 	return nil
 }
 
-// DeleteQuorum implements Client.
-func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, quorum string) error {
-	lb, err := c.describeLoadBalancer(ctx, cfg.LoadBalancerName)
-	if err != nil {
-		return err
-	}
-	if lb != nil && lb.ARN != "" {
-		lbARN := lb.ARN
-		out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
-			LoadBalancerArn: aws.String(lbARN),
-		})
-		if err != nil && !isNotFound(err) {
-			return fmt.Errorf("describing listeners on %s: %w", lbARN, err)
-		}
-		for _, l := range out.Listeners {
-			arn := aws.ToString(l.ListenerArn)
-			tagOut, err := c.api.DescribeTags(ctx, &elbv2.DescribeTagsInput{
-				ResourceArns: []string{arn},
-			})
-			if err != nil {
-				if isNotFound(err) {
-					continue
-				}
-				return fmt.Errorf("describing tags of listener %s: %w", arn, err)
-			}
-			if len(tagOut.TagDescriptions) == 0 || tagValue(tagOut.TagDescriptions[0].Tags, "etcdcluster") != quorum {
-				continue
-			}
-			if _, err := c.api.DeleteListener(ctx, &elbv2.DeleteListenerInput{
-				ListenerArn: aws.String(arn),
-			}); err != nil && !isNotFound(err) {
-				return fmt.Errorf("deleting listener %s of %s: %w", arn, quorum, err)
-			}
-		}
-	}
-
+// DeleteTargetGroup implements Client.
+func (c *sdkClient) DeleteTargetGroup(ctx context.Context, quorum string) error {
 	tg, err := c.describeTargetGroup(ctx, TargetGroupName(quorum))
 	if err != nil || tg == nil {
 		return err
@@ -393,6 +592,32 @@ func (c *sdkClient) DeleteQuorum(ctx context.Context, cfg Config, quorum string)
 	}
 	return fmt.Errorf("deleting target group %s for %s after %d attempts: %w",
 		TargetGroupName(quorum), quorum, c.retries, lastErr)
+}
+
+// describeTags reads the tags of one batch of listeners. A batch naming a
+// listener deleted since the list fails whole with ListenerNotFound; it is
+// then re-read one listener at a time, skipping the vanished ones, so a race
+// cannot hide the quorum's own listeners.
+func (c *sdkClient) describeTags(ctx context.Context, batch []string) ([]elbv2types.TagDescription, error) {
+	out, err := c.api.DescribeTags(ctx, &elbv2.DescribeTagsInput{ResourceArns: batch})
+	if err == nil {
+		return out.TagDescriptions, nil
+	}
+	if !isNotFound(err) {
+		return nil, fmt.Errorf("describing tags of %d listener(s): %w", len(batch), err)
+	}
+	if len(batch) == 1 {
+		return nil, nil
+	}
+	var descs []elbv2types.TagDescription
+	for _, arn := range batch {
+		one, err := c.describeTags(ctx, []string{arn})
+		if err != nil {
+			return nil, err
+		}
+		descs = append(descs, one...)
+	}
+	return descs, nil
 }
 
 func tagValue(tags []elbv2types.Tag, key string) string {
@@ -429,24 +654,28 @@ func (c *sdkClient) TargetHealth(ctx context.Context, targetGroupARN string) (He
 }
 
 // DeleteLoadBalancerIfEmpty implements Client.
-func (c *sdkClient) DeleteLoadBalancerIfEmpty(ctx context.Context, cfg Config) error {
-	lb, err := c.describeLoadBalancer(ctx, cfg.LoadBalancerName)
+func (c *sdkClient) DeleteLoadBalancerIfEmpty(ctx context.Context, cfg Config, index int) error {
+	name := PoolName(cfg.LoadBalancerName, index)
+	lb, err := c.describeLoadBalancer(ctx, name)
 	if err != nil || lb == nil {
 		return err
 	}
 	out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
 		LoadBalancerArn: aws.String(lb.ARN),
 	})
-	if err != nil && !isNotFound(err) {
-		return fmt.Errorf("describing listeners on %s: %w", cfg.LoadBalancerName, err)
+	if err != nil {
+		if !isNotFound(err) {
+			return fmt.Errorf("describing listeners on %s: %w", name, err)
+		}
+		out = &elbv2.DescribeListenersOutput{}
 	}
 	if len(out.Listeners) > 0 {
-		return fmt.Errorf("%w: %s has %d listener(s)", ErrLoadBalancerNotEmpty, cfg.LoadBalancerName, len(out.Listeners))
+		return fmt.Errorf("%w: %s has %d listener(s)", ErrLoadBalancerNotEmpty, name, len(out.Listeners))
 	}
 	if _, err := c.api.DeleteLoadBalancer(ctx, &elbv2.DeleteLoadBalancerInput{
 		LoadBalancerArn: aws.String(lb.ARN),
 	}); err != nil && !isNotFound(err) {
-		return fmt.Errorf("deleting load balancer %s: %w", cfg.LoadBalancerName, err)
+		return fmt.Errorf("deleting load balancer %s: %w", name, err)
 	}
 	return nil
 }

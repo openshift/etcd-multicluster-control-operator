@@ -33,10 +33,12 @@ import (
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -65,6 +67,10 @@ const (
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
+
+	// DefaultMaxConcurrentReconciles is the default of
+	// --max-concurrent-reconciles: EtcdClusters reconciled at once (#36).
+	DefaultMaxConcurrentReconciles = 8
 )
 
 // EtcdClusterReconciler reconciles an EtcdCluster object on the management
@@ -76,6 +82,9 @@ type EtcdClusterReconciler struct {
 	// the membership generation guard must not compare a stale snapshot
 	// against an equally stale cache (ADR-0019).
 	APIReader client.Reader
+	// bases holds each in-flight pass's last-seen server status, the base
+	// persistStatus merges a conflicted write against.
+	bases     statusBases
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	dataplane *dataplaneCache
@@ -103,7 +112,7 @@ type EtcdClusterReconciler struct {
 	// override (#18, ADR-0035).
 	AWSSTSRoleARN string
 
-	// AWSNLB configures the operator-owned fleet NLB. Nil (or incomplete)
+	// AWSNLB configures the operator-owned NLB pool. Nil (or incomplete)
 	// means the aws-nlb endpoint provider is unavailable: quorums that
 	// select it report EndpointReady=False/ProviderNotConfigured and
 	// crash nothing (ADR-0031).
@@ -111,16 +120,46 @@ type EtcdClusterReconciler struct {
 	// NLBClient is the AWS ELB API used by the aws-nlb provider. Nil when
 	// AWSNLB is unset; tests inject a fake.
 	NLBClient awsnlb.Client
-	// awsnlbMu serialises fleet-NLB creation across quorum reconciles:
-	// two quorums reconciling at once must create one NLB, not race two
-	// create calls (ADR-0031).
-	awsnlbMu sync.Mutex
+
+	// MaxConcurrentReconciles is the operator's --max-concurrent-reconciles:
+	// how many EtcdClusters reconcile at once (#36). controller-runtime never
+	// reconciles one key on two workers, so the state shared BETWEEN quorums is
+	// what concurrency exposes: dataplane (dataplaneCache.mu), measurements
+	// (measurementCache.mu), drift (driftTracker.mu), the aws-nlb pool
+	// (nlbPool.mu and slotMu) and the Recorder (thread-safe). Zero keeps
+	// controller-runtime's default of one worker.
+	MaxConcurrentReconciles int
+
+	// PlaneLimits is the operator's --dataplane-qps/--dataplane-burst: the
+	// client-side rate limit of every data-plane client. Zero keeps the
+	// client-go defaults.
+	PlaneLimits PlaneLimits
+
+	// PortRange is the operator's --endpoint-port-range: every quorum's
+	// client port is assigned from it, for both providers (#36). Zero uses
+	// the default range.
+	PortRange endpointalloc.PortRange
+	// MaxNLBPool is the operator's --aws-nlb-max-pool: the most NLBs the
+	// aws-nlb pool may grow to. Zero uses the default.
+	MaxNLBPool int
+	// nlb is the aws-nlb pool snapshot and per-quorum slot cache, created on
+	// first use; its pool lock serialises slot assignment across concurrent
+	// reconciles.
+	nlb     *nlbPool
+	nlbOnce sync.Once
 
 	// updateGateTimeout and updateGateInterval bound one member's health
-	// gate during a controlled update. Zero uses the package defaults;
-	// tests shrink them so a failing gate returns quickly.
+	// gate during a controlled update; the timeout is also how long an
+	// in-place successor has to gate before it is rolled back (ADR-0044
+	// D4). Zero uses the package defaults; tests shrink them so a failing
+	// gate returns quickly, or stretch the timeout so a fresh successor is
+	// never past its deadline.
 	updateGateTimeout  time.Duration
 	updateGateInterval time.Duration
+
+	// updatePortTimeout bounds the in-place step's wait for a successor's
+	// Service to publish its peer NodePort. Zero uses peerPortTimeout.
+	updatePortTimeout time.Duration
 
 	// buildQuorumProbe builds the update phase's etcd probe. Tests inject
 	// a fake so the roll and its gate run without a live quorum; nil
@@ -156,7 +195,7 @@ func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdc
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=etcdclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=dataplanes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 // Reconcile moves the fleet toward the desired quorum, phase-gated:
@@ -166,9 +205,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	log := logf.FromContext(ctx).WithValues("etcdcluster", req.NamespacedName)
 
 	var quorum etcdclusterv1alpha1.EtcdCluster
-	if err := r.Get(ctx, req.NamespacedName, &quorum); err != nil {
+	if err := r.readQuorum(ctx, req.NamespacedName, &quorum); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	defer r.bases.forget(&quorum)
 
 	// Deletion: projected Members and copied Secrets live on the
 	// data planes and need explicit cleanup (M6); local PKI is ownerRef'd
@@ -245,6 +285,15 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 
+	// In-place roll recovery and watchdog (ADR-0044 D5): ensure a joined
+	// member's bootstrap list and roll back a successor that never turned
+	// ready — both before the MembersStarting gate below, which would hide
+	// them from the update phase.
+	if err := r.reconcileInPlaceHook(ctx, &quorum, placements); err != nil {
+		log.Error(err, "In-place roll recovery stopped the pass")
+		return ctrl.Result{}, err
+	}
+
 	// Membership reconciliation (ADR-0019): align live membership with
 	// spec before steady-state projection — a joining member's pod must
 	// not start before its learner entry exists. An unreachable quorum
@@ -306,14 +355,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// A member being retired is excluded from the strict checks — the
 	// replacement overlap is the mechanic working, not a violation.
 	r.verifyPlacement(&quorum, &status, policy, anchors, observed, placements)
-
-	// Single stable endpoint: for provider external publish the declared
-	// VIP URL and report its reachability with a TCP probe — the same
-	// check an L4 load balancer performs. EndpointReady is reported, never
-	// required for QuorumHealthy: a quorum whose VIP is down still has a
-	// healthy raft group. For provider aws-nlb ensureAWSNLB published the
-	// resolved NLB URL and derived EndpointReady from target health.
-	r.observeEndpoint(ctx, &quorum, &status)
 
 	if !allReady {
 		quorum.Status = status
@@ -392,13 +433,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 // gate runs the gates that must hold before any member work: spec
 // validation (terminal until the spec changes), the aws-nlb provider's
-// operator-flag requirement, endpoint port uniqueness with the older quorum
-// winning, and the finalizer. proceed=false carries the result to return: a
-// requeue for the reported-not-failed cases, the bare result for an invalid
-// spec.
+// operator-flag requirement, and the finalizer. proceed=false carries the
+// result to return: a requeue for the reported-not-failed cases, the bare
+// result for an invalid spec.
 func (r *EtcdClusterReconciler) gate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (bool, ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	if err := r.validate(q); err != nil {
 		r.record(q, "Warning", "InvalidSpec", err.Error())
 		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
@@ -418,41 +456,26 @@ func (r *EtcdClusterReconciler) gate(ctx context.Context, q *etcdclusterv1alpha1
 		return false, ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 
-	// Endpoint uniqueness: a second quorum on the same VIP host:port would
-	// share a listener with the first. The older object keeps it; the newer
-	// reports the conflict and does no member work (ADR-0030).
-	other, err := r.endpointPortConflict(ctx, q)
-	if err != nil {
-		log.Error(err, "Failed to check endpoint port uniqueness")
-		return false, ctrl.Result{}, err
-	}
-	if other != nil {
-		msg := fmt.Sprintf("endpoint %s is already declared by %s/%s",
-			endpointDescription(q), other.Namespace, other.Name)
-		r.record(q, "Warning", "PortConflict", msg)
-		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-			metav1.ConditionFalse, "PortConflict", msg)
-		return false, ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
-
 	if err := r.ensureFinalizer(ctx, q); err != nil {
 		return false, ctrl.Result{}, err
 	}
 	return true, ctrl.Result{}, nil
 }
 
-// reconcileEndpointTier owns the provider-specific endpoint resources: the
-// fleet NLB, this quorum's target group and listener. It runs before
-// projection so the target-group ARN is known when the TargetGroupBindings
-// are rendered, and it releases them when a quorum switches away from
-// aws-nlb (ADR-0031). proceed=false carries the result to return.
+// reconcileEndpointTier is the one endpoint step of the pass, for both
+// providers: assign the quorum's port (aws-nlb: a slot on the NLB pool and its
+// listener and target group; external: a port on the declared VIP host),
+// publish status.endpoint, report EndpointReady. It runs first so the
+// target-group ARN is known when the TargetGroupBindings are rendered and the
+// endpoint host is known when PKI issues the SANs; it releases the pool
+// resources when a quorum switches away from aws-nlb (ADR-0031).
+// proceed=false carries the result to return.
 func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (string, bool, ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	if q.Spec.Endpoint.Provider != etcdclusterv1alpha1.EndpointProviderAWSNLB {
-		if !containsString(q.Finalizers, awsnlbFinalizerName) {
-			return "", true, ctrl.Result{}, nil
-		}
+	isNLB := q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB
+	switch {
+	case !isNLB && containsString(q.Finalizers, awsnlbFinalizerName):
 		// The quorum switched away from aws-nlb: release its bindings,
 		// listener and target group so they do not outlive the endpoint tier
 		// change.
@@ -465,29 +488,34 @@ func (r *EtcdClusterReconciler) reconcileEndpointTier(ctx context.Context, q *et
 		if err := r.Update(ctx, q); err != nil {
 			return "", false, ctrl.Result{}, err
 		}
-		return "", true, ctrl.Result{}, nil
+	case isNLB:
+		if err := r.ensureAWSNLBFinalizer(ctx, q); err != nil {
+			return "", false, ctrl.Result{}, err
+		}
 	}
 
-	if err := r.ensureAWSNLBFinalizer(ctx, q); err != nil {
-		return "", false, ctrl.Result{}, err
+	var targetGroupARN string
+	var err error
+	if isNLB {
+		var state awsnlbState
+		state, err = r.ensureAWSNLB(ctx, q)
+		targetGroupARN = state.TargetGroupARN
+	} else {
+		err = r.ensureExternalEndpoint(ctx, q)
 	}
-	state, err := r.ensureAWSNLB(ctx, q)
 	if err != nil {
-		if errors.Is(err, awsnlb.ErrListenerConflict) {
-			msg := fmt.Sprintf("listener port %d on the fleet NLB is already used by another quorum",
-				endpointPort(q.Spec.Endpoint))
-			r.record(q, "Warning", "PortConflict", msg)
-			setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-				metav1.ConditionFalse, "PortConflict", msg)
-			return "", false, ctrl.Result{RequeueAfter: requeueSteady}, nil
+		reason := reasonForEndpointError(q, err)
+		log.Error(err, "Failed to reconcile the endpoint", "reason", reason)
+		eventReason := reason
+		if reason == reasonProviderError && isNLB {
+			eventReason = "AWSNLBError"
 		}
-		log.Error(err, "Failed to reconcile the fleet NLB")
-		r.record(q, "Warning", "AWSNLBError", err.Error())
+		r.record(q, "Warning", eventReason, err.Error())
 		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionEndpointReady,
-			metav1.ConditionFalse, "ProviderError", err.Error())
+			metav1.ConditionFalse, reason, err.Error())
 		return "", false, ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	return state.TargetGroupARN, true, ctrl.Result{}, nil
+	return targetGroupARN, true, ctrl.Result{}, nil
 }
 
 // observeMembers fills the member statuses and endpoints from the projected
@@ -609,37 +637,6 @@ func placementPlaneEntries(entries []etcdclusterv1alpha1.PlacementMember) map[st
 	return byPlane
 }
 
-// observeEndpoint publishes the quorum's single stable consumer endpoint and,
-// for the external provider, reports its reachability with a TCP probe — the
-// same check an L4 load balancer performs. EndpointReady is reported, never
-// required for QuorumHealthy: a quorum whose VIP is down still has a healthy
-// raft group. For aws-nlb ensureAWSNLB has already published the resolved NLB
-// URL and derived EndpointReady from target health.
-func (r *EtcdClusterReconciler) observeEndpoint(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus) {
-	if q.Spec.Endpoint.Provider == etcdclusterv1alpha1.EndpointProviderAWSNLB {
-		status.Endpoint = q.Status.Endpoint
-		return
-	}
-	status.Endpoint = endpointURL(q.Spec.Endpoint)
-	if err := probeEndpoint(ctx, status.Endpoint); err != nil {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             "VIPUnreachable",
-			Message:            fmt.Sprintf("endpoint %s did not answer a TCP probe: %v (reported, never required for QuorumHealthy)", status.Endpoint, err),
-			ObservedGeneration: q.Generation,
-		})
-		return
-	}
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:               etcdclusterv1alpha1.ConditionEndpointReady,
-		Status:             metav1.ConditionTrue,
-		Reason:             "VIPReachable",
-		Message:            fmt.Sprintf("endpoint %s answered a TCP probe (reported, never required for QuorumHealthy)", status.Endpoint),
-		ObservedGeneration: q.Generation,
-	})
-}
-
 // placementFailed reports a failure to resolve the plane placements and
 // returns the requeue. A plane with no zone left for a new member is a
 // policy outcome, not an outage: the member is withheld and the cluster
@@ -729,7 +726,7 @@ func (r *EtcdClusterReconciler) finalize(ctx context.Context, q *etcdclusterv1al
 	if err := r.cleanupPKI(ctx, q); err != nil {
 		return err
 	}
-	// The fleet-NLB resources go after the planes' namespaces (and with
+	// The pool NLB resources go after the planes' namespaces (and with
 	// them the TargetGroupBindings) have been deleted, so the Load
 	// Balancer Controllers have deregistered membership first (ADR-0031).
 	if containsString(q.Finalizers, awsnlbFinalizerName) {
@@ -782,26 +779,47 @@ func setCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv
 // persistStatus writes q.Status to the API server, retrying on conflict
 // against a fresh copy so a concurrent write (another status update, a
 // spec patch by the Dataplane controller, the informer racing ahead)
-// cannot discard it. q is left holding the server's latest version.
+// cannot discard it. The retry is a three-way merge (mergeStatus) against
+// the status this pass last saw on the server: it re-applies only what
+// the pass changed, so a pass that started from a stale copy never rolls
+// back what another pass wrote since (#36 CP-B). q is left holding the
+// server's latest version, which becomes the next write's base.
 func (r *EtcdClusterReconciler) persistStatus(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	want := q.Status.DeepCopy()
+	base := r.bases.base(q)
 	first := true
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if !first {
 			var live etcdclusterv1alpha1.EtcdCluster
 			if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 				return err
 			}
-			if equality.Semantic.DeepEqual(live.Status, *want) {
+			merged := mergeStatus(base, want, &live.Status)
+			if equality.Semantic.DeepEqual(live.Status, merged) {
 				*q = live
 				return nil // the server already holds exactly this status
 			}
-			live.Status = *want.DeepCopy()
+			live.Status = merged
 			*q = live
 		}
 		first = false
 		return r.Status().Update(ctx, q)
 	})
+	if err == nil && base != nil {
+		r.bases.remember(q)
+	}
+	return err
+}
+
+// readQuorum reads the EtcdCluster a pass works from and remembers its
+// status as the base a conflicted status write merges against
+// (statusBases). The caller ends the pass with r.bases.forget(q).
+func (r *EtcdClusterReconciler) readQuorum(ctx context.Context, key client.ObjectKey, q *etcdclusterv1alpha1.EtcdCluster) error {
+	if err := r.Get(ctx, key, q); err != nil {
+		return err
+	}
+	r.bases.remember(q)
+	return nil
 }
 
 // freshReader returns the uncached API reader when the manager provided
@@ -844,6 +862,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.dataplane == nil {
 		r.dataplane = newDataplaneCache(r.AWSRegion, r.AWSSTSRoleARN)
+		r.dataplane.limits = r.PlaneLimits
 	}
 	if r.measurements == nil {
 		r.measurements = newMeasurementCache()
@@ -857,5 +876,11 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdclusterv1alpha1.EtcdCluster{}).
 		Named("etcdcluster").
+		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// controllerOptions carries --max-concurrent-reconciles to the controller.
+func (r *EtcdClusterReconciler) controllerOptions() crcontroller.Options {
+	return crcontroller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}
 }

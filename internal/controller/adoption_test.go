@@ -45,12 +45,16 @@ type fakeCluster struct {
 	members    []*etcdserverpb.Member
 	updates    []string // "id=url"
 	added      []string
+	listErr    error
 	updateErr  error
 	hook       func()
 	nextLearnr uint64
 }
 
 func (f *fakeCluster) MemberList(context.Context, ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	return &clientv3.MemberListResponse{Members: f.members}, nil
 }
 
@@ -189,7 +193,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 	// apiserver returns a created object with an empty status, which
 	// would otherwise wipe it.
 	persist := func() {
-		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local", Port: 22379}
+		q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.adq.local"}
 		target := append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Target...)
 		Expect(k8sClient.Create(ctx, q)).To(Succeed())
 		q.Status.Placement.Target = target
@@ -453,19 +457,52 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 				"the member must not start on an address the quorum does not know")
 		})
 
-		It("adopts first and updates the peer URL on the next pass for a single-voter quorum", func() {
+		It("leaves a multi-voter member's spec alone when MemberList is unavailable", func() {
+			setup(true)
+			setStatus(plane(2), node(2)+"-new", ip(22))
+			cl.listErr = context.DeadlineExceeded
+
+			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
+			Expect(cl.updates).To(BeEmpty())
+			Expect(member(plane(2)).Spec.Advertisement.Address).To(Equal(ip(2)),
+				"a multi-voter member must not start on an address the quorum has not learned via MemberUpdate")
+		})
+
+		It("adopts first even while the lone voter is down awaiting re-adoption, and repairs the peer URL next pass (#36 CP-C, ADR-0036 D11)", func() {
+			// Live finding (CP-C run 3, perf-033 & perf-055): when a
+			// single-voter PVC-backed pod is rescheduled onto another node
+			// during an in-place roll, the pod stops at AwaitingReadvertise
+			// before etcd starts, so MemberList times out (and no endpoint is
+			// reachable). Gating single-voter adoption on MemberList deadlocks
+			// forever. D11 requires adopting offline first so the lone voter
+			// can start, then repairing the lagging peer URL once it answers.
 			newPlane(plane(1), liveMember(plane(1), node(1), ip(1), true))
 			persist()
-			cl = &fakeCluster{members: []*etcdserverpb.Member{voter(1, memberName(quorum, plane(1)), peerURL(ip(1)))}}
+			cl = &fakeCluster{
+				members: []*etcdserverpb.Member{voter(1, memberName(quorum, plane(1)), peerURL(ip(1)))},
+				listErr: context.DeadlineExceeded,
+			}
 			setStatus(plane(1), node(1)+"-new", ip(11))
 
-			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
-			Expect(cl.updates).To(BeEmpty(), "one voter has no quorum to commit a change without itself")
-			Expect(member(plane(1)).Spec.Advertisement.Address).To(Equal(ip(11)), "adopted so the member can start")
+			ps := placements()
+			Expect(r.readvertise(ctx, q, cl, ps)).To(Succeed())
+			Expect(cl.updates).To(BeEmpty(), "one voter is down awaiting re-adoption and cannot commit MemberUpdate without itself")
+			Expect(member(plane(1)).Spec.Advertisement.Address).To(Equal(ip(11)), "adopted offline so the lone voter can start")
+			Expect(member(plane(1)).Spec.Advertisement.NodeName).To(Equal(node(1) + "-new"))
+			Expect(ps[0].NodeIP).To(Equal(ip(11)), "in-memory placement follows for downstream projection in the same pass")
 
-			By("the member is up on the new address; the lagging peer URL is repaired")
+			By("reconcileAddresses itself also adopts when no client endpoint can be built yet")
+			setStatus(plane(1), node(1)+"-third", ip(12))
+			ps2 := placements()
+			ps2[0].ClientNodePort = 0 // quorumClient fails ("no member endpoints")
+			Expect(r.reconcileAddresses(ctx, q, ps2)).To(Succeed())
+			Expect(member(plane(1)).Spec.Advertisement.Address).To(Equal(ip(12)))
+			Expect(ps2[0].NodeIP).To(Equal(ip(12)))
+
+			By("once the lone voter starts on the adopted address, the next pass repairs its lagging peer URL")
+			cl.listErr = nil
 			Expect(r.readvertise(ctx, q, cl, placements())).To(Succeed())
-			Expect(cl.updates).To(Equal([]string{"1=https://10.9.0.11:30002"}))
+			Expect(cl.updates).To(Equal([]string{"1=https://10.9.0.12:30002"}))
 		})
 	})
 })

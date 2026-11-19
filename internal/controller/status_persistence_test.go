@@ -54,7 +54,7 @@ var _ = Describe("EtcdCluster status persistence", func() {
 				Members:          1,
 				Image:            fixtureImage,
 				DeliveredVersion: fixtureDeliveredVersion,
-				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP, Port: 22379},
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureEndpointIP},
 			},
 			Status: etcdclusterv1alpha1.EtcdClusterStatus{
 				Conditions: []metav1.Condition{{
@@ -132,6 +132,90 @@ var _ = Describe("EtcdCluster status persistence", func() {
 
 		Expect(serverUpdating(server).Status).To(Equal(metav1.ConditionFalse),
 			"an unchanged in-memory value must not suppress the write")
+	})
+
+	// The #36 CP-B finding ([A2] Updating/InPlaceRolling never observed in
+	// flight on AWS): a pass reads a STALE copy (the informer has not caught
+	// up with the previous pass's Updating=True/InPlaceRolling), its first
+	// status write — any condition, here PKIReady — loses the conflict, and
+	// the retry re-applied the pass's WHOLE stale status onto the live
+	// object. Updating fell back to False/Completed while the roll was in
+	// flight, so the roll was invisible and notEvacuable stopped holding
+	// Dataplane evacuations through it. A retry re-applies only what the
+	// pass changed since it read the object.
+	setServer := func(server client.Client, mutate func(*etcdclusterv1alpha1.EtcdClusterStatus)) {
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(server.Get(ctx, key, &live)).To(Succeed())
+		mutate(&live.Status)
+		Expect(server.Status().Update(ctx, &live)).To(Succeed())
+	}
+	updatingCond := func(s metav1.ConditionStatus, reason string) func(*etcdclusterv1alpha1.EtcdClusterStatus) {
+		return func(st *etcdclusterv1alpha1.EtcdClusterStatus) {
+			meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+				Type: conditionUpdating, Status: s, Reason: reason, Message: reason, ObservedGeneration: 1,
+			})
+		}
+	}
+
+	It("keeps a condition another pass wrote when retrying a write of a different one", func() {
+		attempts := 0
+		r, server := conflictingReconciler(1, &attempts)
+		setServer(server, updatingCond(metav1.ConditionFalse, "Completed"))
+
+		By("this pass reading the object, then the previous pass's write landing")
+		var stale etcdclusterv1alpha1.EtcdCluster
+		Expect(r.readQuorum(ctx, key, &stale)).To(Succeed())
+		setServer(server, updatingCond(metav1.ConditionTrue, "InPlaceRolling"))
+
+		By("this pass writing an unrelated condition from its stale copy")
+		setCondition(ctx, r, &stale, conditionPKIReady, metav1.ConditionTrue, "Issued", "certs ready")
+
+		Expect(attempts).To(Equal(2), "one conflict, then one successful retry")
+		cond := serverUpdating(server)
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue),
+			"the retry must not roll the in-flight Updating back to the stale copy's value")
+		Expect(cond.Reason).To(Equal("InPlaceRolling"))
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(server.Get(ctx, key, &live)).To(Succeed())
+		Expect(meta.IsStatusConditionTrue(live.Status.Conditions, conditionPKIReady)).To(BeTrue(),
+			"the condition this write set still lands")
+		Expect(meta.IsStatusConditionTrue(stale.Status.Conditions, conditionUpdating)).To(BeTrue(),
+			"the caller's copy follows the server, so the pass reads the live Updating from here on")
+	})
+
+	It("keeps a status field another pass wrote (appliedImage) when retrying", func() {
+		attempts := 0
+		r, server := conflictingReconciler(1, &attempts)
+		setServer(server, func(st *etcdclusterv1alpha1.EtcdClusterStatus) { st.AppliedImage = "old" })
+
+		var stale etcdclusterv1alpha1.EtcdCluster
+		Expect(r.readQuorum(ctx, key, &stale)).To(Succeed())
+		By("the previous pass recording the finished roll after this pass read the object")
+		setServer(server, func(st *etcdclusterv1alpha1.EtcdClusterStatus) { st.AppliedImage = fixtureImage })
+
+		setCondition(ctx, r, &stale, conditionPKIReady, metav1.ConditionTrue, "Issued", "certs ready")
+
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(server.Get(ctx, key, &live)).To(Succeed())
+		Expect(live.Status.AppliedImage).To(Equal(fixtureImage),
+			"a stale appliedImage re-applied by the retry would re-classify and re-roll the quorum")
+	})
+
+	It("still re-applies a field this pass changed when retrying", func() {
+		attempts := 0
+		r, server := conflictingReconciler(1, &attempts)
+		var q etcdclusterv1alpha1.EtcdCluster
+		Expect(r.readQuorum(ctx, key, &q)).To(Succeed())
+		setServer(server, func(st *etcdclusterv1alpha1.EtcdClusterStatus) { st.Endpoint = "https://other:1" })
+
+		q.Status.AppliedImage = fixtureImage
+		setCondition(ctx, r, &q, conditionUpdating, metav1.ConditionFalse, "Completed", "done")
+
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(server.Get(ctx, key, &live)).To(Succeed())
+		Expect(live.Status.AppliedImage).To(Equal(fixtureImage), "this pass's own change lands")
+		Expect(serverUpdating(server).Reason).To(Equal("Completed"), "this pass's condition lands")
+		Expect(live.Status.Endpoint).To(Equal("https://other:1"), "the field it did not touch keeps the live value")
 	})
 
 	It("keeps a concurrent spec change when retrying the status write", func() {

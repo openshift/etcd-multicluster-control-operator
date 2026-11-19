@@ -236,7 +236,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: repQuorum, Namespace: metav1.NamespaceDefault, UID: "rep-uid"},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members: 3, Image: repNewImage, DeliveredVersion: "5.1.0",
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.rep.local", Port: 22379},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.rep.local"},
 			},
 		}
 	})

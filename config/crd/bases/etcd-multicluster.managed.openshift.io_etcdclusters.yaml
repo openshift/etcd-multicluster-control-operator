@@ -100,28 +100,21 @@ spec:
                       balancer's address is provider-generated, and declaring it here
                       keeps the member certificate SANs stable across LB recreation. When
                       provider is aws-nlb, host may be omitted: the operator resolves the
-                      fleet NLB's DNS name and publishes the consumer URL in
-                      status.endpoint. When set it must be at most 253 characters; an
-                      empty value is only valid with provider aws-nlb.
+                      DNS name of the pool NLB that fronts the quorum and publishes the
+                      consumer URL in status.endpoint. When set it must be at most 253
+                      characters; an empty value is only valid with provider aws-nlb.
                     maxLength: 253
                     minLength: 1
                     type: string
-                  port:
-                    default: 2379
-                    description: |-
-                      port is the VIP's client port. When omitted, the default is 2379.
-                      It must be between 1 and 65535, inclusive.
-                    format: int32
-                    maximum: 65535
-                    minimum: 1
-                    type: integer
                   provider:
                     default: external
                     description: |-
                       provider names who owns the VIP's implementation. External means
                       the VIP is provisioned outside the operator (harness HAProxy, IaC
-                      NLB) and the operator only declares and health-reports it. When
-                      omitted, the default is external. Must be external or aws-nlb.
+                      NLB): the operator picks the client port on the declared host,
+                      publishes it in status.endpoint and health-reports it, and the
+                      VIP's owner reads the port from status.endpoint. When omitted, the
+                      default is external. Must be external or aws-nlb.
                     enum:
                     - external
                     - aws-nlb
@@ -300,10 +293,12 @@ spec:
               endpoint:
                 description: |-
                   endpoint is the single stable client URL, ready for a consumer's
-                  --etcd-servers (for example https://cluster1-vip.example:2379). For
-                  provider external it is rendered from spec.endpoint; for provider
-                  aws-nlb it is the operator-resolved fleet NLB URL. It must be at
-                  least 1 and at most 320 characters.
+                  --etcd-servers (for example https://cluster1-vip.example:2379). The
+                  operator chooses its port and keeps it for the life of the quorum:
+                  for provider external the host is spec.endpoint.host, for provider
+                  aws-nlb it is the DNS name of the pool NLB holding the quorum's
+                  listener. When omitted, the endpoint has not been assigned yet. It
+                  must be at least 1 and at most 320 characters.
                 maxLength: 320
                 minLength: 1
                 type: string

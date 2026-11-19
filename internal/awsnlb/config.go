@@ -14,12 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package awsnlb owns the fleet AWS Network Load Balancer used by
+// Package awsnlb owns the fleet's pool of AWS Network Load Balancers used by
 // EtcdClusters whose endpoint provider is aws-nlb. The operator creates
-// one internal NLB, one target group and one listener per quorum; target
-// membership is rendered by the control operator as TargetGroupBindings
-// and maintained by the AWS Load Balancer Controller on each data plane
-// (ADR-0031).
+// internal NLBs eqo-vip-0, eqo-vip-1, ... on demand (at most one listener per
+// port of the endpoint port range on each), and one target group and one
+// listener per quorum; target membership is rendered by the control operator
+// as TargetGroupBindings and maintained by the AWS Load Balancer Controller on
+// each data plane (ADR-0031).
 package awsnlb
 
 import (
@@ -28,20 +29,21 @@ import (
 	"strings"
 )
 
-// Config describes the operator-owned fleet NLB. Every field comes from
+// Config describes the operator-owned NLB pool. Every field comes from
 // an operator flag; Configured reports whether the aws-nlb provider was
 // enabled at startup.
 type Config struct {
-	// Region is the AWS region holding the fleet NLB.
+	// Region is the AWS region holding the pool.
 	Region string
-	// LoadBalancerName is the fleet NLB's name (at most 32 characters).
+	// LoadBalancerName is the pool base (--aws-nlb-name, at most
+	// MaxPoolBaseLength characters): member i is PoolName(base, i).
 	LoadBalancerName string
-	// VPCID is the VPC the fleet NLB lives in (a member VPC, ADR-0010).
+	// VPCID is the VPC the pool lives in (a member VPC, ADR-0010).
 	VPCID string
-	// SubnetIDs are the private subnets the NLB is placed across.
+	// SubnetIDs are the private subnets each NLB is placed across.
 	SubnetIDs []string
 	// AssumeRoleARN is an IAM role in the data-plane account to assume for
-	// fleet NLB operations. Empty keeps the default credential chain, which
+	// pool NLB operations. Empty keeps the default credential chain, which
 	// is what single-account deployments use.
 	AssumeRoleARN string `json:"assumeRoleARN,omitempty"`
 	// ExternalID is the External ID the assumed role's trust policy may
@@ -54,7 +56,7 @@ func (c Config) Configured() bool {
 	return c.Region != "" && c.LoadBalancerName != "" && c.VPCID != "" && len(c.SubnetIDs) > 0
 }
 
-// Fleet is the fleet tag value. The fleet NLB is named "<fleet>-vip", as
+// Fleet is the fleet tag value. The pool base is named "<fleet>-vip", as
 // the harness has always named it; resources are tagged fleet=<fleet> so
 // the harness' read-only helpers can find them.
 func (c Config) Fleet() string {

@@ -85,19 +85,23 @@ func TestFakeClientLifecycle(t *testing.T) {
 	cfg := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
 	f := NewFakeClient()
 
-	first, err := f.EnsureLoadBalancer(ctx, cfg)
+	first, err := f.EnsureLoadBalancerAt(ctx, cfg, 0)
 	if err != nil {
-		t.Fatalf("EnsureLoadBalancer: %v", err)
+		t.Fatalf("EnsureLoadBalancerAt: %v", err)
 	}
-	second, err := f.EnsureLoadBalancer(ctx, cfg)
+	second, err := f.EnsureLoadBalancerAt(ctx, cfg, 0)
 	if err != nil {
-		t.Fatalf("EnsureLoadBalancer again: %v", err)
+		t.Fatalf("EnsureLoadBalancerAt again: %v", err)
 	}
 	if first != second {
-		t.Fatalf("EnsureLoadBalancer is not idempotent: %+v vs %+v", first, second)
+		t.Fatalf("EnsureLoadBalancerAt is not idempotent: %+v vs %+v", first, second)
 	}
 	if first.DNSName == "" || first.ARN == "" {
-		t.Fatalf("EnsureLoadBalancer returned an incomplete load balancer: %+v", first)
+		t.Fatalf("EnsureLoadBalancerAt returned an incomplete load balancer: %+v", first)
+	}
+	other, err := f.EnsureLoadBalancerAt(ctx, cfg, 1)
+	if err != nil || other.ARN == first.ARN || other.DNSName == first.DNSName {
+		t.Fatalf("pool member 1 = %+v (err %v), want its own ARN and DNS name", other, err)
 	}
 
 	tg1, err := f.EnsureTargetGroup(ctx, cfg, testQuorum, 2379)
@@ -109,14 +113,23 @@ func TestFakeClientLifecycle(t *testing.T) {
 		t.Fatalf("EnsureTargetGroup is not idempotent: %q vs %q (err %v)", tg1, tg2, err)
 	}
 
-	if err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1); err != nil {
+	listenerARN, err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1)
+	if err != nil {
 		t.Fatalf("EnsureListener: %v", err)
 	}
-	if err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1); err != nil {
-		t.Fatalf("EnsureListener again: %v", err)
+	if again, err := f.EnsureListener(ctx, cfg, first.ARN, testQuorum, 2379, tg1); err != nil || again != listenerARN {
+		t.Fatalf("EnsureListener again = %q, %v; want the same listener %q", again, err, listenerARN)
 	}
-	if got := len(f.Listeners); got != 1 {
-		t.Fatalf("EnsureListener created %d listeners, want 1", got)
+	if got := f.ListenerPorts(0); len(got) != 1 {
+		t.Fatalf("EnsureListener created %d listeners, want 1", len(got))
+	}
+
+	pool, err := f.DescribePool(ctx, cfg)
+	if err != nil || len(pool.LBs) != 2 {
+		t.Fatalf("DescribePool = %+v (err %v), want both members", pool, err)
+	}
+	if ls := pool.ListenersOf(testQuorum); len(ls) != 1 || ls[0].Port != 2379 || ls[0].TargetGroupARN != tg1 {
+		t.Fatalf("pool listeners of the quorum = %+v", ls)
 	}
 
 	f.HealthByTG[tg1] = Health{Total: 3, Healthy: 3}
@@ -125,27 +138,42 @@ func TestFakeClientLifecycle(t *testing.T) {
 		t.Fatalf("TargetHealth = %+v, err %v; want all healthy", health, err)
 	}
 
-	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg); !errors.Is(err, ErrLoadBalancerNotEmpty) {
+	testFakeClientDeletes(t, f, cfg, pool.ListenersOf(testQuorum)[0].ARN)
+}
+
+// testFakeClientDeletes walks the delete half of the lifecycle: a non-empty NLB
+// and an attached target group refuse deletion, then both go once the listener
+// is deleted, and every delete is idempotent.
+func testFakeClientDeletes(t *testing.T, f *FakeClient, cfg Config, listenerARN string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg, 0); !errors.Is(err, ErrLoadBalancerNotEmpty) {
 		t.Fatalf("DeleteLoadBalancerIfEmpty with a listener = %v, want ErrLoadBalancerNotEmpty", err)
 	}
-
-	if err := f.DeleteQuorum(ctx, cfg, testQuorum); err != nil {
-		t.Fatalf("DeleteQuorum: %v", err)
-	}
-	if len(f.Listeners) != 0 || len(f.TargetGroups) != 0 {
-		t.Fatalf("DeleteQuorum left state behind: listeners=%v targetGroups=%v", f.Listeners, f.TargetGroups)
-	}
-	if err := f.DeleteQuorum(ctx, cfg, testQuorum); err != nil {
-		t.Fatalf("DeleteQuorum is not idempotent: %v", err)
+	if err := f.DeleteTargetGroup(ctx, testQuorum); !errors.Is(err, ErrTargetGroupInUse) {
+		t.Fatalf("DeleteTargetGroup while a listener forwards to it = %v, want ErrTargetGroupInUse", err)
 	}
 
-	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg); err != nil {
+	if err := f.DeleteListener(ctx, listenerARN); err != nil {
+		t.Fatalf("DeleteListener: %v", err)
+	}
+	if err := f.DeleteTargetGroup(ctx, testQuorum); err != nil {
+		t.Fatalf("DeleteTargetGroup: %v", err)
+	}
+	if len(f.ListenerPorts(0)) != 0 || len(f.TargetGroups) != 0 {
+		t.Fatalf("delete left state behind: listeners=%v targetGroups=%v", f.ListenerPorts(0), f.TargetGroups)
+	}
+	if err := f.DeleteTargetGroup(ctx, testQuorum); err != nil {
+		t.Fatalf("DeleteTargetGroup is not idempotent: %v", err)
+	}
+
+	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg, 0); err != nil {
 		t.Fatalf("DeleteLoadBalancerIfEmpty: %v", err)
 	}
-	if f.LB != nil {
-		t.Fatalf("DeleteLoadBalancerIfEmpty left the load balancer behind")
+	if got := f.LBIndexes(); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("DeleteLoadBalancerIfEmpty(0) left %v, want only member 1", got)
 	}
-	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg); err != nil {
+	if err := f.DeleteLoadBalancerIfEmpty(ctx, cfg, 0); err != nil {
 		t.Fatalf("DeleteLoadBalancerIfEmpty is not idempotent: %v", err)
 	}
 }
@@ -155,12 +183,32 @@ func TestFakeClientListenerConflict(t *testing.T) {
 	cfg := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
 	f := NewFakeClient()
 
+	lb, _ := f.EnsureLoadBalancerAt(ctx, cfg, 0)
 	tgA, _ := f.EnsureTargetGroup(ctx, cfg, testQuorum, 2379)
 	tgB, _ := f.EnsureTargetGroup(ctx, cfg, "quorum-b", 2379)
-	if err := f.EnsureListener(ctx, cfg, "lb", testQuorum, 2379, tgA); err != nil {
+	if _, err := f.EnsureListener(ctx, cfg, lb.ARN, testQuorum, 2379, tgA); err != nil {
 		t.Fatalf("EnsureListener(quorum-a): %v", err)
 	}
-	if err := f.EnsureListener(ctx, cfg, "lb", "quorum-b", 2379, tgB); !errors.Is(err, ErrListenerConflict) {
+	if _, err := f.EnsureListener(ctx, cfg, lb.ARN, "quorum-b", 2379, tgB); !errors.Is(err, ErrListenerConflict) {
 		t.Fatalf("EnsureListener(quorum-b) = %v, want ErrListenerConflict", err)
+	}
+}
+
+func TestFakeClientEnforcesTheListenerQuota(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{Region: testRegion, LoadBalancerName: testLBName, VPCID: testVPC, SubnetIDs: []string{testSubnetA}}
+	f := NewFakeClient()
+	f.MaxListeners = 2
+
+	lb, _ := f.EnsureLoadBalancerAt(ctx, cfg, 0)
+	for i, q := range []string{"a", "b"} {
+		tg, _ := f.EnsureTargetGroup(ctx, cfg, q, 2379)
+		if _, err := f.EnsureListener(ctx, cfg, lb.ARN, q, int32(2379+i), tg); err != nil {
+			t.Fatalf("EnsureListener(%s): %v", q, err)
+		}
+	}
+	tg, _ := f.EnsureTargetGroup(ctx, cfg, "c", 2379)
+	if _, err := f.EnsureListener(ctx, cfg, lb.ARN, "c", 2381, tg); err == nil {
+		t.Fatal("a third listener must exceed the quota of 2")
 	}
 }

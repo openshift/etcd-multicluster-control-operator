@@ -51,7 +51,9 @@ const conditionReadvertising = "Readvertising"
 
 // reconcileAddresses re-advertises moved members and repairs any peer URL that
 // lags the adopted address. A quorum that cannot be reached (fresh bootstrap or
-// outage) skips the step; the health gate surfaces real outages.
+// outage) skips the step — except a single-voter quorum whose lone member
+// moved: its pod waits on AwaitingReadvertise before starting etcd, so no
+// endpoint can answer until the new address is adopted first (ADR-0036 D11).
 func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
@@ -62,6 +64,9 @@ func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdc
 	if !relevant {
 		return nil
 	}
+	if singleVoterMoving(q, placements) {
+		return r.readvertise(ctx, q, nil, placements)
+	}
 	cli, err := r.quorumClient(ctx, q, placements)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("Quorum client unavailable; skipping re-advertise", "error", err)
@@ -71,10 +76,33 @@ func (r *EtcdClusterReconciler) reconcileAddresses(ctx context.Context, q *etcdc
 	return r.readvertise(ctx, q, cli, placements)
 }
 
+// singleVoterMoving reports a single-member quorum with no retiring member or
+// replacement successor whose lone placement moved to a new node IP.
+func singleVoterMoving(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) bool {
+	return q.Spec.Members == 1 && len(placements) == 1 && !placements[0].Retiring && placements[0].moved()
+}
+
 // readvertise is reconcileAddresses against an explicit membership API, so
 // the sequence can be exercised without a live etcd.
 func (r *EtcdClusterReconciler) readvertise(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli clientv3.Cluster, placements []memberPlacement) error {
+
+	// ADR-0036 D11: a single-voter quorum cannot commit MemberUpdate without
+	// itself and cannot answer MemberList while its pod is gated waiting for
+	// re-adoption. Adopt and project the new address offline first so etcd
+	// starts; the next pass's lag branch below repairs the peer URL in raft.
+	if singleVoterMoving(q, placements) {
+		setCondition(ctx, r, q, conditionReadvertising, metav1.ConditionTrue, "Readvertising",
+			"a member's pod runs on a different node IP than it advertises; re-advertising it")
+		if err := r.adoptMovedPlacement(ctx, q, &placements[0]); err != nil {
+			return err
+		}
+		if err := r.rememberMembers(ctx, q, placements); err != nil {
+			return err
+		}
+		setCondition(ctx, r, q, conditionReadvertising, metav1.ConditionFalse, "Completed", "every member advertises its node's IP")
+		return nil
+	}
 
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
@@ -118,15 +146,9 @@ func (r *EtcdClusterReconciler) readvertise(ctx context.Context, q *etcdclusterv
 					return err
 				}
 			}
-			from := p.NodeIP
-			p.adopt()
-			ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
-			if err := r.projectMember(ctx, q, ref, *p, nil, clusterStateNew, false, ""); err != nil {
-				setCondition(ctx, r, q, conditionReadvertising, metav1.ConditionFalse, "ReadvertiseError", err.Error())
+			if err := r.adoptMovedPlacement(ctx, q, p); err != nil {
 				return err
 			}
-			r.record(q, "Normal", "MemberReadvertised", fmt.Sprintf(
-				"Member %s re-advertised from %s to %s on node %s", name, from, p.NodeIP, p.NodeName))
 		case p.adopted() && !slices.Contains(m.PeerURLs, memberPeerURL(*p)):
 			// The address was adopted but the live peer URL still lags (the
 			// single-voter order, or an interrupted run).
@@ -142,6 +164,23 @@ func (r *EtcdClusterReconciler) readvertise(ctx context.Context, q *etcdclusterv
 		}
 		setCondition(ctx, r, q, conditionReadvertising, metav1.ConditionFalse, "Completed", "every member advertises its node's IP")
 	}
+	return nil
+}
+
+// adoptMovedPlacement projects a moved member's observed node and address into
+// its Member spec and updates the placement in place.
+func (r *EtcdClusterReconciler) adoptMovedPlacement(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	p *memberPlacement) error {
+
+	from := p.NodeIP
+	p.adopt()
+	ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
+	if err := r.projectMember(ctx, q, ref, *p, nil, clusterStateNew, false, ""); err != nil {
+		setCondition(ctx, r, q, conditionReadvertising, metav1.ConditionFalse, "ReadvertiseError", err.Error())
+		return err
+	}
+	r.record(q, "Normal", "MemberReadvertised", fmt.Sprintf(
+		"Member %s re-advertised from %s to %s on node %s", p.Member, from, p.NodeIP, p.NodeName))
 	return nil
 }
 

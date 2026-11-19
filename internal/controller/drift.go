@@ -284,7 +284,7 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 		return ctrl.Result{}, nil
 	}
 
-	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
+	cli, err := r.updateProbeFor(ctx, q, placementEndpoints(placements))
 	if err != nil {
 		return ctrl.Result{}, err
 	}

@@ -71,9 +71,21 @@ func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdcluster
 // and an in-flight successor may still be a learner, which refuses the
 // linearizable reads the callers make.
 func passEndpoints(placements []memberPlacement) []string {
+	return placementEndpoints(settledPlacements(placements))
+}
+
+// placementEndpoints is the client endpoint of every non-retiring
+// placement that is adopted and has published its client NodePort, read
+// from the Member objects this pass resolved (G12: placements carry each
+// Member's live status ports every pass). An in-flight successor is in the
+// set: the replacement engine and the drift roll probe through it exactly
+// as they did when each read the Member objects again. The update engine
+// builds its probes from it, so no roll ever dials the previous pass's
+// view of the members.
+func placementEndpoints(placements []memberPlacement) []string {
 	eps := make([]string, 0, len(placements))
 	for _, p := range placements {
-		if !p.adopted() || p.ClientNodePort == 0 || p.Retiring || p.SuccessorOf != "" {
+		if !p.adopted() || p.ClientNodePort == 0 || p.Retiring {
 			continue
 		}
 		eps = append(eps, memberEndpoint(p))

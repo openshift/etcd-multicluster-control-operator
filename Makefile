@@ -63,6 +63,10 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: test-race
+test-race: ## Run the concurrency tests under the race detector (the workers' shared state; no envtest needed).
+	go test -race ./internal/controller/ -run Concurrency -count=1
+
 # The kubebuilder e2e scaffold under test/e2e is unused; the real end-to-end
 # suite lives in the superproject harness (harness/e2e, run via 'make e2e' there).
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.

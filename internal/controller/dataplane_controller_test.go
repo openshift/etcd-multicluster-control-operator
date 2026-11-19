@@ -329,7 +329,7 @@ var _ = Describe("Dataplane controller", func() {
 		c.Spec.Members = int32(len(dps))
 		c.Spec.Image = fixtureImage
 		c.Spec.DeliveredVersion = fixtureDeliveredVersion
-		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com", Port: 22379}
+		c.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Host: "vip.example.com"}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		for _, dp := range dps {
 			c.Status.Placement.Current = append(c.Status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
@@ -505,7 +505,7 @@ var _ = Describe("Dataplane controller", func() {
 		})
 	})
 
-	It("registers the evacuation finalizer and reports the clusters placed on a live Dataplane", func() {
+	It("registers the evacuation finalizer on a live Dataplane and reports an unreachable plane without a member count", func() {
 		newDP(fixtureEvacDP1)
 		newCluster("evac-c1", true, fixtureEvacDP1)
 
@@ -515,12 +515,62 @@ var _ = Describe("Dataplane controller", func() {
 		dp, err := getDP(fixtureEvacDP1)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Finalizers).To(ContainElement(dataplaneFinalizer))
-		Expect(dp.Status.ActiveClusters).To(ConsistOf("default/evac-c1"))
+		Expect(dp.Status.Members).To(BeNil(), "an unreachable plane cannot be counted; no guessed number")
 		ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
 		Expect(ready).NotTo(BeNil())
 		// No kubeconfig Secret exists in envtest: unreachable, and said so.
 		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 		Expect(ready.Reason).To(Equal("Unreachable"))
+	})
+
+	It("counts every Member the plane hosts, whichever hub owns it, past the old 64-entry list (#36)", func() {
+		// status.members is the plane's own truth, read from the plane:
+		// Dataplanes are cluster-scoped and shared, so a hub that counted
+		// only the EtcdClusters it can list would under-report a plane
+		// another hub also uses, and two hubs would write two different
+		// numbers. 70 one-member quorums on one plane overflowed the old
+		// activeClusters list (MaxItems=64) and every Dataplane status
+		// write was rejected (CP-C run 2: 296 "Too many: 65").
+		cache := newDataplaneCache(testAWSRegion, "")
+		objs := make([]client.Object, 0, 71)
+		for i := range 70 {
+			objs = append(objs, &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{
+				Namespace: fmt.Sprintf("perf-%03d", i), Name: fmt.Sprintf("perf-%03d-dp1-a", i),
+			}})
+		}
+		objs = append(objs, &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "other-hub-quorum", Name: "foreign-dp1-a",
+		}})
+		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
+		cache.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + fixtureEvacDP1}).build
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+		Expect(k8sClient.Create(ctx, &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: fixtureEvacDP1},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + fixtureEvacDP1, RoleARN: testRoleARN},
+			},
+		})).To(Succeed())
+
+		_, err := reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err := getDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Status.Members).NotTo(BeNil())
+		Expect(*dp.Status.Members).To(Equal(int32(71)), "70 of this hub's members plus the other hub's one")
+		ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+
+		By("an emptied plane reports zero, not an absent count")
+		Expect(plane.DeleteAllOf(ctx, &memberv1alpha1.Member{}, client.InNamespace("other-hub-quorum"))).To(Succeed())
+		for i := range 70 {
+			Expect(plane.DeleteAllOf(ctx, &memberv1alpha1.Member{}, client.InNamespace(fmt.Sprintf("perf-%03d", i)))).To(Succeed())
+		}
+		_, err = reconcileDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err = getDP(fixtureEvacDP1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Status.Members).NotTo(BeNil())
+		Expect(*dp.Status.Members).To(BeZero())
 	})
 
 	It("releases the finalizer at once when nothing is placed on the deleted Dataplane", func() {

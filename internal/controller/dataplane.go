@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -215,7 +216,7 @@ func (r *EtcdClusterReconciler) rememberDataplanes(ctx context.Context, q *etcdc
 		return nil
 	}
 	q.Status.KnownDataplanes = known
-	return r.Status().Update(ctx, q)
+	return r.persistStatus(ctx, q)
 }
 
 // rememberMembers persists where each member is placed (name, data
@@ -255,7 +256,7 @@ func (r *EtcdClusterReconciler) rememberMembers(ctx context.Context, q *etcdclus
 		return nil
 	}
 	q.Status.KnownMembers = known
-	return r.Status().Update(ctx, q)
+	return r.persistStatus(ctx, q)
 }
 
 // knownMemberByPeerURLs attributes a (possibly unstarted) etcd member to
@@ -390,6 +391,10 @@ type dataplaneCache struct {
 	// zonesSTS resolves an STS-auth Dataplane's availability zones (#8).
 	// Tests inject a fake; nil uses awssts.ResolveZones.
 	zonesSTS stsZoneResolver
+
+	// limits is the --dataplane-qps/--dataplane-burst rate limit of every
+	// client this cache builds, for the kubeconfig and the STS profile alike.
+	limits PlaneLimits
 }
 
 type cachedClient struct {
@@ -405,6 +410,28 @@ type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Clien
 // stsZoneResolver resolves an STS-auth plane's availability zones from
 // its registered subnets (DescribeCluster + ec2:DescribeSubnets).
 type stsZoneResolver func(ctx context.Context, cfg awssts.Config) ([]awssts.Zone, error)
+
+// Defaults of --dataplane-qps and --dataplane-burst. The client-go defaults
+// (QPS 5, burst 10) throttle one worker's fan-out across a plane's Members and
+// Secrets well before eight workers share the plane's client (#36).
+const (
+	DefaultPlaneQPS   = 50
+	DefaultPlaneBurst = 100
+)
+
+// PlaneLimits is the client-side rate limit applied to every data-plane
+// client, whichever auth profile builds it. The zero value keeps the client-go
+// defaults, which is what tests that never set it get.
+type PlaneLimits struct {
+	QPS   float32
+	Burst int
+}
+
+// apply sets the limit on a plane's rest.Config.
+func (l PlaneLimits) apply(cfg *rest.Config) {
+	cfg.QPS = l.QPS
+	cfg.Burst = l.Burst
+}
 
 func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 	return &dataplaneCache{
@@ -487,7 +514,7 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 		return cached.client, nil
 	}
 
-	cfg, err := clientcmd.RESTConfigFromKubeConfig(raw)
+	cfg, err := c.kubeconfigRESTConfig(raw)
 	if err != nil {
 		return nil, fmt.Errorf("parsing kubeconfig for %s: %w", dp.Name, err)
 	}
@@ -497,6 +524,17 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	}
 	c.clients[dp.Name] = cachedClient{rv: version, client: remote}
 	return remote, nil
+}
+
+// kubeconfigRESTConfig parses a plane's kubeconfig and applies the operator's
+// client rate limit, which a kubeconfig never carries.
+func (c *dataplaneCache) kubeconfigRESTConfig(raw []byte) (*rest.Config, error) {
+	cfg, err := clientcmd.RESTConfigFromKubeConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	c.limits.apply(cfg)
+	return cfg, nil
 }
 
 // stsClient builds (or reuses) the client for an STS-profile Dataplane.
@@ -550,7 +588,10 @@ func (c *dataplaneCache) stsConfig(dp *etcdclusterv1alpha1.Dataplane) (awssts.Co
 	if roleARN == "" {
 		return awssts.Config{}, fmt.Errorf("dataplane %s sets spec.sts without spec.sts.roleARN and the operator has no --aws-sts-role-arn", dp.Name)
 	}
-	return awssts.Config{ClusterName: dp.Spec.STS.ClusterName, RoleARN: roleARN, Region: region}, nil
+	return awssts.Config{
+		ClusterName: dp.Spec.STS.ClusterName, RoleARN: roleARN, Region: region,
+		QPS: c.limits.QPS, Burst: c.limits.Burst,
+	}, nil
 }
 
 // dpZones reports the availability zones of an STS-profile Dataplane,

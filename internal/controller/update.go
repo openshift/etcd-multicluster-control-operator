@@ -32,6 +32,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
@@ -39,7 +40,11 @@ import (
 )
 
 const (
-	updateGateTimeout  = 180 * time.Second // per member
+	// updateGateTimeout is the gate budget per member: the replacement
+	// engine's blocking gates wait that long, and an in-place step's
+	// successor is past its deadline that long after it was created
+	// (stepDeadlinePassed).
+	updateGateTimeout  = 180 * time.Second
 	updateGateInterval = 5 * time.Second
 
 	// patchDeleteTimeout bounds the wait for a patch-replaced Member's
@@ -47,6 +52,14 @@ const (
 	// poll cadence.
 	patchDeleteTimeout  = 120 * time.Second
 	patchDeleteInterval = 1 * time.Second
+
+	// peerPortTimeout bounds the wait, after an in-place step creates a
+	// successor, for its Service to publish the peer NodePort. The plane's
+	// API server assigns NodePorts synchronously once the member operator
+	// has created the Service, so the wait is short; peerPortInterval is its
+	// poll cadence.
+	peerPortTimeout  = 30 * time.Second
+	peerPortInterval = 1 * time.Second
 )
 
 // successorOfAnnotation marks a replacement successor Member with the
@@ -64,6 +77,30 @@ const successorOfAnnotation = "etcd-multicluster.managed.openshift.io/successor-
 // again (#27); one that is not is the roll's work.
 func memberAtTarget(qm *memberv1alpha1.Member, targetImage string) bool {
 	return qm.Spec.Image == targetImage
+}
+
+// stepDeadlinePassed reports that an in-place step's successor has had its
+// gate budget and then some (ADR-0044 D4): it carries replaced-from, runs
+// the spec image, spec.image is not yet applied (a roll is under way, with
+// an applied image to roll back to), and now is later than its
+// creationTimestamp plus the gate timeout. It is a pure function of
+// observed objects — no step state is persisted — so it survives an
+// operator restart. A Member with no creationTimestamp (never the case on a
+// real API server) has no known age and is never past its deadline; a
+// rollback's own successor runs the applied image and is never "stalled".
+func stepDeadlinePassed(q *etcdclusterv1alpha1.EtcdCluster, qm *memberv1alpha1.Member,
+	now time.Time, timeout time.Duration) bool {
+
+	if !replacedFrom(qm) {
+		return false
+	}
+	if qm.Spec.Image != q.Spec.Image || q.Status.AppliedImage == "" || q.Spec.Image == q.Status.AppliedImage {
+		return false
+	}
+	if qm.CreationTimestamp.IsZero() {
+		return false
+	}
+	return now.After(qm.CreationTimestamp.Add(timeout))
 }
 
 // observedOf builds the observed side of the update classification from
@@ -143,18 +180,22 @@ func recordApplied(q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alph
 // on the success path of a roll, never by fall-through; a non-zero
 // requeue result is returned for the caller to hand back unchanged.
 //
-// A failed gate stops the roll for THIS pass (ND6): an in-place member is
-// rolled back first, Updating reads False/HealthGateFailed naming the
-// member, the applied state stays where it was, and the error is
-// returned. Nothing holds the roll: controller-runtime requeues the
-// quorum under its default per-object exponential backoff (5ms doubling
-// to a 1000s ceiling, reset by the next successful pass), and the next
-// pass classifies afresh and retries — re-gating every member already at
-// target, restarting or replacing only the rest. Each in-place attempt
-// costs a restart window and a rollback, and a failed attempt itself
-// spans at least two gate budgets, so retries are minutes apart from the
-// start and settle at the ceiling. A spec change takes effect on the next
-// pass like any other (ADR-0040).
+// The in-place mechanic is a step machine (ADR-0044): each pass acts on at
+// most one member and returns, so a roll takes several passes and the
+// quorum's MembersReady and QuorumHealthy gates stand between every two
+// steps. A successor that has not gated by its deadline is rolled back —
+// by the pre-gate hook when the quorum is held earlier in the pass, by the
+// step otherwise — Updating reads False/HealthGateFailed naming the
+// member, the applied state stays where it was, and the error is returned
+// (ND6, ADR-0040 V7). Nothing holds the roll: controller-runtime requeues
+// the quorum under its default per-object exponential backoff (5ms
+// doubling to a 1000s ceiling, reset by the next successful pass), and a
+// later pass classifies afresh and retries the step — re-gating every
+// member already at target, replacing only the rest. Each in-place attempt
+// costs a restart window and a rollback, and a failed attempt itself spans
+// at least one gate budget, so retries are minutes apart from the start
+// and settle at the ceiling. A spec change takes effect on the next pass
+// like any other (ADR-0040).
 func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (ctrl.Result, error) {
 
@@ -258,17 +299,23 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 			// before any member is restarted in place.
 			return ctrl.Result{RequeueAfter: requeuePKI}, nil
 		}
-		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "InPlaceRolling",
-			fmt.Sprintf("Rolling members from %s to %s in place: %s", q.Status.AppliedImage, q.Spec.Image, reason))
-		if err := r.rollInPlace(ctx, q, placements); err != nil {
+		// One step per pass (ADR-0044): the step reports Updating itself —
+		// True/InPlaceRolling with the member it is on — so a roll in flight
+		// is visible however the pass ends.
+		done, err := r.rollInPlace(ctx, q, placements, reason)
+		if err != nil {
 			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
 			return ctrl.Result{}, err
 		}
+		if !done {
+			return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
 		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
 			fmt.Sprintf("All members updated to %s", q.Spec.Image))
-		// Every member gated in one pass: the applied state advances here
-		// and only here — a failed refresh below requeues with the roll
-		// already recorded, and the next reconcile classifies noUpdate.
+		// Every member is on the target image and gated in this one pass:
+		// the applied state advances here and only here — a failed refresh
+		// below requeues with the roll already recorded, and the next
+		// reconcile classifies noUpdate.
 		recordApplied(q, status)
 	case replace:
 		done, err := r.rollReplace(ctx, q, placements, status)
@@ -289,58 +336,9 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		recordApplied(q, status)
 	}
 
-	// Rebuild the published member state after the roll from the
-	// members' LIVE endpoints: every replacement moved both NodePorts, so
-	// the status snapshot this pass started from names dead ports. Each
-	// member status takes its live client and peer URL and its stamped
-	// operand version (#44: the pod-start stamp on the live Member, not a
-	// probe), the endpoint list is rebuilt from them, and health is
-	// probed there — so the caller's persist publishes endpoints that
-	// answer (observed live: the suite's etcdctl hit connection-refused
-	// on the pre-roll ports the moment the roll completed) and reports
-	// every member's health and version.
-	live := map[string]liveEndpoint{}
-	for _, e := range r.liveMemberEndpoints(ctx, q, placements) {
-		live[e.Member] = e
-	}
-	eps := make([]string, 0, len(status.MemberStatuses))
-	for i := range status.MemberStatuses {
-		ms := &status.MemberStatuses[i]
-		if e, ok := live[ms.Name]; ok {
-			ms.ClientEndpoint = e.Client
-			if e.Peer != "" {
-				ms.PeerEndpoint = e.Peer
-			}
-			ms.ServerVersion = e.Version
-		}
-		if ms.ClientEndpoint != "" {
-			eps = append(eps, ms.ClientEndpoint)
-		}
-	}
-	status.Endpoints = eps
-	snap, err := r.postRollSnapshot(ctx, q, eps)
-	if err != nil || !snap.Healthy {
-		// The roll succeeded — every member gated in one pass — so the
-		// applied state must be recorded even when the refresh cannot
-		// reach the quorum: the caller returns early on a requeue and
-		// would otherwise drop it, re-classifying the completed move and
-		// rolling again (observed live: a patch roll that completed and
-		// then rolled the quorum over and over without ever advancing
-		// appliedImage). Only the applied fields and the live endpoints
-		// are persisted — the rest of the status under construction is
-		// not the phase's to write here.
-		updated := q.DeepCopy()
-		updated.Status.AppliedImage = status.AppliedImage
-		updated.Status.AppliedVersion = status.AppliedVersion
-		updated.Status.Endpoints = status.Endpoints
-		if perr := r.persistStatus(ctx, updated); perr != nil {
-			return ctrl.Result{}, perr
-		}
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
-	for i := range status.MemberStatuses {
-		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
-	}
+	// The roll's done pass acted on no member: the status under construction
+	// was built from the Members as this pass found them, so it already
+	// publishes their live endpoints, health and versions as observed.
 	return ctrl.Result{}, nil
 }
 
@@ -385,7 +383,7 @@ func successorInFlight(placements []memberPlacement) bool {
 func (r *EtcdClusterReconciler) rollReplace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
 
-	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
+	cli, err := r.updateProbeFor(ctx, q, placementEndpoints(placements))
 	if err != nil {
 		return false, err
 	}
@@ -963,7 +961,9 @@ type quorumProbe interface {
 
 // gateCadence bounds one member's health gate: the reconciler's fields
 // when set (tests shrink them so a failing gate returns quickly), the
-// package defaults otherwise.
+// package defaults otherwise. The timeout is also the in-place step's
+// deadline (stepDeadlinePassed); the interval is only the blocking gates'
+// poll.
 func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) {
 	if r.updateGateTimeout > 0 {
 		timeout = r.updateGateTimeout
@@ -978,94 +978,181 @@ func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) 
 	return timeout, interval
 }
 
-// rollInPlace moves the quorum to spec.image one member at a time,
-// leader last, through data-retaining member replacement (#42 ND2):
-// each member is replaced by a successor of the same identity on the
-// target image, which restarts etcd on the retained data — same member
-// ID, replayed WAL. Every member is gated before the roll moves on,
-// including one already on the target image: a member that failed its
-// gate is re-gated, never skipped (#27). Membership is never mutated:
-// the gate fails if the member set changes.
+// rollInPlace moves the quorum to spec.image through data-retaining member
+// replacement (#42 ND2), one step per reconcile pass (#43, ADR-0044): the
+// quorum probe is built from this pass's placements and the step machine
+// acts on at most one member. done reports that every member is on the
+// target image and was gated in this pass, which is the only point at which
+// the caller may advance the applied state; why is the classification's
+// reason, quoted in the Updating condition.
 func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error {
+	placements []memberPlacement, why string) (bool, error) {
 
-	cli, err := r.updateProbeFor(ctx, q, liveClientURLs(r.liveMemberEndpoints(ctx, q, placements)))
+	cli, err := r.updateProbeFor(ctx, q, placementEndpoints(placements))
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = cli.Close() }()
-	return r.rollInPlaceOn(ctx, q, cli, placements)
+	return r.rollInPlaceStep(ctx, q, cli, placements, why)
 }
 
-// rollInPlaceOn is rollInPlace against an explicit quorum probe, so the
-// roll and its gate can be exercised without a live etcd.
-func (r *EtcdClusterReconciler) rollInPlaceOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, placements []memberPlacement) error {
+// rollInPlaceStep is the in-place roll as a stateless step machine
+// (ADR-0044 D1, D2), against an explicit quorum probe so it runs without a
+// live etcd. Its state is the objects: nothing is remembered between passes
+// and a restarted operator continues from what it reads.
+//
+// It is reached only in a pass where every member is MembersReady and the
+// quorum QuorumHealthy, so the cluster-wide gates stand between every two
+// steps. Each pass:
+//
+//  1. refreshes the bootstrap list of every member already on the target
+//     image (idempotent) and gates it with ONE observation. A member whose
+//     gate fails past its step deadline is rolled back (checkStep, V7: the
+//     error ends the pass); one still within it makes the pass requeue —
+//     nothing blocks the worker.
+//  2. acts on the first member, leader last, that is not on the target: it
+//     is replaced through retention (replaceMemberForPatch), given its ports
+//     and bootstrap list (startSuccessor), and the pass requeues. This is
+//     the pass's ONE action.
+//
+// When every member is on the target and gated in one pass the roll is done.
+//
+// THE TRAP: replaceMemberForPatch's delete, the wait for the delete to
+// finish and the create of the successor carrying replaced-from all happen
+// inside the one pass. "One member per pass" means one member ACTED ON per
+// pass, never half a replacement per pass: a pass that ended between the
+// delete and the create would leave the next pass's projection to recreate
+// the Member as a plain shell without replaced-from, and the join-wipe would
+// delete the retained WAL as stale.
+//
+// Membership is never mutated and a successor's peer port is not re-adopted
+// here: the next pass's lag repair does that before membership and
+// projection, with fresh ports (readvertise.go).
+func (r *EtcdClusterReconciler) rollInPlaceStep(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, placements []memberPlacement, why string) (bool, error) {
 
-	// Invariance baseline: the member set must be identical before,
-	// during, and after the roll.
+	// Invariance baseline: the member set must not change under the pass.
 	baseline, err := memberIDs(ctx, cli)
 	if err != nil {
-		return err
+		return false, err
 	}
+	order := orderLeaderLast(settledPlacements(placements), leaderName(ctx, cli))
 
-	order := orderLeaderLast(placements, leaderName(ctx, cli))
-
+	// Every settled member is read once: the walk, the step's ordinal and the
+	// MemberUpdated bookkeeping all use the same objects.
+	type rolled struct {
+		p      memberPlacement
+		remote client.Client
+		qm     memberv1alpha1.Member
+	}
+	members := make([]rolled, 0, len(order))
 	for _, p := range order {
-		if p.Retiring {
-			continue // a member on its way out is never rolled
-		}
-		member := p.Member
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
-			return err
+			return false, err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
-			return fmt.Errorf("reading Member %s: %w", member, err)
-		}
-		if !memberAtTarget(&qm, q.Spec.Image) {
-			r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", member, q.Spec.Image))
-			if err := r.replaceMemberForPatch(ctx, q, remote, member, q.Spec.Image); err != nil {
-				return fmt.Errorf("replacing Member %s: %w", member, err)
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			if apierrors.IsNotFound(err) {
+				r.rolling(ctx, q, why, "waiting for member %s to be projected", p.Member)
+				return false, nil // not projected: the projection phase owns it
 			}
-			// The replacement moved the member's client NodePort: repin the
-			// probe to the live member endpoints before re-adopting the peer
-			// port, or the LAST replacement leaves the probe with no
-			// reachable endpoint at all (the list it was built from is the
-			// pre-roll status).
-			r.refreshProbeEndpoints(ctx, q, cli, placements)
-			// ND2: the successor's recreated Service has NEW NodePorts —
-			// re-adopt the peer port into the raft before the next member
-			// is rolled, while the survivors can commit the conf change.
-			if err := r.readoptSuccessorPort(ctx, q, cli, remote, member); err != nil {
-				return fmt.Errorf("re-adopting the peer port of replaced Member %s: %w", member, err)
-			}
+			return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
 		}
+		members = append(members, rolled{p: p, remote: remote, qm: qm})
+	}
 
+	// The most recent step's successor: the newest replaced-from Member of
+	// ANY image. When that one is a rollback's successor (on the applied
+	// image) the retry that follows announces nothing, so a member is never
+	// announced twice by a roll that was rolled back and retried.
+	// creationTimestamp has one-second granularity, so steps taken within
+	// the same second tie: the member later in the walk order, the one the
+	// roll acted on last, wins.
+	var last *memberv1alpha1.Member
+	for i := range members {
+		if replacedFrom(&members[i].qm) &&
+			(last == nil || !members[i].qm.CreationTimestamp.Before(&last.CreationTimestamp)) {
+			last = &members[i].qm
+		}
+	}
+
+	// 1 — every member already on the target image is gated before anything
+	// moves, wherever it sits in the leader-last order: a step never starts
+	// while a member of the roll is ungated (#27).
+	atTarget := 0
+	for i := range members {
+		m := &members[i]
+		if !memberAtTarget(&m.qm, q.Spec.Image) {
+			continue
+		}
+		atTarget++
 		// ND2: the successor restarts on retained data, and etcd validates
 		// the bootstrap list's member set against the membership restored
 		// from that data — a list left from the member's join time names
 		// members later replacements retired (observed live: act A4's
 		// successor crash-looped on "member count is unequal"). The list is
-		// refreshed from the live membership before the gate, for a member
-		// replaced this pass and for one already on the target image whose
-		// list never settled (an interrupted roll).
-		if err := r.refreshBootstrapList(ctx, q, cli, remote, p); err != nil {
-			return err
+		// refreshed from the live membership for a member replaced in an
+		// earlier pass and for one whose list never settled.
+		if err := r.refreshBootstrapList(ctx, q, cli, m.remote, m.p); err != nil {
+			return false, err
 		}
-
-		// The gate also covers members already on the target image (#27):
-		// appliedImage advances only after every member gated in one pass.
-		if err := r.gateMember(ctx, q, cli, remote, p, baseline, q.Spec.Image); err != nil {
-			if rbErr := r.rollbackMember(ctx, q, cli, remote, p, baseline); rbErr != nil {
-				return errors.Join(fmt.Errorf("health gate failed for %s: %w", member, err), rbErr)
-			}
-			return fmt.Errorf("health gate failed for %s: %w", member, err)
+		ok, unmet, err := r.checkStep(ctx, q, cli, m.remote, m.p, &m.qm, baseline)
+		if err != nil {
+			return false, err
 		}
-		r.record(q, "Normal", "MemberUpdated", fmt.Sprintf("Member %s is healthy on %s", member, q.Spec.Image))
+		if !ok {
+			r.rolling(ctx, q, why, "waiting for member %s: %s (%d/%d)", m.p.Member, unmet, atTarget, len(members))
+			return false, nil
+		}
 	}
-	return nil
+
+	// 2 — the one action of the pass.
+	for i := range members {
+		m := &members[i]
+		if memberAtTarget(&m.qm, q.Spec.Image) {
+			continue
+		}
+		r.memberUpdated(q, last)
+		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", m.p.Member, q.Spec.Image))
+		if err := r.replaceMemberForPatch(ctx, q, m.remote, m.p.Member, q.Spec.Image); err != nil {
+			return false, fmt.Errorf("replacing Member %s: %w", m.p.Member, err)
+		}
+		r.startSuccessor(ctx, q, cli, m.remote, m.p)
+		r.rolling(ctx, q, why, "updating member %s (%d/%d)", m.p.Member, atTarget+1, len(members))
+		return false, nil
+	}
+
+	r.memberUpdated(q, last)
+	return true, nil
+}
+
+// replacedFrom reports that the Member is the successor of an in-place step.
+func replacedFrom(qm *memberv1alpha1.Member) bool {
+	_, ok := qm.Annotations[memberv1alpha1.AnnotationReplacedFrom]
+	return ok
+}
+
+// memberUpdated records MemberUpdated for the member the previous step
+// replaced, now that a pass has found its gate satisfied (every member on
+// the target image was gated before the walk got here). Emitted by the pass
+// that acts on the next member, or that completes the roll, it names each
+// member once per roll; last is nil on the roll's first step, and is not on
+// the target when the previous step was rolled back.
+func (r *EtcdClusterReconciler) memberUpdated(q *etcdclusterv1alpha1.EtcdCluster, last *memberv1alpha1.Member) {
+	if last != nil && memberAtTarget(last, q.Spec.Image) {
+		r.record(q, "Normal", "MemberUpdated", fmt.Sprintf("Member %s is healthy on %s", last.Name, q.Spec.Image))
+	}
+}
+
+// rolling reports the in-place roll's progress: Updating=True/InPlaceRolling
+// naming where the step is.
+func (r *EtcdClusterReconciler) rolling(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	why, format string, args ...any) {
+
+	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, "InPlaceRolling",
+		fmt.Sprintf("Rolling members from %s to %s in place: %s; %s",
+			q.Status.AppliedImage, q.Spec.Image, why, fmt.Sprintf(format, args...)))
 }
 
 // orderLeaderLast returns the placements in roll order: non-leaders in
@@ -1086,6 +1173,208 @@ func orderLeaderLast(placements []memberPlacement, leader string) []memberPlacem
 		}
 	}
 	return order
+}
+
+// rollInProgress reports that an in-place roll may be under way: the spec
+// image is not the applied one and there is an applied image to return to.
+func rollInProgress(q *etcdclusterv1alpha1.EtcdCluster) bool {
+	return q.Status.AppliedImage != "" && q.Spec.Image != q.Status.AppliedImage
+}
+
+// reconcileInPlaceHook is the in-place roll's pre-gate hook (ADR-0044 D5).
+// It runs right after reconcileAddresses and before membership,
+// projection and the MembersStarting early return, because under one
+// member per pass the pass that creates a successor and the passes that
+// must look after it are different passes, and the update phase is not
+// reached until every member is ready and the quorum healthy:
+//
+//   - Recovery (#50): every settled member that exists, is a voter in raft
+//     and has an empty bootstrap list gets it refreshed from the live
+//     membership. Its pod waits for those flags, so nothing else would ever
+//     start it. Not limited to in-place successors.
+//   - Watchdog: a member past its step deadline whose gate does not hold is
+//     rolled back (rollbackStep), which ends the pass with the error. This
+//     is what makes a successor that never turns ready recoverable.
+//
+// A quorum that cannot be reached — no member has published an endpoint, no
+// client, no member list — skips the hook silently, as reconcileAddresses
+// does: the health gate reports real outages, and a single voter's list is
+// written by projection once it answers. The checks that need no etcd read
+// run first, so a steady quorum never builds a probe.
+func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) error {
+
+	log := logf.FromContext(ctx)
+	watch := rollInProgress(q) && !successorInFlight(placements)
+	needsList := false
+	for _, p := range settledPlacements(placements) {
+		needsList = needsList || (p.Exists && !p.Bootstrapped)
+	}
+	if !needsList && !watch {
+		return nil
+	}
+
+	endpoints := passEndpoints(placements)
+	if r.buildQuorumProbe == nil && len(endpoints) == 0 {
+		log.V(1).Info("No member has published a client endpoint; skipping in-place roll recovery")
+		return nil
+	}
+	cli, err := r.updateProbeFor(ctx, q, endpoints)
+	if err != nil {
+		log.V(1).Info("Quorum client unavailable; skipping in-place roll recovery", "error", err)
+		return nil
+	}
+	defer func() { _ = cli.Close() }()
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		log.V(1).Info("Member list unavailable; skipping in-place roll recovery", "error", err)
+		return nil
+	}
+
+	for i := range placements {
+		p := &placements[i]
+		if p.Retiring || p.SuccessorOf != "" || !p.Exists || p.Bootstrapped {
+			continue
+		}
+		if m := memberByName(ml.Members, p.Member); m == nil || m.IsLearner {
+			continue // not a voter yet: the membership engine owns its list
+		}
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return err
+		}
+		if err := r.refreshBootstrapList(ctx, q, cli, remote, *p); err != nil {
+			return err
+		}
+		// The rest of this pass must not take the member for a founder
+		// (projectMembers) now that it holds a list.
+		p.Bootstrapped = true
+	}
+
+	if !watch {
+		return nil
+	}
+	baseline := memberIDsOf(ml.Members)
+	timeout, _ := r.gateCadence()
+	for _, p := range settledPlacements(placements) {
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return err
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue // not projected: the projection phase owns it
+			}
+			return fmt.Errorf("reading Member %s: %w", p.Member, err)
+		}
+		if !stepDeadlinePassed(q, &qm, time.Now(), timeout) {
+			continue
+		}
+		if _, _, err := r.checkStep(ctx, q, cli, remote, p, &qm, baseline); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkStep observes the gate of a member the roll has already moved to the
+// target image, once, and rolls the member back when the gate does not hold
+// and its step deadline has passed. ok reports that the gate holds; a
+// non-nil error is the rollback (or its failure) and ends the pass. Both
+// the watchdog and the update phase decide through it, so a stalled step is
+// judged by one rule.
+func (r *EtcdClusterReconciler) checkStep(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement, qm *memberv1alpha1.Member,
+	baseline []uint64) (ok bool, why string, err error) {
+
+	ok, why = r.gateObserve(ctx, q, cli, remote, p, baseline, q.Spec.Image)
+	if ok {
+		return true, "", nil
+	}
+	timeout, _ := r.gateCadence()
+	if stepDeadlinePassed(q, qm, time.Now(), timeout) {
+		return false, why, r.rollbackStep(ctx, q, cli, remote, p, why)
+	}
+	return false, why, nil
+}
+
+// rollbackStep reverts a stalled in-place step (ND6, ADR-0040 V7): the
+// member is replaced back to status.appliedImage through the same
+// retention path, its successor is given its ports and bootstrap list, the
+// rollback is recorded, Updating reads False/HealthGateFailed naming the
+// member, and the error is returned so controller-runtime backs the quorum
+// off. The rolled-back member is not gated here: later passes reach it like
+// any member, and the roll retries only once it is ready and the quorum
+// healthy again. Patch-level rollback is measured safe; a version-line
+// crossing never gets here — the classifier routes it to replacement.
+func (r *EtcdClusterReconciler) rollbackStep(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement, why string) error {
+
+	member := p.Member
+	from := q.Status.AppliedImage
+	if from == "" {
+		return fmt.Errorf("cannot roll member %s back: no applied image is recorded", member)
+	}
+	if err := r.replaceMemberForPatch(ctx, q, remote, member, from); err != nil {
+		return fmt.Errorf("rolling Member %s back to %s: %w", member, from, err)
+	}
+	r.startSuccessor(ctx, q, cli, remote, p)
+	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
+		"Member %s rolled back to %s after a failed health gate: %s", member, from, why))
+	err := fmt.Errorf("health gate failed for %s: %s; rolled back to %s", member, why, from)
+	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
+	return err
+}
+
+// startSuccessor is the tail of every in-place step, run in the same pass
+// as the replacement: wait, bounded, for the successor's Service to publish
+// its NodePorts (the plane assigns them synchronously), then refresh its
+// bootstrap list so its pod can start. Neither failing is an error: the
+// next pass's lag repair re-adopts the peer port (ND2, readvertise.go) and
+// the pre-gate hook refreshes a list that is still empty (#50) — a single
+// voter's quorum cannot list its members while it is down at all.
+func (r *EtcdClusterReconciler) startSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement) {
+
+	log := logf.FromContext(ctx)
+	key := client.ObjectKey{Namespace: q.Name, Name: p.Member}
+	if !r.awaitPeerPort(ctx, remote, key) {
+		log.V(1).Info("Successor did not publish its peer NodePort in time", "member", p.Member)
+	}
+	if err := r.refreshBootstrapList(ctx, q, cli, remote, p); err != nil {
+		log.V(1).Info("Could not refresh the successor's bootstrap list; the next pass recovers it",
+			"member", p.Member, "error", err)
+	}
+}
+
+// awaitPeerPort waits, bounded by peerPortTimeout, until the Member's
+// Service has published its peer NodePort and the Member carries an
+// advertised address, and reports whether it did.
+func (r *EtcdClusterReconciler) awaitPeerPort(ctx context.Context, remote client.Client, key client.ObjectKey) bool {
+	timeout := peerPortTimeout
+	if r.updatePortTimeout > 0 {
+		timeout = r.updatePortTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, key, &qm); err == nil &&
+			qm.Status.PeerNodePort != 0 && qm.Spec.Advertisement.Address != "" {
+			return true
+		}
+		wait := min(peerPortInterval, time.Until(deadline))
+		if wait <= 0 {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(wait):
+		}
+	}
 }
 
 // replaceMemberForPatch replaces one member with a successor of the same
@@ -1162,20 +1451,6 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	return nil
 }
 
-// postRollSnapshot probes the quorum's health and versions at the given
-// endpoints through the update engine's probe (a test fake when one is
-// injected).
-func (r *EtcdClusterReconciler) postRollSnapshot(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	endpoints []string) (*healthSnapshot, error) {
-
-	cli, err := r.updateProbeFor(ctx, q, endpoints)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = cli.Close() }()
-	return snapshotOf(ctx, cli, int(q.Spec.Members), endpoints)
-}
-
 // updateProbeFor is updateProbe pinned to the given endpoints: the
 // update engine must not read the persisted status, whose endpoints go
 // stale the moment a roll moves a member's client NodePort (an empty
@@ -1190,138 +1465,6 @@ func (r *EtcdClusterReconciler) updateProbeFor(ctx context.Context, q *etcdclust
 		endpoints = q.Status.Endpoints
 	}
 	return r.quorumClientFor(ctx, q, endpoints)
-}
-
-// liveEndpoint is one member's client and peer URL as its Member object
-// reports them now: the adopted address and the NodePorts its current
-// Service was assigned (Peer is empty until the peer port is published),
-// plus the etcd version its pod-start stamp reports (#44; empty until
-// the member's pod has one).
-type liveEndpoint struct {
-	Member, Client, Peer, Version string
-}
-
-// liveClientURLs renders live endpoints as their client URLs, in order.
-func liveClientURLs(live []liveEndpoint) []string {
-	eps := make([]string, 0, len(live))
-	for _, e := range live {
-		eps = append(eps, e.Client)
-	}
-	return eps
-}
-
-// liveMemberEndpoints returns the members' live endpoints, read fresh
-// from their Member objects: an in-place roll moves every member's
-// NodePorts, so the update engine's probes and its post-roll publication
-// must read the members, never a status snapshot — the persisted one can
-// lag by whole passes, and the in-pass one predates the roll.
-func (r *EtcdClusterReconciler) liveMemberEndpoints(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) []liveEndpoint {
-
-	var live []liveEndpoint
-	for _, p := range placements {
-		if p.Retiring {
-			continue // a retiring member's endpoint is going away
-		}
-		remote, err := r.dataplaneClient(ctx, p.DataPlane)
-		if err != nil {
-			continue
-		}
-		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
-			continue
-		}
-		addr := qm.Spec.Advertisement.Address
-		if qm.Status.ClientNodePort == 0 || addr == "" {
-			continue
-		}
-		e := liveEndpoint{
-			Member: p.Member, Version: qm.Status.EtcdVersion,
-			Client: fmt.Sprintf("https://%s:%d", addr, qm.Status.ClientNodePort),
-		}
-		if qm.Status.PeerNodePort != 0 {
-			e.Peer = fmt.Sprintf("https://%s:%d", addr, qm.Status.PeerNodePort)
-		}
-		live = append(live, e)
-	}
-	return live
-}
-
-// refreshProbeEndpoints repins the roll's quorum probe to the members'
-// live client endpoints (liveMemberEndpoints): every in-place
-// replacement recreates the member's Service, moving its client
-// NodePort, so the endpoint list the probe was built from is dead once
-// the last not-yet-rolled member is replaced — the gate and the next
-// re-adoption would then have no reachable endpoint at all. The live
-// client (clientv3.Client) implements SetEndpoints; test fakes keep
-// their fixed membership and ignore the refresh.
-func (r *EtcdClusterReconciler) refreshProbeEndpoints(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, placements []memberPlacement) {
-
-	setter, ok := cli.(interface{ SetEndpoints(...string) })
-	if !ok {
-		return
-	}
-	if live := r.liveMemberEndpoints(ctx, q, placements); len(live) > 0 {
-		setter.SetEndpoints(liveClientURLs(live)...)
-	}
-}
-
-// readoptSuccessorPort re-adopts an in-place successor's new peer NodePort
-// into the raft (#42, ND2). The successor's Service is deliberately not
-// retained, so its NodePorts differ from the predecessor's, and the raft
-// membership still names the dead old port: the restarted member is then
-// reachable only through its own outbound connections, which carries the
-// quorum while not-yet-rolled members remain but partitions it once the
-// last of them is replaced (observed live: the third member's gate never
-// passed). The conf change is committed here, while the members not yet
-// rolled are up to form the majority with the moving one down —
-// ADR-0036's one-of-three rule. A single-voter quorum cannot commit it
-// with its only member down; there the readvertise phase's lag repair
-// updates the URL once the member answers.
-func (r *EtcdClusterReconciler) readoptSuccessorPort(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, remote client.Client, member string) error {
-
-	key := client.ObjectKey{Namespace: q.Name, Name: member}
-	timeout, interval := r.gateCadence()
-	deadline := time.Now().Add(timeout)
-	var address string
-	var peerPort int32
-	for time.Now().Before(deadline) {
-		var probe memberv1alpha1.Member
-		if err := remote.Get(ctx, key, &probe); err == nil &&
-			probe.Status.PeerNodePort != 0 && probe.Spec.Advertisement.Address != "" {
-			address = probe.Spec.Advertisement.Address
-			peerPort = probe.Status.PeerNodePort
-			break
-		}
-		time.Sleep(interval)
-	}
-	if peerPort == 0 {
-		return fmt.Errorf("successor %s did not publish its peer NodePort within %s", member, timeout)
-	}
-	target := fmt.Sprintf("https://%s:%d", address, peerPort)
-
-	cctx, cancel := etcdCallCtx(ctx)
-	ml, err := cli.MemberList(cctx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("listing members to re-adopt %s's peer port: %w", member, err)
-	}
-	m := memberByName(ml.Members, member)
-	if m == nil {
-		return fmt.Errorf("member %s is not in the raft list; cannot re-adopt its peer port", member)
-	}
-	voters := 0
-	for _, mm := range ml.Members {
-		if !mm.IsLearner {
-			voters++
-		}
-	}
-	if voters > 1 && !slices.Contains(m.PeerURLs, target) {
-		return r.updatePeerURL(ctx, q, cli, member, m, target)
-	}
-	return nil
 }
 
 // refreshBootstrapList rewrites one rolled member's bootstrap list from
@@ -1374,9 +1517,10 @@ func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etc
 	// strands the successor — its pod waits on the bootstrap flags, so it
 	// never turns ready, and the passes that would retry this refresh stop
 	// at MembersStarting before the update phase (observed live on EKS:
-	// act A4's successor waited until the suite was stopped). Everything
-	// else in the successor's spec was saved from its predecessor, so the
-	// list and its state are the whole write.
+	// act A4's successor waited until the suite was stopped) — which is why
+	// the pre-gate hook retries it before that gate (ADR-0044 D5).
+	// Everything else in the successor's spec was saved from its
+	// predecessor, so the list and its state are the whole write.
 	base := qm.DeepCopy()
 	qm.Spec.InitialCluster = want
 	qm.Spec.InitialClusterState = state
@@ -1410,45 +1554,30 @@ func awaitMemberGone(ctx context.Context, remote client.Client, key client.Objec
 	}
 }
 
-// rollbackMember reverts one member to the image of the last successful
-// roll through the same retention path, and gates it once (ND6): a
-// failed patch gate must not leave the quorum mixed beyond the member it
-// stopped on. Patch-level rollback is measured safe (the plan's probe);
-// a version-line crossing never gets here — the classifier routes it to
-// replacement.
-func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, remote client.Client, p memberPlacement, baseline []uint64) error {
+// gateMember waits until the rolled member is back and the quorum is
+// healthy again: gateObserve, polled until it holds or the gate's budget is
+// spent. The replacement engine's gates block this way; the in-place step
+// machine observes once per pass instead (rollInPlaceStep, ADR-0044).
+func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, remote client.Client, p memberPlacement,
+	baseline []uint64, targetImage string) error {
 
-	member := p.Member
-	from := q.Status.AppliedImage
-	if from == "" {
-		return fmt.Errorf("cannot roll member %s back: no applied image is recorded", member)
+	timeout, interval := r.gateCadence()
+	deadline := time.Now().Add(timeout)
+	why := "no observation was made"
+	for time.Now().Before(deadline) {
+		var ok bool
+		if ok, why = r.gateObserve(ctx, q, cli, remote, p, baseline, targetImage); ok {
+			return nil
+		}
+		time.Sleep(interval)
 	}
-	if err := r.replaceMemberForPatch(ctx, q, remote, member, from); err != nil {
-		return fmt.Errorf("rolling Member %s back to %s: %w", member, from, err)
-	}
-	// The rolled-back member's Service was recreated too: its new peer
-	// port needs the same re-adoption (ND2), or the member restarts on a
-	// URL the rest of the quorum cannot dial.
-	if err := r.readoptSuccessorPort(ctx, q, cli, remote, member); err != nil {
-		return fmt.Errorf("re-adopting the peer port of rolled-back Member %s: %w", member, err)
-	}
-	// The rolled-back successor restarts on retained data like any other:
-	// its bootstrap list needs the same refresh (ND2).
-	if err := r.refreshBootstrapList(ctx, q, cli, remote, p); err != nil {
-		return err
-	}
-	r.record(q, "Warning", "MemberRolledBack", fmt.Sprintf(
-		"Member %s rolled back to %s after a failed health gate", member, from))
-	// The rollback gate's version expectation is the applied image's own
-	// measurement (see gateMember): the member now runs the operand
-	// version of the last successful roll, which legitimately differs
-	// from the one the aborted roll was moving to.
-	return r.gateMember(ctx, q, cli, remote, p, baseline, from)
+	return fmt.Errorf("member %s did not become healthy on %s within %s: %s", p.Member, targetImage, timeout, why)
 }
 
-// gateMember waits until the rolled member is back and the quorum is
-// healthy again. The gate reads only observed state: the member's status
+// gateObserve is ONE observation of the member gate: it reads the member
+// and the quorum once and reports whether the gate holds and, when it does
+// not, why. The gate reads only observed state: the member's status
 // reports the target image with a ready pod, its raft entry is a voting
 // member, the quorum is healthy with a leader and an unchanged member
 // set, and the member reports the measured operand version of the image
@@ -1457,81 +1586,81 @@ func (r *EtcdClusterReconciler) rollbackMember(ctx context.Context, q *etcdclust
 // gate silently. baseline is also the membership the gate asserts: its
 // length is the member count the snapshot expects, so a successor's gate
 // passes the overlap membership (the settled members plus the successor,
-// #42) where an in-place gate passes the pre-roll set unchanged.
-func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+// #42) where an in-place gate passes the pre-roll set unchanged. A read
+// that fails is an unmet gate, never an error: the caller waits and looks
+// again.
+func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
-	baseline []uint64, targetImage string) error {
+	baseline []uint64, targetImage string) (bool, string) {
 
-	member := p.Member
-	timeout, interval := r.gateCadence()
-	deadline := time.Now().Add(timeout)
-
-	// The expected operand version is the measured version of the image
-	// the member is gated on: status.measuredImage for spec.image — the
-	// roll gate has verified it before any roll starts — and, for the
-	// rollback's applied image, the digest-keyed cache's measurement of
-	// it. Empty (the rollback of an image whose measurement aged out of
-	// the in-memory cache across an operator restart) leaves the gate to
-	// its health and readiness assertions: the applied image is the last
-	// verified roll's.
+	// The expected operand version is the measured version of spec.image,
+	// which the roll gate has verified before any roll starts. Empty leaves
+	// the gate to its health and readiness assertions.
 	expectedVersion := q.Status.MeasuredImage.EtcdVersion
-	if targetImage != q.Spec.Image {
-		expectedVersion, _ = r.measuredEtcdVersionOf(targetImage)
+
+	var qm memberv1alpha1.Member
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		return false, fmt.Sprintf("the Member is not readable: %v", err)
 	}
-
-	for time.Now().Before(deadline) {
-		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
-			time.Sleep(interval)
-			continue
-		}
-
-		cctx, cancel := etcdCallCtx(ctx)
-		ml, err := cli.MemberList(cctx)
-		cancel()
-		if err != nil {
-			time.Sleep(interval)
-			continue
-		}
-		ids := memberIDsOf(ml.Members)
-		snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
-		if err != nil {
-			time.Sleep(interval)
-			continue
-		}
-
-		if !gateSatisfied(&qm, memberByName(ml.Members, member), snap, ids, baseline, targetImage, expectedVersion) {
-			time.Sleep(interval)
-			continue
-		}
-		return nil
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
 	}
-	return fmt.Errorf("member %s did not become healthy on %s within %s", member, targetImage, timeout)
+	snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
+	if err != nil {
+		return false, fmt.Sprintf("the quorum is not probeable: %v", err)
+	}
+	why := gateUnmet(&qm, memberByName(ml.Members, p.Member), snap, memberIDsOf(ml.Members), baseline,
+		targetImage, expectedVersion)
+	return why == "", why
 }
 
-// gateSatisfied evaluates one observation of the member gate, in order:
-// the member's status reports the target image with a ready pod; its
-// raft entry exists and is a voting member; the quorum is healthy with
-// a leader and an unchanged member set; and the member reports the
-// expected operand version — the measured version of the image it was
-// rolled onto. An empty expectedVersion (the rollback path, whose target
-// is not spec.image and whose measurement may have aged out) skips the
-// version assertion.
+// gateSatisfied evaluates one observation of the member gate: true when
+// gateUnmet has nothing to report.
 func gateSatisfied(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
 	ids, baseline []uint64, targetImage, expectedVersion string) bool {
-	if qm == nil || qm.Status.Image != targetImage || memberReady(qm) != metav1.ConditionTrue {
-		return false
-	}
-	if raft == nil || raft.IsLearner {
-		return false
-	}
-	if !snap.Healthy || !snap.HasLeader || !idsEqual(ids, baseline) {
-		return false
+	return gateUnmet(qm, raft, snap, ids, baseline, targetImage, expectedVersion) == ""
+}
+
+// gateUnmet evaluates one observation of the member gate and returns the
+// first condition that does not hold, "" when all do, in order: the
+// member's status reports the target image with a ready pod; its raft
+// entry exists and is a voting member; the quorum is healthy with a leader
+// and an unchanged member set; and the member reports the expected operand
+// version — the measured version of the image it was rolled onto. An empty
+// expectedVersion skips the version assertion.
+func gateUnmet(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healthSnapshot,
+	ids, baseline []uint64, targetImage, expectedVersion string) string {
+
+	switch {
+	case qm == nil:
+		return "the Member is not readable"
+	case qm.Status.Image != targetImage:
+		return fmt.Sprintf("the Member reports image %s, not %s", qm.Status.Image, targetImage)
+	case memberReady(qm) != metav1.ConditionTrue:
+		return "the member's pod is not ready"
+	case raft == nil:
+		return "the member is not in the raft member list"
+	case raft.IsLearner:
+		return "the member is still a learner"
+	case !snap.Healthy || !snap.HasLeader:
+		return "the quorum is not healthy with a leader"
+	case !idsEqual(ids, baseline):
+		return "the member set changed"
 	}
 	if expectedVersion == "" {
-		return true
+		return ""
 	}
-	return snap.versionOfMember(raft) == expectedVersion
+	got := snap.versionOfMember(raft)
+	if got == "" {
+		got = "no version"
+	}
+	if got != expectedVersion {
+		return fmt.Sprintf("the member reports etcd %s, not the measured %s", got, expectedVersion)
+	}
+	return ""
 }
 
 func memberIDs(ctx context.Context, cli quorumProbe) ([]uint64, error) {

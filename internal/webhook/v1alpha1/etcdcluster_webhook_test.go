@@ -61,7 +61,7 @@ func quorumWithShape(name string, members int32) *etcdclusterv1alpha1.EtcdCluste
 			Members:          members,
 			Image:            validImage,
 			DeliveredVersion: fixtureDeliveredVersion,
-			Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost, Port: 22379},
+			Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: fixtureVIPHost},
 		},
 	}
 }
@@ -345,7 +345,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			// silently stripped — which is the no-migration decision's
 			// visible surface.
 			raw := rawQuorumWithEndpoint("quorum-no-planes",
-				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(22379)})
+				map[string]any{keyHost: fixtureVIPHost})
 			raw.Object["spec"].(map[string]any)["dataplanes"] = []any{
 				map[string]any{keyName: fixtureDP1},
 				map[string]any{keyName: fixtureDP2},
@@ -411,28 +411,72 @@ var _ = Describe("EtcdCluster Webhook", func() {
 	})
 
 	Context("endpoint validation (CRD schema)", func() {
-		It("rejects a create with an empty endpoint host", func() {
+		// Before #36 this test set only Host = "" and relied on the fixture's
+		// port keeping spec.endpoint non-empty, so the host rule answered. The
+		// endpoint now has no other required property: an empty one is omitted
+		// whole (omitzero) and spec.endpoint itself is the missing value, so
+		// the host rule is asserted with an explicit external provider.
+		It("rejects a create with an external provider and no endpoint host", func() {
 			q := quorumWithImage("quorum-host-empty")
-			q.Spec.Endpoint.Host = ""
+			q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Provider: etcdclusterv1alpha1.EndpointProviderExternal}
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.endpoint.host"))
 		})
 
-		It("rejects a create with endpoint port 0", func() {
-			q := rawQuorumWithEndpoint("quorum-port-zero",
-				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(0)})
+		It("rejects a create that declares no endpoint at all", func() {
+			q := quorumWithImage("quorum-endpoint-absent")
+			q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{}
 			err := k8sClient.Create(ctx, q)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
+			Expect(err.Error()).To(ContainSubstring("spec.endpoint"))
 		})
 
-		It("rejects a create with endpoint port 65536", func() {
-			q := rawQuorumWithEndpoint("quorum-port-high",
-				map[string]any{keyHost: fixtureVIPHost, keyPort: int64(65536)})
-			err := k8sClient.Create(ctx, q)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("spec.endpoint.port"))
+		// spec.endpoint.port is gone (#36): the operator assigns every port and
+		// publishes it in status.endpoint. The served schema has no port
+		// property, so a manifest that still carries one is pruned on write —
+		// admitted, silently stripped, whatever the value: the range checks the
+		// old schema made (1-65535) have nothing left to check.
+		DescribeTable("prunes a carried spec.endpoint.port",
+			func(name string, port int64) {
+				raw := rawQuorumWithEndpoint(name, map[string]any{keyHost: fixtureVIPHost, keyPort: port})
+				Expect(k8sClient.Create(ctx, raw)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, raw) })
+
+				stored := &unstructured.Unstructured{}
+				stored.SetGroupVersionKind(raw.GroupVersionKind())
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(raw), stored)).To(Succeed())
+				endpoint, found, err := unstructured.NestedMap(stored.Object, "spec", "endpoint")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(found).To(BeTrue())
+				Expect(endpoint).To(HaveKeyWithValue(keyHost, fixtureVIPHost))
+				Expect(endpoint).NotTo(HaveKey(keyPort), "the stored spec carries no port")
+			},
+			Entry("a usable port", "quorum-port-carried", int64(22379)),
+			Entry("port 0", "quorum-port-zero", int64(0)),
+			Entry("port 65536", "quorum-port-high", int64(65536)),
+		)
+
+		It("serves no spec.endpoint.port in the CRD schema (#36)", func() {
+			crd := &apiextensionsv1.CustomResourceDefinition{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "etcdclusters.etcd-multicluster.managed.openshift.io"}, crd)).To(Succeed())
+			var props map[string]apiextensionsv1.JSONSchemaProps
+			for _, v := range crd.Spec.Versions {
+				if v.Name == "v1alpha1" && v.Served {
+					props = v.Schema.OpenAPIV3Schema.Properties["spec"].Properties["endpoint"].Properties
+				}
+			}
+			Expect(props).NotTo(BeNil())
+			Expect(props).NotTo(HaveKey(keyPort))
+			Expect(props).To(HaveKey(keyHost))
+			Expect(props).To(HaveKey("provider"))
+		})
+
+		It("admits an aws-nlb quorum without a host", func() {
+			q := quorumWithImage("quorum-nlb-no-host")
+			q.Spec.Endpoint = etcdclusterv1alpha1.EndpointSpec{Provider: etcdclusterv1alpha1.EndpointProviderAWSNLB}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 		})
 
 		It("rejects a create with an unknown endpoint provider", func() {
@@ -449,7 +493,6 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
 
 			q.Spec.Endpoint.Host = "cluster1-vip.example.com"
-			q.Spec.Endpoint.Port = 2379
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 	})

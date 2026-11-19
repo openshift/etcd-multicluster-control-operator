@@ -18,15 +18,7 @@ package controller
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
-	"math/big"
-	"net"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -54,7 +46,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 	quorum := &etcdclusterv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: pq, Namespace: metav1.NamespaceDefault},
 		Spec: etcdclusterv1alpha1.EtcdClusterSpec{
-			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip, Port: 22379},
+			Members: 1, Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vip},
 			DeliveredVersion: fixtureDeliveredVersion,
 		},
 	}
@@ -169,13 +161,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 		}
 		p := memberPlacement{Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan, ObservedNodeName: node(1), ObservedNodeIP: addr(2)}
 		build := func(issuedFor string) *EtcdClusterReconciler {
-			secret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: memberName(pq, pplan) + "-tls", Namespace: metav1.NamespaceDefault},
-				Data:       map[string][]byte{testCertKey: testLeafCert(issuedFor)},
-			}
-			c := fake.NewClientBuilder().WithScheme(s).
-				WithObjects(ready(pq+"-ca"), ready(pq+"-client"), ready(memberName(pq, pplan)), secret).Build()
-			return &EtcdClusterReconciler{Client: c, Scheme: s}
+			return issuedByQuorumCA(s, quorum, memberName(pq, pplan), ready, issuedFor)
 		}
 
 		ok, err := build(addr(1)).ensurePKI(ctx, quorum, []memberPlacement{p})
@@ -200,13 +186,7 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 		p := memberPlacement{Quorum: pq, Member: memberName(pq, pplan), DataPlane: pplan,
 			ObservedNodeName: node(1), ObservedNodeIP: addr(1), ObservedPodIP: "10.244.1.5"}
 		build := func(issuedFor ...string) *EtcdClusterReconciler {
-			secret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: memberName(pq, pplan) + "-tls", Namespace: metav1.NamespaceDefault},
-				Data:       map[string][]byte{testCertKey: testLeafCert(issuedFor...)},
-			}
-			c := fake.NewClientBuilder().WithScheme(s).
-				WithObjects(ready(pq+"-ca"), ready(pq+"-client"), ready(memberName(pq, pplan)), secret).Build()
-			return &EtcdClusterReconciler{Client: c, Scheme: s}
+			return issuedByQuorumCA(s, quorum, memberName(pq, pplan), ready, issuedFor...)
 		}
 
 		ok, err := build(addr(1)).ensurePKI(ctx, quorum, []memberPlacement{p})
@@ -219,19 +199,23 @@ var _ = Describe("Member serving certificate follows the target address (ADR-003
 	})
 })
 
-// testLeafCert returns a PEM self-signed certificate with the given IP SANs.
-func testLeafCert(ips ...string) []byte {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// issuedByQuorumCA builds a reconciler whose PKI is fully issued: the
+// operator-created quorum CA, cert-manager-Ready member and client
+// Certificates, and their Secrets signed by that CA — the member's leaf
+// carrying the given IP SANs.
+func issuedByQuorumCA(s *runtime.Scheme, q *etcdclusterv1alpha1.EtcdCluster, member string,
+	ready func(string) *certmanagerv1.Certificate, ips ...string) *EtcdClusterReconciler {
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ready(q.Name+"-client"), ready(member)).Build()
+	r := &EtcdClusterReconciler{Client: c, Scheme: s}
+	_, err := r.ensureQuorumCA(ctx, q)
 	Expect(err).NotTo(HaveOccurred())
-	sans := make([]net.IP, 0, len(ips))
-	for _, ip := range ips {
-		sans = append(sans, net.ParseIP(ip))
+	ca := loadTestCA(c, client.ObjectKey{Namespace: q.Namespace, Name: q.Name + "-ca-tls"})
+	for name, leaf := range map[string][]byte{member + "-tls": ca.sign(ips...), clientSecretName(q.Name): ca.sign()} {
+		Expect(c.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: q.Namespace},
+			Data:       map[string][]byte{testCertKey: leaf, testCACertKey: ca.certPEM},
+		})).To(Succeed())
 	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
-		IPAddresses: sans,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	Expect(err).NotTo(HaveOccurred())
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return r
 }
