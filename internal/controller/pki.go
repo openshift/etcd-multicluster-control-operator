@@ -40,8 +40,8 @@ import (
 
 // PKI layout per quorum (ADR-0015), all ownerRef'd to the EtcdCluster:
 //
-//	Issuer     <q>-selfsigned   (selfSigned: {})
-//	Certificate <q>-ca           (isCA, secret <q>-ca-tls)
+//	Secret     <q>-ca-tls        (the quorum CA: created once by the operator,
+//	                              never regenerated — ensureQuorumCA)
 //	Issuer     <q>-issuer        (CA backed by <q>-ca-tls)
 //	Certificate <q>-<dp>          (member serving cert, node-IP, pod-IP and
 //	                              VIP SANs, server auth + client auth, secret <q>-<dp>-tls)
@@ -56,24 +56,8 @@ func clientSecretName(quorum string) string { return quorum + "-client-tls" }
 func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) (bool, error) {
 
-	if err := r.ensureIssuer(ctx, q, &certmanagerv1.Issuer{
-		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace},
-		Spec: certmanagerv1.IssuerSpec{IssuerConfig: certmanagerv1.IssuerConfig{
-			SelfSigned: &certmanagerv1.SelfSignedIssuer{},
-		}},
-	}); err != nil {
-		return false, err
-	}
-
-	if err := r.ensureCertificate(ctx, q, &certmanagerv1.Certificate{
-		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace},
-		Spec: certmanagerv1.CertificateSpec{
-			IsCA:       true,
-			CommonName: q.Name + "-ca",
-			SecretName: q.Name + "-ca-tls",
-			IssuerRef:  cmmeta.IssuerReference{Name: q.Name + "-selfsigned", Kind: issuerKind},
-		},
-	}); err != nil {
+	ca, err := r.ensureQuorumCA(ctx, q)
+	if err != nil {
 		return false, err
 	}
 
@@ -157,7 +141,7 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	// certificate must never reach a member that is about to advertise a new
 	// address (ADR-0036) or peer pod-to-pod with a same-plane sibling (#42,
 	// ND12).
-	names := []string{q.Name + "-ca", q.Name + "-client"}
+	names := []string{q.Name + "-client"}
 	for _, p := range placements {
 		names = append(names, p.Member)
 	}
@@ -194,7 +178,26 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 			}
 		}
 	}
-	return true, nil
+
+	// Chain: every issued certificate must be signed by THIS quorum CA. The
+	// CA is never regenerated, so a mismatch is a Secret left from another
+	// CA (a quorum recreated under the same name before cleanup finished,
+	// or a hand-edited Secret): delete it so cert-manager re-issues from
+	// the current CA, and hold until it does. A member must never be
+	// projected with a certificate its own quorum's clients reject.
+	signed := []string{clientSecretName(q.Name)}
+	for _, p := range placements {
+		signed = append(signed, p.Member+"-tls")
+	}
+	chained := true
+	for _, name := range signed {
+		ok, err := r.chainsToCA(ctx, q, name, ca)
+		if err != nil {
+			return false, err
+		}
+		chained = chained && ok
+	}
+	return chained, nil
 }
 
 // placementMemberNames returns every member name the quorum has ever
@@ -292,13 +295,11 @@ func hostSANs(raw string) (out struct{ dns, ips []string }) {
 // deliberately leaves issued Secrets behind otherwise.
 func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
 	issuers := []client.Object{
-		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
 		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace}},
 	}
 	members := placementMemberNames(q)
-	certs := make([]client.Object, 0, 2+len(members))
+	certs := make([]client.Object, 0, 1+len(members))
 	certs = append(certs,
-		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
 		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-client", Namespace: q.Namespace}},
 	)
 	for _, member := range members {
