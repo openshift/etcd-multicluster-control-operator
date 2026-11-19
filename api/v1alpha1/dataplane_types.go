@@ -155,18 +155,17 @@ type DataplaneStatus struct {
 	// +kubebuilder:validation:MaxItems=8
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// activeClusters lists the EtcdClusters (as namespace/name) that
-	// currently place a member on this data plane. The list must contain
-	// at least one and at most 64 entries, each between 1 and 317
-	// characters.
+	// members is the number of etcd members this data plane hosts, read
+	// from the plane itself: every Member object on it, whichever control
+	// operator projected it. Dataplanes are cluster-scoped and shared, so
+	// a count of only the EtcdClusters one hub can list would under-report
+	// a plane another hub also uses. It is absent while the plane's API
+	// cannot be read (see the Ready condition) and 0 for a plane that
+	// hosts nothing. It must be at least 0.
 	//
 	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=317
-	ActiveClusters []string `json:"activeClusters,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	Members *int32 `json:"members,omitempty"`
 
 	// zones are the availability zones this plane can place members in,
 	// reconciled from the plane's registered subnets (EKS
@@ -223,6 +222,7 @@ type DataplaneZone struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=dp
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`,description="Whether the data plane's API answers"
+// +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=`.status.members`,description="etcd members the data plane hosts, from every hub"
 // +kubebuilder:printcolumn:name="Evacuating",type=string,JSONPath=`.status.conditions[?(@.type=='Evacuating')].status`,description="Whether members are being drained off the data plane"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the data plane was registered"
 

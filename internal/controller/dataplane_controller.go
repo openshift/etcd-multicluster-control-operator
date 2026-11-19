@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -103,12 +102,6 @@ func (r *DataplaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	var clusters etcdclusterv1alpha1.EtcdClusterList
-	if err := r.List(ctx, &clusters); err != nil {
-		return ctrl.Result{}, err
-	}
-	placed := clustersPlacedOn(clusters.Items, dp.Name)
-
 	if dp.DeletionTimestamp.IsZero() {
 		if !containsString(dp.Finalizers, dataplaneFinalizer) {
 			dp.Finalizers = append(dp.Finalizers, dataplaneFinalizer)
@@ -116,28 +109,33 @@ func (r *DataplaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				return ctrl.Result{}, err
 			}
 		}
-		return r.reconcileActive(ctx, &dp, placed)
+		return r.reconcileActive(ctx, &dp)
 	}
 	if !containsString(dp.Finalizers, dataplaneFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	return r.evacuate(ctx, &dp, clusters.Items, placed)
+	var clusters etcdclusterv1alpha1.EtcdClusterList
+	if err := r.List(ctx, &clusters); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.evacuate(ctx, &dp, clusters.Items, clustersPlacedOn(clusters.Items, dp.Name))
 }
 
-// reconcileActive records which clusters sit on the Dataplane and whether
-// its API answers.
-func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane,
-	placed []etcdclusterv1alpha1.EtcdCluster) (ctrl.Result, error) {
+// reconcileActive records whether the Dataplane's API answers and how many
+// members it hosts.
+func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (ctrl.Result, error) {
 
 	before := dp.Status.DeepCopy()
-	dp.Status.ActiveClusters = clusterKeys(placed)
 	r.hydrateZones(ctx, dp)
-	if err := r.probe(ctx, dp); err != nil {
+	count, err := r.countMembers(ctx, dp)
+	if err != nil {
+		dp.Status.Members = nil
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
 			Reason: "Unreachable", Message: err.Error(), ObservedGeneration: dp.Generation,
 		})
 	} else {
+		dp.Status.Members = &count
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
 			Reason: "Reachable", Message: "kubeconfig resolves and the data plane API answers",
@@ -183,7 +181,6 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 
 	log := logf.FromContext(ctx).WithValues("dataplane", dp.Name)
 	before := dp.Status.DeepCopy()
-	dp.Status.ActiveClusters = clusterKeys(placed)
 
 	if len(placed) == 0 {
 		residue, err := r.projectionResidue(ctx, dp, all)
@@ -313,23 +310,27 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 	}
 }
 
-// probe checks that the Dataplane's client resolves and its API answers.
-// It no longer requires a Ready schedulable node: the control operator does
-// not select nodes (ADR-0036), and a plane that scales from zero — Karpenter
-// on Auto Mode launches the node for a pending member pod — is placeable with
-// none.
-func (r *DataplaneReconciler) probe(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) error {
+// countMembers reads the Dataplane's API and counts the Member objects
+// the plane hosts — every quorum's, whichever hub projected it. The one
+// list is both the reachability probe and the status count: Dataplanes
+// are cluster-scoped and shared, so the plane itself is the only source
+// every hub agrees on (a hub's own EtcdCluster list under-reports a plane
+// another hub also uses). It requires no Ready schedulable node: the
+// control operator does not select nodes (ADR-0036), and a plane that
+// scales from zero — Karpenter on Auto Mode launches the node for a
+// pending member pod — is placeable with none.
+func (r *DataplaneReconciler) countMembers(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (int32, error) {
 	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	var nodes corev1.NodeList
-	if err := remote.List(cctx, &nodes, client.Limit(1)); err != nil {
-		return fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
+	var members memberv1alpha1.MemberList
+	if err := remote.List(cctx, &members); err != nil {
+		return 0, fmt.Errorf("listing members on %s: %w", dp.Name, err)
 	}
-	return nil
+	return int32(len(members.Items)), nil //nolint:gosec // a plane hosts far fewer than 2^31 members
 }
 
 // projectionResidue names the clusters that used the Dataplane and still
@@ -445,15 +446,6 @@ func notEvacuable(c *etcdclusterv1alpha1.EtcdCluster) string {
 const reasonNotBlocked = "NotBlocked"
 
 func clusterKey(c *etcdclusterv1alpha1.EtcdCluster) string { return c.Namespace + "/" + c.Name }
-
-func clusterKeys(cs []etcdclusterv1alpha1.EtcdCluster) []string {
-	keys := make([]string, 0, len(cs))
-	for i := range cs {
-		keys = append(keys, clusterKey(&cs[i]))
-	}
-	slices.Sort(keys)
-	return keys
-}
 
 // clustersPlacedOn returns the clusters with a member placed on the
 // Dataplane: its name appears in status.placement.current (the member

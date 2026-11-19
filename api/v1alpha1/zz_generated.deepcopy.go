@@ -134,10 +134,10 @@ func (in *DataplaneStatus) DeepCopyInto(out *DataplaneStatus) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
-	if in.ActiveClusters != nil {
-		in, out := &in.ActiveClusters, &out.ActiveClusters
-		*out = make([]string, len(*in))
-		copy(*out, *in)
+	if in.Members != nil {
+		in, out := &in.Members, &out.Members
+		*out = new(int32)
+		**out = **in
 	}
 	if in.Zones != nil {
 		in, out := &in.Zones, &out.Zones
