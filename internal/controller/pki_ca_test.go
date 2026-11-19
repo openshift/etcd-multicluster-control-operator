@@ -158,6 +158,40 @@ var _ = Describe("Quorum CA (operator-owned)", func() {
 		Expect(readCA(c2).Raw).To(Equal(winner.Raw), "the create never overwrites")
 	})
 
+	It("adopts a pre-#36 quorum's CA Secret unchanged and retires its cert-manager CA objects", func() {
+		// A quorum created before the operator owned its CA has a
+		// cert-manager-issued <q>-ca-tls and the <q>-ca Certificate +
+		// <q>-selfsigned Issuer that made it. The Secret is adopted as-is —
+		// its members already trust it — and the Certificate is removed so
+		// cert-manager can never re-key it.
+		s := scheme()
+		legacyCA := newTestCA()
+		legacyKey, err := x509.MarshalPKCS8PrivateKey(legacyCA.key)
+		Expect(err).NotTo(HaveOccurred())
+		c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: caq + "-ca-tls", Namespace: metav1.NamespaceDefault},
+				Type:       corev1.SecretTypeTLS,
+				Data: map[string][]byte{
+					corev1.TLSCertKey:       legacyCA.certPEM,
+					corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: legacyKey}),
+					testCACertKey:           legacyCA.certPEM,
+				},
+			},
+			&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: caq + "-ca", Namespace: metav1.NamespaceDefault}},
+			&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: caq + "-selfsigned", Namespace: metav1.NamespaceDefault}},
+		).Build()
+		r := &EtcdClusterReconciler{Client: c, Scheme: s}
+		_, err = r.ensurePKI(ctx, quorum(), nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(readCA(c).Raw).To(Equal(legacyCA.cert.Raw), "the existing root is kept: its members already trust it")
+		err = c.Get(ctx, client.ObjectKey{Namespace: metav1.NamespaceDefault, Name: caq + "-ca"}, &certmanagerv1.Certificate{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the legacy CA Certificate is retired")
+		err = c.Get(ctx, client.ObjectKey{Namespace: metav1.NamespaceDefault, Name: caq + "-selfsigned"}, &certmanagerv1.Issuer{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the legacy self-signed Issuer is retired")
+	})
+
 	Context("every issued certificate chains to the CA (the backstop)", func() {
 		ready := func(name string) *certmanagerv1.Certificate {
 			return &certmanagerv1.Certificate{

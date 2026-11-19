@@ -29,6 +29,7 @@ import (
 	"math/big"
 	"time"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -92,6 +93,35 @@ func (r *EtcdClusterReconciler) ensureQuorumCA(ctx context.Context, q *etcdclust
 		return nil, fmt.Errorf("reading quorum CA %s: %w", key.Name, err)
 	}
 	return parseCACert(&secret)
+}
+
+// retireLegacyCA removes the cert-manager CA objects a quorum created
+// before the operator owned its CA: the <q>-ca Certificate (which would
+// otherwise keep re-keying the Secret ensureQuorumCA just adopted — at
+// renewal, or whenever its cache misses the Secret) and the
+// <q>-selfsigned Issuer that signed it. The Certificate is deleted with
+// orphan propagation so the CA Secret survives even when cert-manager
+// runs with --enable-certificate-owner-ref. The reads are cached, so a
+// quorum without legacy objects costs no API call.
+func (r *EtcdClusterReconciler) retireLegacyCA(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
+	legacy := []client.Object{
+		&certmanagerv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca", Namespace: q.Namespace}},
+		&certmanagerv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-selfsigned", Namespace: q.Namespace}},
+	}
+	for _, obj := range legacy {
+		err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading legacy CA object %s: %w", obj.GetName(), err)
+		}
+		if err := r.Delete(ctx, obj, client.PropagationPolicy(metav1.DeletePropagationOrphan)); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("retiring legacy CA object %s: %w", obj.GetName(), err)
+		}
+		logf.FromContext(ctx).Info("Retired a pre-#36 cert-manager CA object; the operator owns the quorum CA", "object", obj.GetName())
+	}
+	return nil
 }
 
 // newQuorumCASecret generates the quorum CA: ECDSA P-256 (a FIPS 140-3

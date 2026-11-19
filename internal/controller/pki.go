@@ -60,6 +60,9 @@ func (r *EtcdClusterReconciler) ensurePKI(ctx context.Context, q *etcdclusterv1a
 	if err != nil {
 		return false, err
 	}
+	if err := r.retireLegacyCA(ctx, q); err != nil {
+		return false, err
+	}
 
 	if err := r.ensureIssuer(ctx, q, &certmanagerv1.Issuer{
 		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-issuer", Namespace: q.Namespace},
