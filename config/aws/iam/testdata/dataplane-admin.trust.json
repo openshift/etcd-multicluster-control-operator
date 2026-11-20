@@ -1,0 +1,27 @@
+{
+  "Statement": [
+    {
+      "Action": "sts:AssumeRole",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::123456789012:role/eqofleet-mgmt-control-operator"
+      },
+      "Sid": "ControlOperatorAssumeRole"
+    },
+    {
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "oidc.eks.us-west-2.amazonaws.com/id/ABCDEF0123456789:aud": "sts.amazonaws.com",
+          "oidc.eks.us-west-2.amazonaws.com/id/ABCDEF0123456789:sub": "system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
+        }
+      },
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-west-2.amazonaws.com/id/ABCDEF0123456789"
+      },
+      "Sid": "ControlOperatorWebIdentityPin"
+    }
+  ],
+  "Version": "2012-10-17"
+}
