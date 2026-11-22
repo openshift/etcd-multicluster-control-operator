@@ -1,0 +1,22 @@
+{
+  "Statement": [
+    {
+      "Action": "eks:DescribeCluster",
+      "Effect": "Allow",
+      "Resource": [
+        "arn:aws:eks:us-west-2:123456789012:cluster/eqofleet-dp1",
+        "arn:aws:eks:us-west-2:123456789012:cluster/eqofleet-dp2",
+        "arn:aws:eks:us-west-2:123456789012:cluster/eqofleet-dp3",
+        "arn:aws:eks:us-west-2:123456789012:cluster/eqofleet-dp4"
+      ],
+      "Sid": "DescribeFleetClusters"
+    },
+    {
+      "Action": "ec2:DescribeSubnets",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "DescribePlaneSubnets"
+    }
+  ],
+  "Version": "2012-10-17"
+}

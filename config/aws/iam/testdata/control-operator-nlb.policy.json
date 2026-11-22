@@ -1,0 +1,47 @@
+{
+  "Statement": [
+    {
+      "Action": [
+        "elasticloadbalancing:CreateLoadBalancer",
+        "elasticloadbalancing:ModifyLoadBalancerAttributes",
+        "elasticloadbalancing:DeleteLoadBalancer",
+        "elasticloadbalancing:CreateListener",
+        "elasticloadbalancing:ModifyListener",
+        "elasticloadbalancing:DeleteListener",
+        "elasticloadbalancing:CreateTargetGroup",
+        "elasticloadbalancing:ModifyTargetGroup",
+        "elasticloadbalancing:ModifyTargetGroupAttributes",
+        "elasticloadbalancing:DeleteTargetGroup"
+      ],
+      "Effect": "Allow",
+      "Resource": [
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/net/eqofleet-vip-*/*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/net/eqofleet-vip-*/*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/eqofleet-*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/*-tg/*"
+      ],
+      "Sid": "FleetEndpointLifecycle"
+    },
+    {
+      "Action": "elasticloadbalancing:Describe*",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "EndpointInspection"
+    },
+    {
+      "Action": [
+        "elasticloadbalancing:AddTags",
+        "elasticloadbalancing:RemoveTags"
+      ],
+      "Effect": "Allow",
+      "Resource": [
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/net/eqofleet-vip-*/*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/net/eqofleet-vip-*/*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/eqofleet-*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/*-tg/*"
+      ],
+      "Sid": "EndpointTags"
+    }
+  ],
+  "Version": "2012-10-17"
+}
