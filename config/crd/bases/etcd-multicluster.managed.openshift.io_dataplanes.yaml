@@ -487,6 +487,18 @@ spec:
                       maxLength: 63
                       minLength: 1
                       type: string
+                    members:
+                      description: |-
+                        members is the number of etcd Member objects on this data plane
+                        placed in this zone, across every control operator sharing the
+                        plane (#53, ADR-0048). A Member's zone is taken from its immutable
+                        spec.zone when set, or from the topology.kubernetes.io/zone label
+                        of its scheduled node (status.nodeName) otherwise. Absent while the
+                        plane's API cannot be read (see the Ready condition) and 0 when
+                        reachable with no member in this zone. It must be at least 0.
+                      format: int32
+                      minimum: 0
+                      type: integer
                     name:
                       description: |-
                         name is the account-local zone name (for example us-east-2a), the

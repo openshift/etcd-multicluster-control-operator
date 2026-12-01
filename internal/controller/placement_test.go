@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -209,7 +210,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(target)).To(Equal([]string{fixtureDP1, fixtureDP2, fixtureDP3}))
 		Expect(members(target)).To(Equal([]string{selq + "-" + fixtureDP1 + "-a", selq + "-" + fixtureDP2 + "-a", selq + "-" + fixtureDP3 + "-a"}))
@@ -223,7 +224,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionFalse, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, true),
-		))
+		), nil)
 		expectPlacementError(err, "only 1 eligible Dataplane")
 	})
 
@@ -233,7 +234,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(note).To(BeEmpty())
 		Expect(target).To(Equal(q.Status.Placement.Current), "nothing moves a settled placement")
@@ -247,7 +248,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(target).To(Equal(q.Status.Placement.Current), "a version update never changes placement")
 	})
@@ -261,7 +262,7 @@ var _ = Describe("placement selection (#42)", func() {
 				dpWith(fixtureDP3, metav1.ConditionTrue, false),
 				dpWith(fixtureDP4, metav1.ConditionTrue, false),
 			)
-			target, note, err := selectTarget(q, dps)
+			target, note, err := selectTarget(q, dps, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(note).To(ContainSubstring("admitted " + fixtureDP4 + " to replace " + fixtureDP1))
 			Expect(names(target)).To(Equal([]string{fixtureDP2, fixtureDP3, fixtureDP4}), "the gapped plane leaves target")
@@ -269,7 +270,7 @@ var _ = Describe("placement selection (#42)", func() {
 			By("a second gap while the first replacement is in flight admits nothing")
 			q.Status.Placement.Target = target
 			dps[1] = dpWith(fixtureDP2, metav1.ConditionTrue, true) // dp2 now deleting too
-			target2, note2, err := selectTarget(q, dps)
+			target2, note2, err := selectTarget(q, dps, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(note2).To(BeEmpty(), "one plane is admitted per pass")
 			Expect(names(target2)).To(ConsistOf(fixtureDP2, fixtureDP3, fixtureDP4),
@@ -292,7 +293,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, true), // deleting, no spare exists
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		expectPlacementError(err, "no ready Dataplane")
 		Expect(names(target)).To(ConsistOf(fixtureDP1, fixtureDP2, fixtureDP3),
 			"a healthy quorum is never shrunk on a guess")
@@ -309,7 +310,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
 			dpWith(fixtureDP4, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred(), "not evacuable is a hold, not a refusal")
 		Expect(note).To(ContainSubstring("holding the replacement of " + fixtureDP1))
 		Expect(names(target)).To(ConsistOf(fixtureDP1, fixtureDP2, fixtureDP3))
@@ -322,7 +323,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(note).To(ContainSubstring("growing to 3 members"))
 		Expect(names(target)).To(Equal([]string{fixtureDP1, fixtureDP2}), "one plane is admitted per pass")
@@ -335,7 +336,7 @@ var _ = Describe("placement selection (#42)", func() {
 			dpWith(fixtureDP1, metav1.ConditionTrue, false),
 			dpWith(fixtureDP2, metav1.ConditionTrue, false),
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
-		))
+		), nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(target)).To(Equal([]string{fixtureDP1}))
 	})
@@ -348,21 +349,24 @@ var _ = Describe("placement selection (#42)", func() {
 		)
 		first := current()
 		first.Spec.Members = 3
-		t1, _, err := selectTarget(first, fleet)
+		t1, _, err := selectTarget(first, fleet, nil)
 		Expect(err).NotTo(HaveOccurred())
+		first.Status.Placement.Target = t1
 
 		// The second quorum runs a full placement of its own on the same
-		// planes; neither the first quorum's object nor its density is
-		// ever read.
+		// planes; the first quorum's admission is read only as load (#53)
+		// — with exactly three planes in the fleet, every plane carries
+		// one member of the first quorum, so the load-aware queue still
+		// admits the same set to the second, set-wise.
 		second := current()
 		second.Name = "selq2"
 		second.Spec.Members = 3
-		t2, _, err := selectTarget(second, fleet)
+		t2, _, err := selectTarget(second, fleet, []etcdclusterv1alpha1.EtcdCluster{*first})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(names(t2)).To(Equal(names(t1)), "another quorum's members influence nothing")
+		Expect(names(t2)).To(ConsistOf(names(t1)), "another quorum's members are load, never a refusal")
 
 		By("a settled quorum is not moved by a second quorum selecting the same planes")
-		t1again, _, err := selectTarget(first, fleet)
+		t1again, _, err := selectTarget(first, fleet, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(t1again)).To(Equal(names(t1)))
 	})
@@ -378,7 +382,7 @@ var _ = Describe("placement selection (#42)", func() {
 			q := current()
 			q.Spec.Members = 3
 			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
-			target, _, err := selectTarget(q, zonedFleet)
+			target, _, err := selectTarget(q, zonedFleet, nil)
 			Expect(err).NotTo(HaveOccurred())
 			zones := map[string]string{}
 			for _, t := range target {
@@ -397,7 +401,7 @@ var _ = Describe("placement selection (#42)", func() {
 				withZones(dpWith(fixtureDP1, metav1.ConditionTrue, false), zoneAName),
 				withZones(dpWith(fixtureDP2, metav1.ConditionTrue, false), zoneAName),
 				withZones(dpWith(fixtureDP3, metav1.ConditionTrue, false), zoneAName),
-			))
+			), nil)
 			expectPlacementError(err, "no availability zone available")
 		})
 
@@ -416,7 +420,7 @@ var _ = Describe("placement selection (#42)", func() {
 				// replacement lands.
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneAName),
 			)
-			target, _, err := selectTarget(q, dps)
+			target, _, err := selectTarget(q, dps, nil)
 			Expect(err).NotTo(HaveOccurred())
 			for _, t := range target {
 				if t.Name == fixtureDP4 {
@@ -438,7 +442,7 @@ var _ = Describe("placement selection (#42)", func() {
 				withZones(dpWith(fixtureDP2, metav1.ConditionTrue, false), zoneBName),
 				withZones(dpWith(fixtureDP3, metav1.ConditionTrue, false), zoneCName),
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneBName, zoneCName),
-			))
+			), nil)
 			expectPlacementError(err, "rejected planes: dp4")
 		})
 	})
@@ -453,4 +457,306 @@ func expectPlacementError(err error, want ...string) {
 	for _, w := range want {
 		ExpectWithOffset(1, pe.Error()).To(ContainSubstring(w))
 	}
+}
+
+var _ = Describe("load-aware placement (#53)", func() {
+	// unzonedROSADP is the kubeconfig-profile ROSA plane: Ready, shared,
+	// and reporting no zones.
+	const unzonedROSADP = "dp0-rosa"
+
+	// fresh is a new quorum with no placement yet. What it selects is
+	// appended to clusters — the state a hub's next selection reads — so
+	// a sequence of fresh calls replays a batch apply the way reconciles
+	// would persist it.
+	fresh := func(name string, members int32) *etcdclusterv1alpha1.EtcdCluster {
+		q := &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fixtureNamespace},
+		}
+		q.Spec.Members = members
+		return q
+	}
+
+	// zonedPlane is a Ready plane offering 2a..2c with its own member
+	// counts: the plane total and one count per zone, in zone order.
+	zonedPlane := func(name string, total int32, perZone ...int32) etcdclusterv1alpha1.Dataplane {
+		dp := withZones(dpWith(name, metav1.ConditionTrue, false), zoneAName, zoneBName, zoneCName)
+		members := total
+		dp.Status.Members = &members
+		for i := range dp.Status.Zones {
+			count := int32(0)
+			if i < len(perZone) {
+				count = perZone[i]
+			}
+			dp.Status.Zones[i].Members = &count
+		}
+		return dp
+	}
+
+	// admitted runs one quorum's founding selection against the fleet and
+	// the hub's accumulated clusters, then records the admission on the
+	// quorum — the state the hub's next selection reads.
+	admitted := func(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
+		clusters []etcdclusterv1alpha1.EtcdCluster) []etcdclusterv1alpha1.PlacementMember {
+
+		target, _, err := selectTarget(q, dps, clusters)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		q.Status.Placement.Target = target
+		return target
+	}
+
+	// settledOn is a quorum settled on the named planes: current equals
+	// target and the members are minted and healthy for its generation.
+	settledOn := func(name string, planeNames ...string) *etcdclusterv1alpha1.EtcdCluster {
+		q := fresh(name, int32(len(planeNames)))
+		for _, p := range planeNames {
+			q.Status.Placement.Current = append(q.Status.Placement.Current, etcdclusterv1alpha1.PlacementMember{
+				Name: p, Member: memberName(name, p) + memberSuffixA,
+			})
+		}
+		q.Generation = 1
+		q.Status.Placement.Target = append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Current...)
+		q.Status.Conditions = []metav1.Condition{{
+			Type: conditionQuorumHealthy, Status: metav1.ConditionTrue,
+			ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
+		}}
+		return q
+	}
+
+	planes := func(target []etcdclusterv1alpha1.PlacementMember) []string {
+		out := make([]string, 0, len(target))
+		for _, t := range target {
+			out = append(out, t.Name)
+		}
+		return out
+	}
+
+	It("spreads nine 1-member quorums evenly over three unzoned planes", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, false),
+			dpWith(fixtureDP2, metav1.ConditionTrue, false),
+			dpWith(fixtureDP3, metav1.ConditionTrue, false),
+		}
+		clusters := make([]etcdclusterv1alpha1.EtcdCluster, 0, 9)
+		counts := map[string]int{}
+		for i := range 9 {
+			q := fresh(fmt.Sprintf("lw-flat-%02d", i), 1)
+			target := admitted(q, dps, clusters)
+			counts[target[0].Name]++
+			clusters = append(clusters, *q)
+		}
+		Expect(counts).To(Equal(map[string]int{fixtureDP1: 3, fixtureDP2: 3, fixtureDP3: 3}),
+			"every admission lands on the least-loaded plane")
+	})
+
+	DescribeTable("spreads twelve 1-member quorums one per (plane, zone) cell",
+		func(policy string) {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				zonedPlane(fixtureDP1, 0), zonedPlane(fixtureDP2, 0), zonedPlane(fixtureDP3, 0), zonedPlane(fixtureDP4, 0),
+			}
+			clusters := make([]etcdclusterv1alpha1.EtcdCluster, 0, 12)
+			perPlane, perZone, cells := map[string]int{}, map[string]int{}, map[string]bool{}
+			for i := range 12 {
+				name := fmt.Sprintf("lw-%s-%02d", policy, i)
+				q := fresh(name, 1)
+				q.Spec.FailureDomain = policy
+				target := admitted(q, dps, clusters)
+				perPlane[target[0].Name]++
+				perZone[target[0].Zone]++
+				cells[target[0].Name+"/"+target[0].Zone] = true
+				clusters = append(clusters, *q)
+			}
+			Expect(perPlane).To(Equal(map[string]int{fixtureDP1: 3, fixtureDP2: 3, fixtureDP3: 3, fixtureDP4: 3}))
+			Expect(perZone).To(Equal(map[string]int{zoneAName: 4, zoneBName: 4, zoneCName: 4}))
+			Expect(cells).To(HaveLen(12), "every (plane, zone) cell hosts exactly one member")
+		},
+		Entry("under cluster", etcdclusterv1alpha1.FailureDomainCluster),
+		Entry("under clusterZone", etcdclusterv1alpha1.FailureDomainClusterZone),
+	)
+
+	DescribeTable("spreads three sequential 3-member quorums across planes and zones",
+		func(policy string) {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				zonedPlane(fixtureDP1, 0), zonedPlane(fixtureDP2, 0), zonedPlane(fixtureDP3, 0), zonedPlane(fixtureDP4, 0),
+			}
+			clusters := make([]etcdclusterv1alpha1.EtcdCluster, 0, 3)
+			want := [][]etcdclusterv1alpha1.PlacementMember{
+				{{Name: fixtureDP1, Zone: zoneAName}, {Name: fixtureDP2, Zone: zoneBName}, {Name: fixtureDP3, Zone: zoneCName}},
+				{{Name: fixtureDP4, Zone: zoneAName}, {Name: fixtureDP1, Zone: zoneBName}, {Name: fixtureDP2, Zone: zoneCName}},
+				{{Name: fixtureDP3, Zone: zoneAName}, {Name: fixtureDP4, Zone: zoneBName}, {Name: fixtureDP1, Zone: zoneCName}},
+			}
+			for i := range 3 {
+				name := fmt.Sprintf("lw-3-%s-%d", policy, i+1)
+				q := fresh(name, 3)
+				q.Spec.FailureDomain = policy
+				target := admitted(q, dps, clusters)
+				Expect(planes(target)).To(Equal(planes(want[i])), "quorum %d", i+1)
+				for j, t := range target {
+					Expect(t.Zone).To(Equal(want[i][j].Zone), "quorum %d member %d", i+1, j)
+				}
+				clusters = append(clusters, *q)
+			}
+		},
+		Entry("under cluster", etcdclusterv1alpha1.FailureDomainCluster),
+		Entry("under clusterZone", etcdclusterv1alpha1.FailureDomainClusterZone),
+	)
+
+	Context("a mixed zoned and unzoned fleet", func() {
+		// dp0-rosa is the kubeconfig-profile ROSA plane: Ready, hosting
+		// one member, and reporting no zones. dp1..dp3 are EKS planes,
+		// each hosting Pilot B's one member in its own zone.
+		mixedFleet := func() ([]etcdclusterv1alpha1.Dataplane, []etcdclusterv1alpha1.EtcdCluster) {
+			dps := []etcdclusterv1alpha1.Dataplane{
+				dpWith(unzonedROSADP, metav1.ConditionTrue, false),
+				zonedPlane(fixtureDP1, 1, 1, 0, 0),
+				zonedPlane(fixtureDP2, 1, 0, 1, 0),
+				zonedPlane(fixtureDP3, 1, 0, 0, 1),
+			}
+			dps[0].Status.Members = countOf(1)
+			pilotA := fresh("pilot-a", 1)
+			pilotA.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{{Name: unzonedROSADP, Member: "pilot-a-dp0-rosa-a"}}
+			pilotA.Status.Placement.Target = pilotA.Status.Placement.Current
+			pilotB := fresh("pilot-b", 3)
+			pilotB.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{
+				{Name: fixtureDP1, Member: "pilot-b-dp1-a", Zone: zoneAName},
+				{Name: fixtureDP2, Member: "pilot-b-dp2-a", Zone: zoneBName},
+				{Name: fixtureDP3, Member: "pilot-b-dp3-a", Zone: zoneCName},
+			}
+			pilotB.Status.Placement.Target = pilotB.Status.Placement.Current
+			return dps, []etcdclusterv1alpha1.EtcdCluster{*pilotA, *pilotB}
+		}
+
+		It("places a first 1-member quorum on the unzoned plane", func() {
+			dps, clusters := mixedFleet()
+			q := admitted(fresh("pilot-c0", 1), dps, clusters)
+			Expect(planes(q)).To(Equal([]string{unzonedROSADP}))
+			Expect(q[0].Zone).To(BeEmpty(), "an unzoned plane assigns no zone")
+		})
+
+		It("does not starve the unzoned plane at equal plane load (OD-3)", func() {
+			dps, clusters := mixedFleet()
+			q := fresh("pilot-c", 3)
+			target := admitted(q, dps, clusters)
+			// The unzoned plane carries no plane-zone or fleet-zone load
+			// of its own, so it wins the first pop at planeLoad 1 against
+			// every empty zone of the zoned planes. The remaining pops
+			// follow the OD-3 sort: (dp1,2b) ties on plane load, plane
+			// zone load and fleet zone load and loses only the zone-name
+			// tie-break to nothing; the third pop ties at fleet zone load
+			// 1 across (dp2,2a), (dp2,2c) and (dp3,2a) and takes the
+			// plane-then-zone name order.
+			Expect(planes(target)).To(Equal([]string{unzonedROSADP, fixtureDP1, fixtureDP2}))
+			Expect(target[0].Zone).To(BeEmpty())
+			Expect(target[1].Zone).To(Equal(zoneBName))
+			Expect(target[2].Zone).To(Equal(zoneAName))
+			Expect(planeZones(target)).To(ConsistOf(zoneBName, zoneAName),
+				"the two zoned members take distinct zones")
+		})
+
+		It("excludes the unzoned plane under clusterZone and keeps distinct zones", func() {
+			dps, clusters := mixedFleet()
+			q := fresh("pilot-cz", 3)
+			q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+			target := admitted(q, dps, clusters)
+			Expect(planes(target)).To(Equal([]string{fixtureDP1, fixtureDP2, fixtureDP3}))
+			Expect(target[0].Zone).To(Equal(zoneBName))
+			Expect(target[1].Zone).To(Equal(zoneAName))
+			Expect(target[2].Zone).To(Equal(zoneCName))
+		})
+	})
+
+	It("respects a foreign hub's members without double-counting (OD-4)", func() {
+		// dp1 hosts five members another hub projected (status.members=5,
+		// no local EtcdCluster); dp2 and dp3 host none. Six fresh local
+		// 1-member quorums, still unprojected, must fill dp2 and dp3 to 3
+		// each before touching dp1.
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, false),
+			dpWith(fixtureDP2, metav1.ConditionTrue, false),
+			dpWith(fixtureDP3, metav1.ConditionTrue, false),
+		}
+		dps[0].Status.Members = countOf(5)
+		clusters := make([]etcdclusterv1alpha1.EtcdCluster, 0, 6)
+		counts := map[string]int{}
+		for i := range 6 {
+			q := fresh(fmt.Sprintf("lw-foreign-%02d", i), 1)
+			target := admitted(q, dps, clusters)
+			counts[target[0].Name]++
+			clusters = append(clusters, *q)
+		}
+		Expect(counts).To(Equal(map[string]int{fixtureDP2: 3, fixtureDP3: 3}),
+			"dp1's five foreign members hold until dp2 and dp3 carry as many")
+	})
+
+	It("never moves a settled quorum when the fleet's counts change under it", func() {
+		q := settledOn("lw-stable", fixtureDP1, fixtureDP2, fixtureDP3)
+		dps := []etcdclusterv1alpha1.Dataplane{
+			zonedPlane(fixtureDP1, 9, 3, 3, 3),
+			zonedPlane(fixtureDP2, 0),
+			zonedPlane(fixtureDP3, 0),
+		}
+		other := settledOn("lw-other", "lw-other-1", "lw-other-2", "lw-other-3")
+		target, note, err := selectTarget(q, dps, []etcdclusterv1alpha1.EtcdCluster{*other})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(note).To(BeEmpty())
+		Expect(target).To(Equal(q.Status.Placement.Current), "load is for admissions, never a move")
+	})
+
+	It("admits the least-loaded spare for a replacement", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true), // retiring
+			func() etcdclusterv1alpha1.Dataplane {
+				dp := dpWith(fixtureDP2, metav1.ConditionTrue, false)
+				dp.Status.Members = countOf(5)
+				return dp
+			}(),
+			dpWith(fixtureDP3, metav1.ConditionTrue, false),
+		}
+		got := pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1)
+		Expect(got.name).To(Equal(fixtureDP3), "plane load outranks the name order")
+		Expect(got.reason).To(BeEmpty())
+	})
+
+	It("admits the least zone-loaded (plane, zone) slot on equal plane load", func() {
+		loaded := withZones(dpWith(fixtureDP2, metav1.ConditionTrue, false), zoneAName, zoneBName)
+		loaded.Status.Members = countOf(2)
+		loaded.Status.Zones[0].Members = countOf(1)
+		loaded.Status.Zones[1].Members = countOf(1)
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true), // retiring
+			loaded,
+			zonedPlane(fixtureDP3, 2, 0, 0, 0),
+		}
+		got := pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1)
+		// dp2's every zone hosts a member and dp3's none: the queue
+		// crosses to dp3 and its only fleet-empty zone, 2c.
+		Expect(got.name).To(Equal(fixtureDP3), "plane zone load outranks the name order")
+		Expect(got.zone).To(Equal(zoneCName), "fleet zone load outranks the zone name order")
+	})
+
+	It("assigns the chosen zone opportunistically under cluster (OD-1)", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true), // retiring
+			zonedPlane(fixtureDP2, 0),
+			dpWith(fixtureDP4, metav1.ConditionTrue, false), // unzoned, fine under cluster
+		}
+		c := zonedClusterOn(nil, fixtureDP1)
+		c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
+		got := pickReplacement(dps, nil, c, fixtureDP1)
+		Expect(got.name).To(Equal(fixtureDP2))
+		Expect(got.zone).To(Equal(zoneAName), "a zoned plane's slot carries its zone even under cluster")
+	})
+})
+
+// countOf boxes a member count for a Dataplane status fixture.
+func countOf(v int32) *int32 { return new(v) }
+
+// planeZones returns the non-empty zones of a placement set.
+func planeZones(target []etcdclusterv1alpha1.PlacementMember) []string {
+	var zones []string
+	for _, t := range target {
+		if t.Zone != "" {
+			zones = append(zones, t.Zone)
+		}
+	}
+	return zones
 }

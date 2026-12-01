@@ -121,21 +121,29 @@ func (r *DataplaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return r.evacuate(ctx, &dp, clusters.Items, clustersPlacedOn(clusters.Items, dp.Name))
 }
 
-// reconcileActive records whether the Dataplane's API answers and how many
-// members it hosts.
+// reconcileActive records whether the Dataplane's API answers, how many
+// members it hosts, and — per reconciled zone — how many it hosts there
+// (#53, ADR-0048).
 func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (ctrl.Result, error) {
 
 	before := dp.Status.DeepCopy()
 	r.hydrateZones(ctx, dp)
-	count, err := r.countMembers(ctx, dp)
+	total, byZone, err := r.countMembers(ctx, dp)
 	if err != nil {
 		dp.Status.Members = nil
+		for i := range dp.Status.Zones {
+			dp.Status.Zones[i].Members = nil
+		}
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
 			Reason: "Unreachable", Message: err.Error(), ObservedGeneration: dp.Generation,
 		})
 	} else {
-		dp.Status.Members = &count
+		dp.Status.Members = &total
+		for i := range dp.Status.Zones {
+			count := byZone[dp.Status.Zones[i].Name]
+			dp.Status.Zones[i].Members = &count
+		}
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
 			Reason: "Reachable", Message: "kubeconfig resolves and the data plane API answers",
@@ -228,7 +236,7 @@ func (r *DataplaneReconciler) evacuate(ctx context.Context, dp *etcdclusterv1alp
 			waiting = append(waiting, fmt.Sprintf("%s (replacement onto %s in progress)", key, spare))
 			continue
 		}
-		choice := pickReplacement(dps.Items, c, dp.Name)
+		choice := pickReplacement(dps.Items, all, c, dp.Name)
 		if choice.name == "" {
 			if choice.reason == reasonNoZoneCompatibleSpare {
 				zoneBlocked = append(zoneBlocked, fmt.Sprintf("%s: %s", key, choice.detail))
@@ -311,26 +319,59 @@ func (r *DataplaneReconciler) event(obj runtime.Object, t, reason, msg string) {
 }
 
 // countMembers reads the Dataplane's API and counts the Member objects
-// the plane hosts — every quorum's, whichever hub projected it. The one
-// list is both the reachability probe and the status count: Dataplanes
-// are cluster-scoped and shared, so the plane itself is the only source
+// the plane hosts — every quorum's, whichever hub projected it — in total
+// and per reconciled availability zone (#53, ADR-0048). The member list
+// is both the reachability probe and the status count: Dataplanes are
+// cluster-scoped and shared, so the plane itself is the only source
 // every hub agrees on (a hub's own EtcdCluster list under-reports a plane
-// another hub also uses). It requires no Ready schedulable node: the
+// another hub also uses). A Member's zone is its immutable spec.zone when
+// set — counted even while the member is still Pending — or, for a
+// legacy member without one, the topology.kubernetes.io/zone label of
+// its scheduled node; the NodeList that resolves those runs only when
+// some member needs it, and a plane that cannot be read keeps no guessed
+// number, total or per zone. It requires no Ready schedulable node: the
 // control operator does not select nodes (ADR-0036), and a plane that
 // scales from zero — Karpenter on Auto Mode launches the node for a
 // pending member pod — is placeable with none.
-func (r *DataplaneReconciler) countMembers(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (int32, error) {
+func (r *DataplaneReconciler) countMembers(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (int32, map[string]int32, error) {
 	remote, err := r.dataplane.dpClient(ctx, r.freshReader(), dp)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var members memberv1alpha1.MemberList
 	if err := remote.List(cctx, &members); err != nil {
-		return 0, fmt.Errorf("listing members on %s: %w", dp.Name, err)
+		return 0, nil, fmt.Errorf("listing members on %s: %w", dp.Name, err)
 	}
-	return int32(len(members.Items)), nil //nolint:gosec // a plane hosts far fewer than 2^31 members
+	byZone := make(map[string]int32, len(dp.Status.Zones))
+	var unzonedNodes []string
+	for i := range members.Items {
+		m := &members.Items[i]
+		if m.Spec.Zone != "" {
+			byZone[m.Spec.Zone]++
+			continue
+		}
+		if m.Status.NodeName != "" {
+			unzonedNodes = append(unzonedNodes, m.Status.NodeName)
+		}
+	}
+	if len(dp.Status.Zones) > 0 && len(unzonedNodes) > 0 {
+		var nodes corev1.NodeList
+		if err := remote.List(cctx, &nodes); err != nil {
+			return 0, nil, fmt.Errorf("listing nodes on %s: %w", dp.Name, err)
+		}
+		zones := make(map[string]string, len(nodes.Items))
+		for i := range nodes.Items {
+			zones[nodes.Items[i].Name] = nodeZone(&nodes.Items[i])
+		}
+		for _, name := range unzonedNodes {
+			if z := zones[name]; z != "" {
+				byZone[z]++
+			}
+		}
+	}
+	return int32(len(members.Items)), byZone, nil //nolint:gosec // a plane hosts far fewer than 2^31 members
 }
 
 // projectionResidue names the clusters that used the Dataplane and still

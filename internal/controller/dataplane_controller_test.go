@@ -24,11 +24,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
@@ -115,7 +117,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 			dpWith("dp6", metav1.ConditionTrue, true),
 			dpWith("dp7", metav1.ConditionTrue, false),
 		}
-		Expect(pickReplacement(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal("dp7"))
+		Expect(pickReplacement(dps, nil, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal("dp7"))
 	})
 
 	It("returns nothing, as NoSpareDataplane, when no plane qualifies", func() {
@@ -125,12 +127,12 @@ var _ = Describe("Dataplane replacement selection", func() {
 			dpWith(fixtureDP3, metav1.ConditionTrue, false),
 			dpWith(fixtureDP4, metav1.ConditionFalse, false),
 		}
-		got := pickReplacement(dps, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+		got := pickReplacement(dps, nil, clusterOn(fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 		Expect(got.name).To(BeEmpty())
 		Expect(got.reason).To(Equal(reasonNoSpare))
 
 		zoned := zonedClusterOn(byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneBName, fixtureDP3, zoneCName), fixtureDP1, fixtureDP2, fixtureDP3)
-		got = pickReplacement(dps, zoned, fixtureDP1)
+		got = pickReplacement(dps, nil, zoned, fixtureDP1)
 		Expect(got.name).To(BeEmpty())
 		Expect(got.reason).To(Equal(reasonNoSpare), "no ready spare at all is NoSpareDataplane under clusterZone too")
 	})
@@ -141,7 +143,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 			dpWith("dp9", metav1.ConditionTrue, false),
 			dpWith(fixtureDP4, metav1.ConditionTrue, false),
 		}
-		Expect(pickReplacement(dps, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP4))
+		Expect(pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP4))
 	})
 
 	Context("under cluster", func() {
@@ -154,7 +156,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 			}
 			c := zonedClusterOn(byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneAName), fixtureDP1, fixtureDP2)
 			c.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainCluster
-			got := pickReplacement(dps, c, fixtureDP1)
+			got := pickReplacement(dps, nil, c, fixtureDP1)
 			Expect(got.name).To(Equal(fixtureDP4))
 			Expect(got.reason).To(BeEmpty())
 		})
@@ -171,7 +173,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				// dp5 offers d, a free zone.
 				withZones(dpWith("dp5", metav1.ConditionTrue, false), "us-east-2d"),
 			}
-			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, nil, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(Equal("dp5"))
 		})
 
@@ -180,7 +182,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				dpWith(fixtureDP1, metav1.ConditionTrue, true),
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneAName), // only the retiree's own zone
 			}
-			Expect(pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
+			Expect(pickReplacement(dps, nil, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
 		})
 
 		It("blocks as NoZoneCompatibleSpare rather than ever picking a conflicting spare", func() {
@@ -189,7 +191,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneBName),
 				withZones(dpWith("dp5", metav1.ConditionTrue, false), zoneBName, zoneCName),
 			}
-			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, nil, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty(), "never a conflicting spare")
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(And(
@@ -204,7 +206,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				dpWith(fixtureDP1, metav1.ConditionTrue, true),
 				dpWith(fixtureDP4, metav1.ConditionTrue, false), // no status.zones
 			}
-			got := pickReplacement(dps, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, nil, zonedClusterOn(occupied, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty())
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(ContainSubstring("dp4 (no reconciled zones)"))
@@ -216,7 +218,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), "us-east-2d"),
 			}
 			unknown := byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneBName) // dp3 unobserved
-			got := pickReplacement(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
+			got := pickReplacement(dps, nil, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1)
 			Expect(got.name).To(BeEmpty())
 			Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
 			Expect(got.detail).To(ContainSubstring("c-dp3"))
@@ -228,7 +230,7 @@ var _ = Describe("Dataplane replacement selection", func() {
 				withZones(dpWith(fixtureDP4, metav1.ConditionTrue, false), zoneAName),
 			}
 			unknown := byPlane(fixtureDP2, zoneBName, fixtureDP3, zoneCName) // dp1 (retiring) unobserved
-			Expect(pickReplacement(dps, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
+			Expect(pickReplacement(dps, nil, zonedClusterOn(unknown, fixtureDP1, fixtureDP2, fixtureDP3), fixtureDP1).name).To(Equal(fixtureDP4))
 		})
 	})
 })
@@ -571,6 +573,163 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dp.Status.Members).NotTo(BeNil())
 		Expect(*dp.Status.Members).To(BeZero())
+	})
+
+	// zonedCountingPlane stands up an STS Dataplane whose zone table is
+	// resolved from a fake (use2-az1..3 / us-east-2a..c) and whose API is
+	// a fake plane client, optionally wrapped to count NodeList calls.
+	zonedCountingPlane := func(name string, objs []client.Object, countNodeLists *int) *dataplaneCache {
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.zonesSTS = (&fakeZoneResolver{zones: []awssts.Zone{
+			{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1}},
+			{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+			{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
+		}}).resolve
+		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
+		remote := client.Client(plane)
+		if countNodeLists != nil {
+			remote = interceptor.NewClient(plane, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.NodeList); ok {
+						*countNodeLists++
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+		}
+		cache.buildSTS = (&fakeSTSBuilder{client: remote, endpoint: "https://eqo-" + name}).build
+		Expect(k8sClient.Create(ctx, &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + name, RoleARN: testRoleARN},
+			},
+		})).To(Succeed())
+		return cache
+	}
+
+	// planeMember is one Member on the counting plane: spec.zone when the
+	// member carries one, else a scheduled node whose zone the count falls
+	// back to.
+	planeMember := func(namespace, name, zone, nodeName string) *memberv1alpha1.Member {
+		return &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec:   memberv1alpha1.MemberSpec{Zone: zone},
+			Status: memberv1alpha1.MemberStatus{NodeName: nodeName},
+		}
+	}
+
+	It("counts every Member per zone, spec.zone first and the scheduled node's zone second (#53)", func() {
+		const name = "zone-count-dp"
+		nodeLists := 0
+		worker := zonedNode("worker-2b", zoneBName, "10.9.2.1")
+		cache := zonedCountingPlane(name, []client.Object{
+			// Two members in us-east-2a by their immutable spec.zone, one
+			// of this hub's namespaces and one of a foreign hub's — both
+			// counted, whatever hub owns them, even while unscheduled.
+			planeMember("perf-001", "perf-001-"+name+"-a", zoneAName, ""),
+			planeMember("other-hub-quorum", "foreign-"+name+"-a", zoneAName, ""),
+			// A legacy member without spec.zone, scheduled onto a node in
+			// us-east-2b: its zone comes from the node's label.
+			planeMember("perf-002", "perf-002-"+name+"-a", "", "worker-2b"),
+			&worker,
+			// us-east-2c hosts nothing.
+		}, &nodeLists)
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+
+		_, err := reconcileDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err := getDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Status.Members).NotTo(BeNil())
+		Expect(*dp.Status.Members).To(Equal(int32(3)))
+		Expect(dp.Status.Zones).To(HaveLen(3))
+		By("reporting an explicit 0 for the empty zone, never an absent count")
+		for i, want := range []int32{2, 1, 0} {
+			Expect(dp.Status.Zones[i].Members).NotTo(BeNil(), "zone %s", dp.Status.Zones[i].Name)
+			Expect(*dp.Status.Zones[i].Members).To(Equal(want), "zone %s", dp.Status.Zones[i].Name)
+		}
+		Expect(nodeLists).To(Equal(1), "the NodeList runs once, and only because a member needs the fallback")
+	})
+
+	It("lists no Nodes at all when every Member carries spec.zone (#53)", func() {
+		const name = "zone-count-zoned"
+		nodeLists := 0
+		cache := zonedCountingPlane(name, []client.Object{
+			planeMember("perf-001", "perf-001-"+name+"-a", zoneAName, ""),
+			planeMember("perf-002", "perf-002-"+name+"-a", zoneBName, ""),
+		}, &nodeLists)
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+
+		_, err := reconcileDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err := getDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*dp.Status.Members).To(Equal(int32(2)))
+		Expect(nodeLists).To(BeZero(), "no member needs the node fallback, so no NodeList runs")
+	})
+
+	It("resets every per-zone count, keeping the zone table, when the plane turns unreachable (#53)", func() {
+		const name = "zone-count-down"
+		cache := zonedCountingPlane(name, []client.Object{
+			planeMember("perf-001", "perf-001-"+name+"-a", zoneAName, ""),
+			planeMember("perf-002", "perf-002-"+name+"-a", zoneBName, ""),
+		}, nil)
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+		_, err := reconcileDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err := getDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*dp.Status.Members).To(Equal(int32(2)))
+
+		By("the plane going silent")
+		cache.buildSTS = (&fakeSTSBuilder{err: errors.New("offline")}).build
+		_, err = reconcileDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err = getDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dp.Status.Members).To(BeNil(), "an unreachable plane cannot be counted; no guessed number")
+		Expect(dp.Status.Zones).To(HaveLen(3))
+		for i := range dp.Status.Zones {
+			Expect(dp.Status.Zones[i].Members).To(BeNil(), "zone %s", dp.Status.Zones[i].Name)
+			Expect(dp.Status.Zones[i].ID).NotTo(BeEmpty())
+			Expect(dp.Status.Zones[i].Name).NotTo(BeEmpty())
+			Expect(dp.Status.Zones[i].Subnets).NotTo(BeEmpty())
+		}
+	})
+
+	It("counts an unzoned plane's Members without listing Nodes (#53)", func() {
+		const name = "zone-count-kind"
+		nodeLists := 0
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.zonesSTS = (&fakeZoneResolver{}).resolve // supported, no zones
+		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(
+			planeMember("perf-001", "perf-001-"+name+"-a", "", "worker-x"),
+			planeMember("perf-002", "perf-002-"+name+"-a", "", "worker-y"),
+			planeMember("other-hub-quorum", "foreign-"+name+"-a", "", "worker-z"),
+		).Build()
+		remote := interceptor.NewClient(plane, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.NodeList); ok {
+					nodeLists++
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		cache.buildSTS = (&fakeSTSBuilder{client: remote, endpoint: "https://eqo-" + name}).build
+		Expect(k8sClient.Create(ctx, &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + name, RoleARN: testRoleARN},
+			},
+		})).To(Succeed())
+		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+
+		_, err := reconcileDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		dp, err := getDP(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*dp.Status.Members).To(Equal(int32(3)))
+		Expect(dp.Status.Zones).To(BeEmpty())
+		Expect(nodeLists).To(BeZero(), "a plane without zones never lists Nodes")
 	})
 
 	It("releases the finalizer at once when nothing is placed on the deleted Dataplane", func() {

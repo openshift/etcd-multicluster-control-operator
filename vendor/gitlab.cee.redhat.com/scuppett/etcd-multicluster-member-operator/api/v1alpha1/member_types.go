@@ -54,6 +54,8 @@ const AnnotationReplacedFrom = "etcd-multicluster.managed.openshift.io/replaced-
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
 // control and stated here; the data-plane operator adds nothing.
+//
+// +kubebuilder:validation:XValidation:rule=`!has(self.owner) || self.owner.name == self.quorumName`,message="owner.name must equal spec.quorumName"
 type MemberSpec struct {
 	// quorumName is the name of the owning quorum, used for labeling. It
 	// must not be empty and must be at most 63 characters.
@@ -62,6 +64,26 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	QuorumName string `json:"quorumName,omitempty"`
+
+	// owner identifies the EtcdCluster and management cluster that
+	// projected this Member onto this data plane. Native
+	// metadata.ownerReferences cannot cross clusters — the data plane's
+	// garbage collector resolves them against the local API server and
+	// would treat the remote owner as missing, deleting the Member — so
+	// cross-cluster provenance is carried here instead. When set, every
+	// field must be populated, owner.name must equal spec.quorumName, and
+	// the value is immutable for the life of the Member. When omitted, the
+	// Member carries no cross-cluster provenance.
+	//
+	// + ---
+	//
+	// #53 (ADR-0048 in the design repository): the control operator stamps
+	// it at projection time from the owning EtcdCluster and the management
+	// cluster's kube-system Namespace UID; Members born before the field
+	// existed keep it empty and stay valid without it.
+	//
+	// +optional
+	Owner MemberOwner `json:"owner,omitzero"`
 
 	// memberName is the etcd member name (--name) and the member pod's
 	// name. It must not be empty and must be at most 63 characters.
@@ -270,6 +292,50 @@ type MemberSpec struct {
 	//
 	// +required
 	TLS MemberTLS `json:"tls,omitzero"`
+}
+
+// MemberOwner identifies the remote EtcdCluster and management cluster that
+// projected a Member onto this data plane. It is either entirely absent or
+// entirely populated: a partially populated owner is rejected by admission.
+type MemberOwner struct {
+	// clusterID is the metadata.uid of the kube-system Namespace on the
+	// management cluster that reconciles the owning EtcdCluster (the
+	// standard Kubernetes cluster-ID convention), identifying the source
+	// cluster without exposing any control-plane network endpoint. It must
+	// not be empty and must be at most 63 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ClusterID string `json:"clusterID,omitempty"`
+
+	// namespace is the metadata.namespace of the owning EtcdCluster on its
+	// management cluster. It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace,omitempty"`
+
+	// name is the metadata.name of the owning EtcdCluster; it must equal
+	// spec.quorumName. It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name,omitempty"`
+
+	// uid is the metadata.uid of the owning EtcdCluster on its management
+	// cluster, distinguishing incarnations and cross-hub collisions of the
+	// same namespace/name. It must not be empty and must be at most 63
+	// characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	UID string `json:"uid,omitempty"`
 }
 
 // MemberAdvertisement is the agreed advertisement of a member: the node IP its

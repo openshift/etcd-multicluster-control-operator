@@ -519,11 +519,14 @@ type PlacementMember struct {
 	// +kubebuilder:validation:MaxLength=63
 	Member string `json:"member,omitempty"`
 
-	// zone is the availability zone of the member under failureDomain
-	// clusterZone: in target, the zone chosen at selection; in current,
-	// the zone the member's pod runs in. When omitted, the quorum runs
-	// under cluster, or the zone is not known yet. It must not be empty
-	// and must be at most 63 characters.
+	// zone is the availability zone of the member. In target it is the
+	// zone chosen at selection: always under failureDomain clusterZone,
+	// and under cluster opportunistically whenever the chosen Dataplane
+	// reports zones, so single-member quorums spread across availability
+	// zones too (#53). In current it is the zone the member runs in:
+	// its Member's spec.zone. When omitted, the member's Dataplane
+	// reports no zones, or the zone is not known yet. It must not be
+	// empty and must be at most 63 characters.
 	//
 	// +optional
 	// +kubebuilder:validation:MinLength=1

@@ -107,6 +107,12 @@ func sortedKeys(set map[string]bool) []string {
 // chosen zone and the plane (Karpenter on Auto Mode) provides the node. The
 // control operator never looks at nodes to decide (ADR-0036 I1). A
 // *noZoneAvailableError names the occupied zones when nothing qualifies.
+//
+// Selection itself assigns zones into status.placement.target through the
+// load-aware candidate queue (#53); this is the projection-time fallback
+// for a target entry whose zone predates that — a placement written
+// before the queue existed still gets a free, distinct zone instead of a
+// member born without one (Member.spec.zone is immutable for life).
 func chooseZone(plane string, planeZones []etcdclusterv1alpha1.DataplaneZone, occupied map[string]bool) (string, error) {
 	offered := zoneNames(planeZones)
 	for _, z := range offered {
@@ -142,13 +148,17 @@ func observedMemberZone(ctx context.Context, remote client.Client, qm *memberv1a
 
 // observeZones returns the zone of the member's pod and the zone of its
 // advertised node (spec.advertisement.nodeName, whose IP is advertised) when the policy
-// cares (clusterZone), else empty: cluster does not verify zones, so it
-// spends no API calls on them. Either is "" when it cannot be observed. The
+// cares (clusterZone). Under cluster no API call is spent — the member's
+// zone is its immutable spec.zone, the zone the selector assigned at
+// admission (opportunistically on a zoned plane, #53, ADR-0048) — so
+// Current[].Zone stays equal to Member.spec.zone and the pass that
+// copies current back into target never wipes the zone the load
+// calculation reads. Either value is "" when it cannot be observed. The
 // two are the same node by construction (ADR-0036 I3); comparing them stays
 // as a defensive check.
 func observeZones(ctx context.Context, remote client.Client, qm *memberv1alpha1.Member, policy string) (pod, anchor string) {
 	if policy != etcdclusterv1alpha1.FailureDomainClusterZone {
-		return "", ""
+		return qm.Spec.Zone, ""
 	}
 	if qm.Spec.Advertisement.NodeName != "" {
 		var node corev1.Node

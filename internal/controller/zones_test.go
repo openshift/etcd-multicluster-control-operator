@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
@@ -539,5 +540,84 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
 		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
+	})
+})
+
+var _ = Describe("zone observation under cluster (#53)", func() {
+	ctx := context.Background()
+
+	// failingRemote fails every API call: under cluster the observation
+	// must spend none.
+	failingRemote := func() client.Client {
+		return interceptor.NewClient(
+			fake.NewClientBuilder().WithScheme(remoteScheme()).Build(),
+			interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return errors.New("cluster spends no plane API call on zones")
+				},
+				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+					return errors.New("cluster spends no plane API call on zones")
+				},
+			})
+	}
+
+	It("reports the member's spec.zone with no plane API call", func() {
+		qm := &memberv1alpha1.Member{Spec: memberv1alpha1.MemberSpec{Zone: zoneBName}}
+		pod, anchor := observeZones(ctx, failingRemote(), qm, etcdclusterv1alpha1.FailureDomainCluster)
+		Expect(pod).To(Equal(zoneBName))
+		Expect(anchor).To(BeEmpty())
+
+		pod, anchor = observeZones(ctx, failingRemote(), qm, "") // omitted policy is cluster
+		Expect(pod).To(Equal(zoneBName))
+		Expect(anchor).To(BeEmpty())
+	})
+
+	It("keeps Current[].Zone at Member.spec.zone, so the pass that copies current back into target never wipes it", func() {
+		// Trap 1: under cluster the selector assigns Target[].Zone
+		// opportunistically on zoned planes; if the observation reported
+		// "" instead of Member.spec.zone, pass 1 would empty
+		// Current[].Zone and pass 2 would copy that emptiness back into
+		// target, hiding the member's zone from every later load
+		// calculation.
+		const quorum, planeName = "trap1", "t1-dp1"
+		remote := map[string]client.Client{}
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
+			c, ok := remote[cfg.ClusterName]
+			if !ok {
+				return nil, "", errors.New("no such plane " + cfg.ClusterName)
+			}
+			return c, "https://" + cfg.ClusterName, nil
+		}
+		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+		dp := &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: planeName},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + planeName, RoleARN: testRoleARN},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
+		m := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{Namespace: quorum, Name: memberName(quorum, planeName)},
+			Spec:       memberv1alpha1.MemberSpec{Zone: zoneBName, Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: "node-2b"}},
+		}
+		remote["eqo-"+planeName] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(m).Build()
+
+		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: metav1.NamespaceDefault}}
+		q.Spec.Members = 1
+		var status etcdclusterv1alpha1.EtcdClusterStatus
+		_, _ = r.observeMembers(ctx, q, []memberPlacement{{Quorum: quorum, Member: m.Name, DataPlane: planeName}},
+			etcdclusterv1alpha1.FailureDomainCluster, &status, map[string]string{})
+		Expect(status.Placement.Current).To(HaveLen(1))
+		Expect(status.Placement.Current[0].Zone).To(Equal(zoneBName), "Current[].Zone is Member.spec.zone under cluster")
+
+		By("pass 2: the settled quorum's target keeps the zone (zero churn)")
+		q.Status.Placement.Current = status.Placement.Current
+		q.Status.Placement.Target = append([]etcdclusterv1alpha1.PlacementMember{}, status.Placement.Current...)
+		target, note, err := selectTarget(q, []etcdclusterv1alpha1.Dataplane{dpWith(planeName, metav1.ConditionTrue, false)}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(note).To(BeEmpty())
+		Expect(target).To(Equal(q.Status.Placement.Current), "the zone survives the copy back into target")
 	})
 })

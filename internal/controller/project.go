@@ -37,6 +37,45 @@ import (
 // cert-manager renewals re-propagate on the next reconcile (ADR-0015).
 const sourceHashAnnotation = "etcd-multicluster.managed.openshift.io/source-hash"
 
+// clusterID returns the management cluster's kube-system Namespace UID,
+// the identity behind Member.spec.owner (#53, ADR-0048). Startup stamps it
+// when the manager could read it; a reconciler built without one (a
+// direct-reconciler test) resolves it lazily through the uncached reader
+// on first use and caches the result.
+func (r *EtcdClusterReconciler) clusterID(ctx context.Context) string {
+	r.clusterIDMu.Lock()
+	defer r.clusterIDMu.Unlock()
+	if r.ClusterID != "" {
+		return r.ClusterID
+	}
+	var ns corev1.Namespace
+	if err := r.freshReader().Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns); err == nil && ns.UID != "" {
+		r.ClusterID = string(ns.UID)
+	}
+	return r.ClusterID
+}
+
+// ownerOf is the Member.spec.owner provenance of a quorum (#53, ADR-0048,
+// OD-2): the management cluster's kube-system UID together with the
+// EtcdCluster's namespace, name and UID. Native metadata.ownerReferences
+// cannot cross clusters — the plane's garbage collector would treat the
+// remote owner as missing and delete the Member — so the identity travels
+// in the spec instead. A quorum that cannot be fully identified (not
+// persisted, or the cluster ID unresolvable) projects no owner at all: a
+// partial MemberOwner would violate the Member API's completeness rule.
+func (r *EtcdClusterReconciler) ownerOf(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) memberv1alpha1.MemberOwner {
+	cid := r.clusterID(ctx)
+	if cid == "" || q.UID == "" || q.Namespace == "" || q.Name == "" {
+		return memberv1alpha1.MemberOwner{}
+	}
+	return memberv1alpha1.MemberOwner{
+		ClusterID: cid,
+		Namespace: q.Namespace,
+		Name:      q.Name,
+		UID:       string(q.UID),
+	}
+}
+
 // The Member's initialClusterState: founding members bootstrap a new cluster,
 // joining members join an existing one.
 const (
@@ -263,6 +302,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 			InitialClusterToken:  q.Name,
 			InitialClusterState:  clusterState,
 			InitialCluster:       initialCluster,
+			Owner:                r.ownerOf(ctx, q),
 			TLS: memberv1alpha1.MemberTLS{
 				CASecretName:   q.Name + "-ca",
 				CertSecretName: member + "-tls",
@@ -348,6 +388,10 @@ func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial
 	// The zone is part of the member's identity under clusterZone (#8):
 	// zone changes roll out through replacement, never in place.
 	desired.Zone = existing.Zone
+	// The owner is immutable for the member's life (the member webhook
+	// freezes it, #53): a Member born with Owner == MemberOwner{} — before
+	// projection stamped one — never gains one in place.
+	desired.Owner = existing.Owner
 	return desired
 }
 
