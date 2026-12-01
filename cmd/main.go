@@ -32,6 +32,8 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -299,6 +301,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The management cluster's identity for Member.spec.owner (#53,
+	// ADR-0048): the kube-system Namespace UID, read once at startup
+	// through the uncached API reader so --watch-namespace cache scoping
+	// never blocks it.
+	clusterID, err := resolveClusterID(context.Background(), mgr.GetAPIReader())
+	if err != nil {
+		setupLog.Error(err, "Failed to read the kube-system namespace UID")
+		os.Exit(1)
+	}
+	setupLog.Info("Control-plane cluster identity", "clusterID", clusterID)
+
 	if err := (&controller.EtcdClusterReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
@@ -310,6 +323,7 @@ func main() {
 		PlaneLimits:             planeLimits,
 		AWSRegion:               awsRegion,
 		AWSSTSRoleARN:           awsSTSRoleARN,
+		ClusterID:               clusterID,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
@@ -475,4 +489,22 @@ func requireDataplaneSTSSettings(ctx context.Context, reader client.Reader, awsR
 		return nil
 	}
 	return errors.New(strings.Join(problems, "; "))
+}
+
+// resolveClusterID reads the management cluster's identity: the
+// metadata.uid of the kube-system Namespace, the standard Kubernetes
+// cluster-ID convention (KEP-2149) and the Member.spec.owner clusterID
+// (#53, ADR-0048). The reader must be uncached — the manager's API reader
+// — so a --watch-namespace scoped cache never blocks the read. A missing
+// namespace or an empty UID is an error: the operator refuses to project
+// Members it cannot attribute.
+func resolveClusterID(ctx context.Context, reader client.Reader) (string, error) {
+	var ns corev1.Namespace
+	if err := reader.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns); err != nil {
+		return "", fmt.Errorf("reading namespace %s: %w", metav1.NamespaceSystem, err)
+	}
+	if ns.UID == "" {
+		return "", fmt.Errorf("namespace %s carries no UID", metav1.NamespaceSystem)
+	}
+	return string(ns.UID), nil
 }

@@ -1714,6 +1714,27 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(got.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(m.UID)))
 			Expect(got.UID).NotTo(Equal(m.UID))
 		})
+
+		It("stamps the successor with the quorum's owner provenance (#53)", func() {
+			// A legacy member born before spec.owner: the successor is a
+			// fresh creation, so it may carry the owner the predecessor
+			// never had.
+			m := liveMember(1, oldImage, true)
+			Expect(m.Spec.Owner).To(BeZero(), "precondition: the predecessor predates spec.owner")
+			pc := newPlane(1, nil, m)
+
+			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage)).To(Succeed())
+
+			var kubeSystem corev1.Namespace
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &kubeSystem)).To(Succeed())
+			got := memberAt(1)
+			Expect(got.Spec.Owner).To(Equal(memberv1alpha1.MemberOwner{
+				ClusterID: string(kubeSystem.UID),
+				Namespace: q.Namespace,
+				Name:      q.Name,
+				UID:       string(q.UID),
+			}), "the recreated successor carries the same owner a fresh projection would stamp")
+		})
 	})
 
 	Context("classification routing", func() {

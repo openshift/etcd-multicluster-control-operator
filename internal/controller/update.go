@@ -1453,6 +1453,11 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	successor.Spec.Image = targetImage
 	successor.Spec.RetainData = false
 	successor.Spec.InitialCluster = nil
+	// The successor is a fresh creation, not an in-place mutation, so it
+	// may carry the owner even when the predecessor was born before
+	// spec.owner existed (#53): the member webhook's immutability rule
+	// freezes the field only against updates of a live Member.
+	successor.Spec.Owner = r.ownerOf(ctx, q)
 	if err := remote.Create(ctx, successor); err != nil {
 		return fmt.Errorf("creating successor Member %s on %s: %w", member, targetImage, err)
 	}

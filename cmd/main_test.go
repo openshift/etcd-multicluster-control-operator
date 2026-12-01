@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -127,6 +128,56 @@ func TestRequireDataplaneSTSSettings(t *testing.T) {
 			t.Errorf("%s: requireDataplaneSTSSettings() error: %v", name, err)
 		case tc.wantErr != "" && err == nil:
 			t.Errorf("%s: requireDataplaneSTSSettings() succeeded, want an error naming %s", name, tc.wantErr)
+		case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
+			t.Errorf("%s: error = %v, want it to name %s", name, err, tc.wantErr)
+		}
+	}
+}
+
+// TestResolveClusterID covers the management-cluster identity lookup behind
+// Member.spec.owner (#53, ADR-0048): the kube-system Namespace UID, read
+// through an uncached client.Reader — the same kind of reader the manager
+// hands out via GetAPIReader(), so a --watch-namespace scoped cache can
+// never block it.
+func TestResolveClusterID(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	withUID := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: metav1.NamespaceSystem, UID: "kube-system-uid"},
+	}
+	emptyUID := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: metav1.NamespaceSystem},
+	}
+
+	tests := map[string]struct {
+		objects []client.Object
+		want    string
+		wantErr string
+	}{
+		"returns the kube-system namespace UID": {
+			objects: []client.Object{withUID},
+			want:    "kube-system-uid",
+		},
+		"fails when kube-system is missing": {
+			wantErr: "kube-system",
+		},
+		"fails when kube-system has no UID": {
+			objects: []client.Object{emptyUID},
+			wantErr: "kube-system",
+		},
+	}
+	for name, tc := range tests {
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objects...).Build()
+		got, err := resolveClusterID(context.Background(), reader)
+		switch {
+		case tc.wantErr == "" && err != nil:
+			t.Errorf("%s: resolveClusterID() error: %v", name, err)
+		case tc.wantErr == "" && got != tc.want:
+			t.Errorf("%s: resolveClusterID() = %q, want %q", name, got, tc.want)
+		case tc.wantErr != "" && err == nil:
+			t.Errorf("%s: resolveClusterID() = %q, want an error naming %s", name, got, tc.wantErr)
 		case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
 			t.Errorf("%s: error = %v, want it to name %s", name, err, tc.wantErr)
 		}

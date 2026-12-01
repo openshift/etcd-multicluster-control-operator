@@ -13,6 +13,14 @@ rules:
   - patch
 - apiGroups:
   - ""
+  resourceNames:
+  - kube-system
+  resources:
+  - namespaces
+  verbs:
+  - get
+- apiGroups:
+  - ""
   resources:
   - secrets
   verbs:

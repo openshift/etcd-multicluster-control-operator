@@ -116,6 +116,17 @@ type EtcdClusterReconciler struct {
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
 	AWSRegion string
 
+	// ClusterID is the management cluster's identity for Member.spec.owner
+	// (#53, ADR-0048): the kube-system Namespace metadata.uid, resolved
+	// once at startup. Empty when a direct-reconciler test builds the
+	// reconciler without one; clusterID then resolves it lazily through
+	// the uncached reader on first use.
+	ClusterID string
+
+	// clusterIDMu guards ClusterID's lazy resolution across the
+	// reconciler's concurrent workers.
+	clusterIDMu sync.Mutex
+
 	// AWSSTSRoleARN is the operator's --aws-sts-role-arn: the role assumed
 	// for sts-auth Dataplanes that set no per-plane spec.sts.roleARN
 	// override (#18, ADR-0035).
@@ -206,6 +217,7 @@ func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdc
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=namespaces,resourceNames=kube-system,verbs=get
 
 // Reconcile moves the fleet toward the desired quorum, phase-gated:
 // validate → data-plane reachability → PKI → (projection → health →
