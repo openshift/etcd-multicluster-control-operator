@@ -103,6 +103,15 @@ type EtcdClusterReconciler struct {
 	// disables both, leaving the one-restart-per-pass discipline.
 	drift *driftTracker
 
+	// placementMu serialises placement selection across the reconciler's
+	// workers (#53, ADR-0048): one quorum's target is computed from
+	// freshly re-read fleet state and persisted before the next
+	// selection runs, so a burst of concurrent creations spreads across
+	// planes and zones instead of every worker reading the same load.
+	// Held only while a selection actually runs — a settled quorum never
+	// takes it.
+	placementMu sync.Mutex
+
 	// AWSRegion is the operator's --aws-region: the fallback region for
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
 	AWSRegion string

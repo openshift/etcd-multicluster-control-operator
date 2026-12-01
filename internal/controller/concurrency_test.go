@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,6 +77,154 @@ func (s slowNLB) EnsureTargetGroup(ctx context.Context, cfg awsnlb.Config, quoru
 func (s slowNLB) EnsureListener(ctx context.Context, cfg awsnlb.Config, lbARN, quorum string, port int32, tgARN string) (string, error) {
 	time.Sleep(slowNLBDelay)
 	return s.Client.EnsureListener(ctx, cfg, lbARN, quorum, port, tgARN)
+}
+
+// TestConcurrencyPlacement selects the founding slot of twelve fresh
+// 1-member quorums from eight goroutines against ONE reconciler and four
+// zoned planes, the way the manager's workers hand EtcdClusters out with
+// --max-concurrent-reconciles. The placement mutex serialises every
+// selection against freshly re-read fleet state (#53, ADR-0048), so the
+// twelve admissions spread 3/3/3/3 across the planes and 4/4/4 across
+// the zones instead of every worker reading the same empty load and
+// stacking onto dp1. A second concurrent pass is the steady state: it
+// must move nothing. Run under the race detector (make test-race) for
+// the unsynchronised reads and writes themselves.
+func TestConcurrencyPlacement(t *testing.T) {
+	const (
+		quorums = 12
+		workers = 8
+		planes  = 4
+	)
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := etcdclusterv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	zones := []string{zoneAName, zoneBName, zoneCName}
+	objects := make([]client.Object, 0, planes+quorums)
+	for p := range planes {
+		dpZones := make([]etcdclusterv1alpha1.DataplaneZone, 0, len(zones))
+		for i, z := range zones {
+			zero := int32(0)
+			dpZones = append(dpZones, etcdclusterv1alpha1.DataplaneZone{
+				ID: fmt.Sprintf("use2-az%d", i+1), Name: z, Members: &zero,
+			})
+		}
+		zero := int32(0)
+		objects = append(objects, &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("dp%d", p+1)},
+			Status: etcdclusterv1alpha1.DataplaneStatus{
+				Conditions: []metav1.Condition{{
+					Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue, Reason: "ConcReady",
+				}},
+				Members: &zero,
+				Zones:   dpZones,
+			},
+		})
+	}
+	names := make([]string, quorums)
+	for i := range names {
+		names[i] = fmt.Sprintf("conc-pl-%02d", i)
+		objects = append(objects, &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: names[i], Namespace: fixtureNamespace},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
+				Members:          1,
+				Image:            fixtureImage,
+				DeliveredVersion: fixtureDeliveredVersion,
+				Endpoint:         etcdclusterv1alpha1.EndpointSpec{Host: "placement-vip.quorum.local"},
+			},
+		})
+	}
+	k8s := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
+		WithStatusSubresource(&etcdclusterv1alpha1.EtcdCluster{}, &etcdclusterv1alpha1.Dataplane{}).Build()
+	r := &EtcdClusterReconciler{
+		Client:    k8s,
+		APIReader: k8s,
+		Scheme:    scheme,
+		Recorder:  record.NewFakeRecorder(10 * quorums),
+	}
+
+	// selectAll drives every quorum's placement selection from the
+	// workers, the way the workqueue would hand them out.
+	selectAll := func() {
+		queue := make(chan string, quorums)
+		for _, n := range names {
+			queue <- n
+		}
+		close(queue)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for name := range queue {
+					var q etcdclusterv1alpha1.EtcdCluster
+					key := client.ObjectKey{Namespace: fixtureNamespace, Name: name}
+					if err := k8s.Get(context.Background(), key, &q); err != nil {
+						t.Errorf("%s: %v", name, err)
+						continue
+					}
+					if _, _, err := r.selectPlacement(context.Background(), &q); err != nil {
+						t.Errorf("%s: %v", name, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	// slots reads every quorum's persisted target and asserts the spread:
+	// 3 members per plane, 4 per zone, one per (plane, zone) cell.
+	slots := func(when string) map[string]string {
+		t.Helper()
+		perPlane, perZone, cells := map[string]int{}, map[string]int{}, map[string]bool{}
+		byQuorum := map[string]string{}
+		for _, n := range names {
+			var live etcdclusterv1alpha1.EtcdCluster
+			key := client.ObjectKey{Namespace: fixtureNamespace, Name: n}
+			if err := k8s.Get(context.Background(), key, &live); err != nil {
+				t.Fatal(err)
+			}
+			if len(live.Status.Placement.Target) != 1 {
+				t.Fatalf("%s: %s has %d target entries, want exactly 1", when, n, len(live.Status.Placement.Target))
+			}
+			pm := live.Status.Placement.Target[0]
+			if !strings.HasPrefix(pm.Member, n+"-"+pm.Name+"-") {
+				t.Fatalf("%s: %s minted member %q", when, n, pm.Member)
+			}
+			perPlane[pm.Name]++
+			perZone[pm.Zone]++
+			cells[pm.Name+"/"+pm.Zone] = true
+			byQuorum[n] = pm.Name + "/" + pm.Zone
+		}
+		for p := range planes {
+			if got := perPlane[fmt.Sprintf("dp%d", p+1)]; got != quorums/planes {
+				t.Fatalf("%s: plane dp%d holds %d members, want %d", when, p+1, got, quorums/planes)
+			}
+		}
+		for _, z := range zones {
+			if got := perZone[z]; got != quorums/len(zones) {
+				t.Fatalf("%s: zone %s holds %d members, want %d", when, z, got, quorums/len(zones))
+			}
+		}
+		if len(cells) != quorums {
+			t.Fatalf("%s: %d distinct (plane, zone) cells, want %d", when, len(cells), quorums)
+		}
+		return byQuorum
+	}
+
+	selectAll()
+	first := slots("first pass")
+
+	// A second concurrent pass is the steady state: it must move nothing.
+	selectAll()
+	second := slots("second pass")
+	for n, slot := range first {
+		if second[n] != slot {
+			t.Errorf("%s moved from %s to %s on a steady pass", n, slot, second[n])
+		}
+	}
 }
 
 // TestConcurrencyAWSNLBPool reconciles twelve aws-nlb quorums from six

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -25,13 +26,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 )
 
-// The placement selector (#42, ND3'/ND8/ND9/ND10). Placement is the
-// control operator's decision, reported in status.placement.target and
-// never written into the spec. The selector's contract:
+// The placement selector (#42, ND3'/ND8/ND9/ND10; load awareness #53,
+// ADR-0048). Placement is the control operator's decision, reported in
+// status.placement.target and never written into the spec. The
+// selector's contract:
 //
 //   - Stability is absolute. A settled quorum's target equals its
 //     current, and a version update never changes placement (the
@@ -41,12 +44,12 @@ import (
 //     one plane is admitted per pass. A plane is never selected merely
 //     because it is free.
 //   - Dataplanes are shared hosting (ND10): a plane carries members of
-//     many quorums. The selector never reads another EtcdCluster, never
-//     excludes a plane because another quorum uses it, and imposes no
-//     per-plane member cap — density is the plane's scheduling problem.
-//     Its only per-quorum constraints: distinct planes, distinct zones
-//     under clusterZone, the plane Ready and not deleting, and never the
-//     plane being retired.
+//     many quorums. Other quorums' placements are read only as load —
+//     never as exclusion — and no per-plane member cap is imposed:
+//     density is the plane's scheduling problem. Its only per-quorum
+//     constraints: distinct planes, distinct zones under clusterZone,
+//     the plane Ready and not deleting, and never the plane being
+//     retired.
 //   - A gapped plane that cannot be replaced stays in target: its member
 //     keeps serving until a replacement exists. A healthy quorum is
 //     never shrunk on a guess (ND9 — the refusal is about planes, and
@@ -109,99 +112,452 @@ func memberNameFor(quorum, plane string, existing []string) (string, error) {
 		plane, quorum, base, memberSuffixA, base, memberSuffixB)
 }
 
-// placementChoice is pickReplacement's verdict: the admitted plane and
-// its zone, or why none was.
+// placementChoice is the selector's verdict for one admission: the
+// admitted (plane, zone) slot and its minted member name, or why none
+// was.
 type placementChoice struct {
 	// name is the admitted plane; empty when none qualifies.
 	name string
-	// zone is the zone chosen for the member under clusterZone; empty
-	// under cluster.
+	// zone is the zone chosen for the member: always set under
+	// clusterZone, and under cluster set opportunistically whenever the
+	// admitted plane reports zones (#53, ADR-0048) — empty only on a
+	// plane that reports none.
 	zone string
+	// member is the minted name of the admitted member (<quorum>-<plane>
+	// with the ND11 suffix); empty when no plane was admitted.
+	member string
 	// reason distinguishes the empty outcomes: reasonNoSpare (no ready
 	// plane exists at all) and reasonNoZoneCompatibleSpare (ready planes
 	// exist but none can host the member in a free zone).
 	reason string
-	// detail explains a zone-blocked outcome: the zones the quorum's
-	// surviving members hold and what each rejected plane offers.
+	// detail explains a blocked outcome: the zones the quorum's surviving
+	// members hold and what each rejected plane offers.
 	detail string
 }
 
-// pickReplacement chooses the Dataplane to admit for a quorum leaving
-// `retiring` ("" on growth): ready, not itself being deleted, and not
-// already hosting a member of the quorum — the union of the planes in
-// status.placement.current and target, so an in-flight admission is
-// never duplicated. Ties break on name so the choice is deterministic.
-// Other quorums' placements are deliberately not read (ND10): a plane
-// hosting another quorum's members is a candidate like any other.
-//
-// Under failureDomain clusterZone the plane must also be able to place
-// the member in a zone no surviving member holds (#8, ADR-0036, strict).
-// The retiring member's own zone counts as free — it leaves when the
-// replacement is done. A plane without reconciled zones is not admitted,
-// and neither is any plane while a surviving member's zone is unobserved:
-// the policy cannot be verified, and blocking is safe, guessing is not.
-func pickReplacement(dps []etcdclusterv1alpha1.Dataplane, q *etcdclusterv1alpha1.EtcdCluster, retiring string) placementChoice {
-	held := placementPlanes(q)
-	var ready []*etcdclusterv1alpha1.Dataplane
-	for i := range dps {
-		d := &dps[i]
-		if d.Name == retiring || held[d.Name] || !d.DeletionTimestamp.IsZero() || !dataplaneReady(d) {
+// planeZoneKey identifies one (plane, zone) slot.
+type planeZoneKey struct{ plane, zone string }
+
+// fleetLoad is the placement load across the fleet (#53, ADR-0048):
+// members per plane, per (plane, zone) and per zone, combining the
+// periodic counts every Dataplane reports about itself — every hub's
+// members, whoever projected them — with the admissions this hub's
+// quorums have not projected yet, so a burst of creations and a foreign
+// hub's placements are both reflected without double-counting.
+type fleetLoad struct {
+	plane     map[string]int32
+	planeZone map[planeZoneKey]int32
+	zone      map[string]int32
+}
+
+// buildFleetLoad folds the Dataplanes' own counts and this hub's local
+// placements into one load table. excludeKey (the quorum currently
+// selecting) is skipped: its own current and target placements are the
+// selector's held planes and occupied zones, and its admissions enter
+// the load as each candidate is popped, so the quorum never counts
+// itself twice. For every other quorum, a member counts once — by member
+// identity, so a settled member present in both current and target is
+// not double-counted while a same-plane replacement's retiring member
+// and successor (different names) both are, as both Member objects exist
+// on the plane during the overlap.
+func buildFleetLoad(dps []etcdclusterv1alpha1.Dataplane, clusters []etcdclusterv1alpha1.EtcdCluster,
+	excludeKey string) fleetLoad {
+
+	load := fleetLoad{
+		plane:     make(map[string]int32),
+		planeZone: make(map[planeZoneKey]int32),
+		zone:      make(map[string]int32),
+	}
+	allLocal := make(map[string]int32)           // plane -> members this hub places
+	allLocalZone := make(map[planeZoneKey]int32) // (plane, zone) -> members
+	unprojected := make(map[string]int32)        // plane -> admissions not yet projected
+	unprojectedZone := make(map[planeZoneKey]int32)
+	for i := range clusters {
+		q := &clusters[i]
+		if clusterKey(q) == excludeKey {
 			continue
 		}
-		ready = append(ready, d)
+		currentPlanes := make(map[string]bool, len(q.Status.Placement.Current))
+		placed := make(map[string]etcdclusterv1alpha1.PlacementMember, len(q.Status.Placement.Target))
+		for _, pm := range q.Status.Placement.Current {
+			currentPlanes[pm.Name] = true
+			placed[pm.Member] = pm
+		}
+		for _, pm := range q.Status.Placement.Target {
+			placed[pm.Member] = pm // the zone being converged on wins
+			if !currentPlanes[pm.Name] {
+				unprojected[pm.Name]++
+				if pm.Zone != "" {
+					unprojectedZone[planeZoneKey{pm.Name, pm.Zone}]++
+				}
+			}
+		}
+		for _, pm := range placed {
+			allLocal[pm.Name]++
+			if pm.Zone != "" {
+				allLocalZone[planeZoneKey{pm.Name, pm.Zone}]++
+			}
+		}
 	}
-	if len(ready) == 0 {
-		return placementChoice{reason: reasonNoSpare}
+	for i := range dps {
+		d := &dps[i]
+		if !d.DeletionTimestamp.IsZero() || !dataplaneReady(d) {
+			continue // an unreachable plane keeps no load: it places nothing new
+		}
+		// The plane's own count is the truth every hub agrees on; the
+		// unprojected admissions are what the 30s poll has not seen yet;
+		// the local placements are the floor for a plane whose count is
+		// stale the other way (members already gone from target).
+		load.plane[d.Name] = max(derefInt32(d.Status.Members)+unprojected[d.Name], allLocal[d.Name])
+		for _, z := range d.Status.Zones {
+			pz := max(derefInt32(z.Members)+unprojectedZone[planeZoneKey{d.Name, z.Name}],
+				allLocalZone[planeZoneKey{d.Name, z.Name}])
+			load.planeZone[planeZoneKey{d.Name, z.Name}] = pz
+			load.zone[z.Name] += pz
+		}
 	}
-	slices.SortFunc(ready, func(a, b *etcdclusterv1alpha1.Dataplane) int { return strings.Compare(a.Name, b.Name) })
-	if q.Spec.FailureDomainPolicy() != etcdclusterv1alpha1.FailureDomainClusterZone {
-		return placementChoice{name: ready[0].Name}
-	}
+	return load
+}
 
-	occupied := map[string]bool{}
-	var unobserved []string
+// derefInt32 reads a count that is absent while its plane could not be
+// read; an absent count places nothing.
+func derefInt32(p *int32) int32 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+// slotCandidate is one (plane, zone) slot the placement selector can
+// admit a member into (#53, ADR-0048). The zone is empty on a plane that
+// reports none — unzoned planes stay eligible under the cluster policy,
+// with no plane-zone or fleet-zone load of their own.
+type slotCandidate struct {
+	plane         string
+	zone          string
+	zoneOverlap   int // 1 when the quorum already holds the zone (cluster policy only)
+	planeLoad     int32
+	planeZoneLoad int32 // members the slot's plane hosts in the slot's zone
+	fleetZoneLoad int32 // members the whole fleet hosts in the slot's zone
+}
+
+// candidateOrder compares two candidates best-first: the least zone
+// overlap, then the least plane, (plane, zone) and fleet-wide zone load,
+// then the plane and zone names. The queue is reverse-sorted on it so
+// the best candidate pops from the tail in O(1) (OD-3).
+func candidateOrder(a, b slotCandidate) int {
+	if c := cmp.Compare(a.zoneOverlap, b.zoneOverlap); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.planeLoad, b.planeLoad); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.planeZoneLoad, b.planeZoneLoad); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.fleetZoneLoad, b.fleetZoneLoad); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.plane, b.plane); c != 0 {
+		return c
+	}
+	return strings.Compare(a.zone, b.zone)
+}
+
+// rejectedPlane records why one plane cannot host the quorum's next
+// member: the zones it offered when the policy found none free, or a
+// free-text reason (a member name that cannot be minted on it).
+type rejectedPlane struct {
+	plane  string
+	zones  []string // nil when the plane reports no zones at all
+	reason string   // set for rejections that are not about zones
+}
+
+// placementSelector is the one load-aware candidate evaluator behind
+// every admission (#53, ADR-0048): founding sets, growth, gap
+// replacements and evacuations all pop (plane, zone) slots from the same
+// reverse-sorted queue, ordered by candidateOrder, so new, grown and
+// gap-replaced members spread evenly across Dataplanes and availability
+// zones for 1-member and 3-member quorums alike.
+type placementSelector struct {
+	quorum      *etcdclusterv1alpha1.EtcdCluster
+	dps         []etcdclusterv1alpha1.Dataplane
+	clusterZone bool
+	load        fleetLoad
+	retiring    string
+	held        map[string]bool // planes already hosting a member of the quorum
+	occupied    map[string]bool // zones the quorum's surviving members hold
+	unobserved  []string        // surviving members whose zone is not known
+	anyEligible bool            // some plane passed the availability filter
+	zoneBlocked bool            // some plane was rejected over zones
+	rejected    map[string]rejectedPlane
+}
+
+// newPlacementSelector prepares the evaluation for one quorum leaving
+// `retiring` ("" on founding and growth). The retiring member's own
+// plane and zone count as free — it leaves when the replacement lands.
+func newPlacementSelector(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
+	load fleetLoad, retiring string) *placementSelector {
+
+	s := &placementSelector{
+		quorum:      q,
+		dps:         dps,
+		clusterZone: q.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone,
+		load:        load,
+		retiring:    retiring,
+		held:        placementPlanes(q),
+		occupied:    map[string]bool{},
+		rejected:    map[string]rejectedPlane{},
+	}
+	delete(s.held, retiring)
 	for _, pm := range q.Status.Placement.Current {
 		if pm.Name == retiring {
 			continue // the retiring member's zone counts free
 		}
 		if pm.Zone == "" {
-			unobserved = append(unobserved, pm.Member)
+			s.unobserved = append(s.unobserved, pm.Member)
 			continue
 		}
-		occupied[pm.Zone] = true
+		s.occupied[pm.Zone] = true
 	}
-	if len(unobserved) > 0 {
-		return placementChoice{reason: reasonNoZoneCompatibleSpare,
-			detail: fmt.Sprintf("the zone of surviving member(s) %s has not been observed, so a plane's zone cannot be checked",
-				strings.Join(unobserved, ", "))}
+	return s
+}
+
+// pick admits up to need members, rebuilding and re-sorting the queue
+// after each admission so the next member sees the planes, zones and
+// load the last one took.
+func (s *placementSelector) pick(need int) []placementChoice {
+	chosen := make([]placementChoice, 0, need)
+	for range need {
+		choice, ok := s.pop()
+		if !ok {
+			break
+		}
+		chosen = append(chosen, choice)
 	}
-	var rejected []string
-	for _, d := range ready {
+	return chosen
+}
+
+// blocked reports whether the policy cannot be verified at all: under
+// clusterZone a surviving member whose zone has not been observed turns
+// every zone check into a guess, and blocking is safe, guessing is not.
+func (s *placementSelector) blocked() bool {
+	return s.clusterZone && len(s.unobserved) > 0
+}
+
+// pop builds the candidate queue, reverse-sorts it and pops the best
+// candidate from the tail, folding the admission into the held planes,
+// occupied zones and load the next pop orders by. A plane whose member
+// name cannot be minted is recorded as rejected and the pop continues
+// down the queue.
+func (s *placementSelector) pop() (placementChoice, bool) {
+	queue := s.buildQueue()
+	if s.blocked() {
+		return placementChoice{}, false
+	}
+	slices.SortFunc(queue, func(a, b slotCandidate) int { return candidateOrder(b, a) })
+	for len(queue) > 0 {
+		cand := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		member, err := memberNameFor(s.quorum.Name, cand.plane, memberNamesOn(s.quorum, cand.plane))
+		if err != nil {
+			s.reject(rejectedPlane{plane: cand.plane, reason: err.Error()})
+			continue
+		}
+		s.admit(cand)
+		return placementChoice{name: cand.plane, zone: cand.zone, member: member}, true
+	}
+	return placementChoice{}, false
+}
+
+// buildQueue enumerates every (plane, zone) slot the quorum's next member
+// can take: planes that are Ready, not deleting, not the retiring one
+// and not already hosting a member of the quorum. Under clusterZone a
+// plane without reconciled zones is rejected, and so is every zone a
+// surviving member holds (strict); under cluster a zoneless plane stays
+// eligible and an occupied zone only soft-loses its tie, so a fleet with
+// fewer zones than members still places.
+func (s *placementSelector) buildQueue() []slotCandidate {
+	var queue []slotCandidate
+	for i := range s.dps {
+		d := &s.dps[i]
+		if d.Name == s.retiring || s.held[d.Name] || !d.DeletionTimestamp.IsZero() || !dataplaneReady(d) {
+			continue
+		}
+		s.anyEligible = true
+		if len(d.Status.Zones) == 0 {
+			if s.clusterZone {
+				s.reject(rejectedPlane{plane: d.Name})
+				continue
+			}
+			// An unzoned plane carries no plane-zone or fleet-zone load:
+			// it must not lose to an empty zone of a zoned plane at equal
+			// plane load.
+			queue = append(queue, slotCandidate{plane: d.Name, planeLoad: s.load.plane[d.Name]})
+			continue
+		}
 		offered := zoneNames(d.Status.Zones)
 		for _, z := range offered {
-			if !occupied[z] {
-				return placementChoice{name: d.Name, zone: z}
+			if s.clusterZone && s.occupied[z] {
+				continue // a zone a surviving member holds is never reused
 			}
+			overlap := 0
+			if !s.clusterZone && s.occupied[z] {
+				overlap = 1 // soft: intra-quorum zone overlap is avoided, not refused
+			}
+			queue = append(queue, slotCandidate{
+				plane: d.Name, zone: z, zoneOverlap: overlap,
+				planeLoad:     s.load.plane[d.Name],
+				planeZoneLoad: s.load.planeZone[planeZoneKey{d.Name, z}],
+				fleetZoneLoad: s.load.zone[z],
+			})
 		}
-		if len(offered) == 0 {
-			rejected = append(rejected, d.Name+" (no reconciled zones)")
-		} else {
-			rejected = append(rejected, fmt.Sprintf("%s (%s)", d.Name, strings.Join(offered, ",")))
+		if s.clusterZone && !s.anyZoneFree(offered) {
+			s.reject(rejectedPlane{plane: d.Name, zones: offered})
 		}
 	}
-	return placementChoice{reason: reasonNoZoneCompatibleSpare,
-		detail: fmt.Sprintf("the quorum's other members occupy zones [%s]; rejected planes: %s",
-			strings.Join(sortedKeys(occupied), " "), strings.Join(rejected, ", "))}
+	return queue
+}
+
+// anyZoneFree reports whether the plane offers a zone the quorum does
+// not already hold.
+func (s *placementSelector) anyZoneFree(offered []string) bool {
+	for _, z := range offered {
+		if !s.occupied[z] {
+			return true
+		}
+	}
+	return false
+}
+
+// admit folds one admitted slot into the state the next candidate is
+// ordered by: the plane is held, the zone (when the slot has one) is
+// occupied, and the plane, (plane, zone) and zone loads each take the
+// admission.
+func (s *placementSelector) admit(c slotCandidate) {
+	s.held[c.plane] = true
+	s.load.plane[c.plane]++
+	if c.zone == "" {
+		return
+	}
+	s.occupied[c.zone] = true
+	s.load.planeZone[planeZoneKey{c.plane, c.zone}]++
+	s.load.zone[c.zone]++
+}
+
+func (s *placementSelector) reject(r rejectedPlane) {
+	if r.reason == "" {
+		s.zoneBlocked = true // a zone-shaped rejection: no reconciled zones, or none free
+	}
+	s.rejected[r.plane] = r
+}
+
+// sortedRejections returns the recorded rejections in plane order, so a
+// refusal names deterministically what each plane was rejected for.
+func (s *placementSelector) sortedRejections() []rejectedPlane {
+	out := make([]rejectedPlane, 0, len(s.rejected))
+	for _, r := range s.rejected {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b rejectedPlane) int { return strings.Compare(a.plane, b.plane) })
+	return out
+}
+
+// choiceDetail composes a single admission's refusal: the zones the
+// quorum's surviving members hold and what each rejected plane offered.
+func (s *placementSelector) choiceDetail() string {
+	rejections := s.sortedRejections()
+	if len(rejections) == 0 {
+		return ""
+	}
+	entries := make([]string, 0, len(rejections))
+	for _, r := range rejections {
+		switch {
+		case r.reason != "":
+			entries = append(entries, r.reason)
+		case r.zones == nil:
+			entries = append(entries, fmt.Sprintf("%s (no reconciled zones)", r.plane))
+		default:
+			entries = append(entries, fmt.Sprintf("%s (%s)", r.plane, strings.Join(r.zones, ",")))
+		}
+	}
+	if !s.zoneBlocked {
+		return strings.Join(entries, "; ")
+	}
+	return fmt.Sprintf("the quorum's other members occupy zones [%s]; rejected planes: %s",
+		strings.Join(sortedKeys(s.occupied), " "), strings.Join(entries, ", "))
+}
+
+// foundingReasons composes a founding refusal's per-candidate reasons in
+// the noZoneAvailableError terms the projection path also reports, so a
+// zone-blocked founding reads the same whichever step refused it.
+func (s *placementSelector) foundingReasons() []string {
+	rejections := s.sortedRejections()
+	reasons := make([]string, 0, len(rejections))
+	for _, r := range rejections {
+		if r.reason != "" {
+			reasons = append(reasons, r.reason)
+			continue
+		}
+		reasons = append(reasons, (&noZoneAvailableError{
+			plane: r.plane, offered: r.zones, occupied: sortedKeys(s.occupied),
+		}).Error())
+	}
+	return reasons
+}
+
+// pickReplacement chooses the (plane, zone) slot to admit for one member
+// of a quorum leaving `retiring` ("" on growth): the best candidate of
+// the load-aware queue over Ready, not-deleting planes that are neither
+// the retiring one nor already hosting a member of the quorum — the
+// union of the planes in status.placement.current and target, so an
+// in-flight admission is never duplicated. The queue orders by
+// (zone overlap, plane load, plane-zone load, fleet zone load, plane
+// name, zone name), so a fleet of quorums spreads across planes and
+// zones instead of piling onto the first names (#53, ADR-0048). Other
+// quorums' placements are read only as load (ND10): a plane hosting
+// another quorum's members is a candidate like any other.
+//
+// Under failureDomain clusterZone the plane must also be able to place
+// the member in a zone no surviving member holds (#8, ADR-0036, strict);
+// the retiring member's own zone counts as free. A plane without
+// reconciled zones is not admitted, and neither is any plane while a
+// surviving member's zone is unobserved: the policy cannot be verified,
+// and blocking is safe, guessing is not. Under cluster the admitted
+// plane's zone is assigned opportunistically whenever it reports one.
+func pickReplacement(dps []etcdclusterv1alpha1.Dataplane, clusters []etcdclusterv1alpha1.EtcdCluster,
+	q *etcdclusterv1alpha1.EtcdCluster, retiring string) placementChoice {
+
+	s := newPlacementSelector(q, dps, buildFleetLoad(dps, clusters, clusterKey(q)), retiring)
+	if choices := s.pick(1); len(choices) > 0 {
+		return choices[0]
+	}
+	if !s.anyEligible {
+		return placementChoice{reason: reasonNoSpare}
+	}
+	if s.blocked() {
+		return placementChoice{reason: reasonNoZoneCompatibleSpare,
+			detail: fmt.Sprintf("the zone of surviving member(s) %s has not been observed, so a plane's zone cannot be checked",
+				strings.Join(s.unobserved, ", "))}
+	}
+	reason := reasonNoSpare
+	if s.zoneBlocked {
+		reason = reasonNoZoneCompatibleSpare
+	}
+	return placementChoice{reason: reason, detail: s.choiceDetail()}
 }
 
 // selectTarget computes the quorum's target placement from its observed
-// current placement and the live Dataplane list. Pure, so the selector's
-// decisions are testable without a cluster; selectPlacement publishes
-// what it returns. note describes the change ("" when the target stands).
-// err is a *placementError when the set cannot be completed; the target
-// returned alongside it keeps every unreplaced plane, so a settled
-// quorum keeps serving on it while the refusal is reported.
-func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane) (
+// current placement, the live Dataplane list and this hub's EtcdClusters
+// (the local placements the fleet load is combined with, #53). Pure, so
+// the selector's decisions are testable without a cluster;
+// selectPlacement publishes what it returns. note describes the change
+// ("" when the target stands). err is a *placementError when the set
+// cannot be completed; the target returned alongside it keeps every
+// unreplaced plane, so a settled quorum keeps serving on it while the
+// refusal is reported.
+func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
+	clusters []etcdclusterv1alpha1.EtcdCluster) (
 	[]etcdclusterv1alpha1.PlacementMember, string, error) {
 
 	current := q.Status.Placement.Current
@@ -211,7 +567,7 @@ func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.
 	// A fresh quorum selects its founding set at once: the members must
 	// exist together before the quorum can bootstrap.
 	if len(current) == 0 && len(target) == 0 {
-		return initialTarget(q, dps, want)
+		return selectFounding(q, dps, clusters, want)
 	}
 
 	// Current planes split into the healthy ones — kept as they are, in
@@ -269,14 +625,10 @@ func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.
 			// admission this pass and keep the member where it serves.
 			note = fmt.Sprintf("holding the replacement of %s: %s", retiring, notEvacuable(q))
 		} else {
-			choice := pickReplacement(dps, q, retiring)
+			choice := pickReplacement(dps, clusters, q, retiring)
 			if choice.name != "" {
-				member, err := memberNameFor(q.Name, choice.name, memberNamesOn(q, choice.name))
-				if err != nil {
-					return keepGaps(result, remaining, want), note, &placementError{cluster: q.Name, need: 1, reasons: []string{err.Error()}}
-				}
 				result = append(result, etcdclusterv1alpha1.PlacementMember{
-					Name: choice.name, Member: member, Zone: choice.zone,
+					Name: choice.name, Member: choice.member, Zone: choice.zone,
 				})
 				if retiring != "" {
 					note = fmt.Sprintf("admitted %s to replace %s", choice.name, retiring)
@@ -311,67 +663,70 @@ func keepGaps(result []etcdclusterv1alpha1.PlacementMember, remaining []etcdclus
 	return result
 }
 
-// initialTarget selects the founding set of a fresh quorum: the first
-// `want` eligible planes in name order — Dataplanes are shared hosting,
-// so every quorum landing on the same first planes is the supported
-// posture (ND10) — each minting a fresh member name and, under
-// clusterZone, a distinct zone of its plane (zero-node zones eligible).
-func initialTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
-	want int) ([]etcdclusterv1alpha1.PlacementMember, string, error) {
+// selectFounding selects the founding set of a fresh quorum: `want`
+// members at once — they must exist together before the quorum can
+// bootstrap — popped from the load-aware candidate queue so a fleet of
+// quorums spreads across planes and zones instead of piling onto the
+// first planes in name order (#53, ADR-0048; Dataplanes remain shared
+// hosting, ND10). Under clusterZone every member takes a distinct zone
+// of its plane (zero-node zones eligible); under cluster a zoned plane's
+// zone is assigned opportunistically.
+func selectFounding(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
+	clusters []etcdclusterv1alpha1.EtcdCluster, want int) (
+	[]etcdclusterv1alpha1.PlacementMember, string, error) {
 
-	clusterZone := q.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone
-	candidates := make([]*etcdclusterv1alpha1.Dataplane, 0, len(dps))
-	for i := range dps {
-		d := &dps[i]
-		if d.DeletionTimestamp.IsZero() && dataplaneReady(d) {
-			candidates = append(candidates, d)
-		}
-	}
-	slices.SortFunc(candidates, func(a, b *etcdclusterv1alpha1.Dataplane) int { return strings.Compare(a.Name, b.Name) })
-
-	occupied := map[string]bool{}
-	target := make([]etcdclusterv1alpha1.PlacementMember, 0, want)
-	var reasons []string
-	for _, d := range candidates {
-		if len(target) == want {
-			break
-		}
-		zone := ""
-		if clusterZone {
-			z, err := chooseZone(d.Name, d.Status.Zones, occupied)
-			if err != nil {
-				reasons = append(reasons, err.Error())
-				continue
-			}
-			zone = z
-		}
-		member, err := memberNameFor(q.Name, d.Name, memberNamesOn(q, d.Name))
-		if err != nil {
-			reasons = append(reasons, err.Error())
-			continue
-		}
-		if zone != "" {
-			occupied[zone] = true
-		}
-		target = append(target, etcdclusterv1alpha1.PlacementMember{Name: d.Name, Member: member, Zone: zone})
-	}
-	if len(target) < want {
+	s := newPlacementSelector(q, dps, buildFleetLoad(dps, clusters, clusterKey(q)), "")
+	choices := s.pick(want)
+	if len(choices) < want {
+		reasons := s.foundingReasons()
 		if len(reasons) == 0 {
-			reasons = append(reasons, fmt.Sprintf(
-				"only %d eligible Dataplane(s) exist (ready, not deleting); create more Dataplanes to host the quorum", len(target)))
+			reasons = []string{fmt.Sprintf(
+				"only %d eligible Dataplane(s) exist (ready, not deleting); create more Dataplanes to host the quorum", len(choices))}
 		}
 		return nil, "", &placementError{cluster: q.Name, need: want, reasons: reasons}
 	}
-	names := make([]string, 0, len(target))
-	for _, t := range target {
-		names = append(names, t.Name)
+	target := make([]etcdclusterv1alpha1.PlacementMember, 0, want)
+	names := make([]string, 0, want)
+	for _, c := range choices {
+		target = append(target, etcdclusterv1alpha1.PlacementMember{Name: c.name, Member: c.member, Zone: c.zone})
+		names = append(names, c.name)
 	}
 	return target, fmt.Sprintf("selected the founding planes %s", strings.Join(names, ", ")), nil
+}
+
+// placementSettled reports whether the quorum's placement needs no
+// selection pass at all: it holds spec.members members, the target
+// equals the current, and no current plane is a gap. A settled quorum
+// never runs the selector — no placement mutex, no EtcdCluster list, no
+// status write (stability is absolute).
+func placementSettled(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane) bool {
+	current := q.Status.Placement.Current
+	if len(current) != int(q.Spec.Members) {
+		return false
+	}
+	if !equality.Semantic.DeepEqual(current, q.Status.Placement.Target) {
+		return false
+	}
+	for _, c := range current {
+		if planeGapped(dps, c.Name) {
+			return false
+		}
+	}
+	return true
 }
 
 // selectPlacement computes and publishes the quorum's target placement:
 // the target is written to status.placement.target before anything acts
 // on it, on every pass where it differs from the settled set.
+//
+// A settled quorum returns on the fast path with nothing listed beyond
+// the Dataplanes the gap check needs. A selection that does run —
+// founding, growth, or a gap replacement — holds r.placementMu and
+// re-reads the quorum, the Dataplanes and every EtcdCluster through the
+// uncached reader before selecting (#53, ADR-0048): the load the queue
+// orders by then includes every admission a concurrent selection has
+// already persisted, so a burst of quorums lands spread, not stacked,
+// and the target is on the server before the mutex opens again.
 func (r *EtcdClusterReconciler) selectPlacement(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster) ([]etcdclusterv1alpha1.PlacementMember, string, error) {
 
@@ -379,7 +734,27 @@ func (r *EtcdClusterReconciler) selectPlacement(ctx context.Context,
 	if err := r.List(ctx, &dps); err != nil {
 		return nil, "", fmt.Errorf("listing Dataplanes: %w", err)
 	}
-	target, note, err := selectTarget(q, dps.Items)
+	if placementSettled(q, dps.Items) {
+		return q.Status.Placement.Target, "", nil
+	}
+
+	r.placementMu.Lock()
+	defer r.placementMu.Unlock()
+	var live etcdclusterv1alpha1.EtcdCluster
+	if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+		return nil, "", fmt.Errorf("re-reading EtcdCluster %s: %w", clusterKey(q), err)
+	}
+	*q = live
+	r.bases.remember(q)
+	var freshDps etcdclusterv1alpha1.DataplaneList
+	if err := r.freshReader().List(ctx, &freshDps); err != nil {
+		return nil, "", fmt.Errorf("listing Dataplanes: %w", err)
+	}
+	var clusters etcdclusterv1alpha1.EtcdClusterList
+	if err := r.freshReader().List(ctx, &clusters); err != nil {
+		return nil, "", fmt.Errorf("listing EtcdClusters: %w", err)
+	}
+	target, note, err := selectTarget(q, freshDps.Items, clusters.Items)
 	if err != nil {
 		return target, note, err
 	}
@@ -394,6 +769,26 @@ func (r *EtcdClusterReconciler) selectPlacement(ctx context.Context,
 		r.record(q, "Normal", "PlacementSelected", note)
 	}
 	return target, note, nil
+}
+
+// selectSpare runs one load-aware spare selection for the update phase —
+// a gap replacement or a single-voter quorum's conservative cross-plane
+// replacement — under the placement mutex, on fresh lists, so it uses
+// the exact evaluator selectPlacement admits through (#53, ADR-0048).
+func (r *EtcdClusterReconciler) selectSpare(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, retiring string) (placementChoice, error) {
+
+	r.placementMu.Lock()
+	defer r.placementMu.Unlock()
+	var dps etcdclusterv1alpha1.DataplaneList
+	if err := r.freshReader().List(ctx, &dps); err != nil {
+		return placementChoice{}, fmt.Errorf("listing Dataplanes: %w", err)
+	}
+	var clusters etcdclusterv1alpha1.EtcdClusterList
+	if err := r.freshReader().List(ctx, &clusters); err != nil {
+		return placementChoice{}, fmt.Errorf("listing EtcdClusters: %w", err)
+	}
+	return pickReplacement(dps.Items, clusters.Items, q, retiring), nil
 }
 
 // placementPlanes returns the set of planes hosting a member of the

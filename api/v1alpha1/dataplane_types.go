@@ -216,6 +216,18 @@ type DataplaneZone struct {
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=63
 	Subnets []string `json:"subnets,omitempty"`
+
+	// members is the number of etcd Member objects on this data plane
+	// placed in this zone, across every control operator sharing the
+	// plane (#53, ADR-0048). A Member's zone is taken from its immutable
+	// spec.zone when set, or from the topology.kubernetes.io/zone label
+	// of its scheduled node (status.nodeName) otherwise. Absent while the
+	// plane's API cannot be read (see the Ready condition) and 0 when
+	// reachable with no member in this zone. It must be at least 0.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	Members *int32 `json:"members,omitempty"`
 }
 
 // +kubebuilder:object:root=true

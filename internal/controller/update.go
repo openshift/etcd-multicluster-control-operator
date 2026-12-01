@@ -546,8 +546,12 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 		if planeGapped(dps, p.DataPlane) {
 			// The gap path: the selector admits another Ready plane into
 			// target and the same flow runs there. Refuse — never error —
-			// when no plane qualifies (ND9).
-			choice := pickReplacement(dps, q, p.DataPlane)
+			// when no plane qualifies (ND9). The spare is selected on
+			// fresh fleet state under the placement mutex (#53).
+			choice, err := r.selectSpare(ctx, q, p.DataPlane)
+			if err != nil {
+				return false, err
+			}
 			if choice.name == "" {
 				r.refuseSpareDataplane(ctx, q, p, choice)
 				return false, nil
@@ -570,7 +574,13 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			// Same-plane peers ARE reachable since their certificates
 			// carry their pod IPs (#42, ND12), so this is a placement
 			// choice, not a reachability workaround. Join-first as ever.
-			choice := pickReplacement(dps, q, p.DataPlane)
+			// The successor's plane is the load-aware queue's best slot,
+			// selected on fresh fleet state under the placement mutex
+			// (#53, ADR-0048).
+			choice, err := r.selectSpare(ctx, q, p.DataPlane)
+			if err != nil {
+				return false, err
+			}
 			if choice.name == "" {
 				r.refuseSpareDataplane(ctx, q, p, choice)
 				return false, nil
