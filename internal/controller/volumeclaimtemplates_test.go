@@ -125,7 +125,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 	}
 
 	It("resolves and converts the Dataplane's data template", func() {
-		r, dpName := newDataplane("vct-resolve", dataTemplate("8Gi"))
+		r, dpName := newDataplane("vct-res", dataTemplate("8Gi"))
 
 		got, err := r.memberVolumeClaimTemplates(ctx, dpName)
 		Expect(err).NotTo(HaveOccurred())
@@ -197,7 +197,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 	})
 
 	It("rejects a claim name other than data", func() {
-		r, dpName := newDataplane("vct-unknown",
+		r, dpName := newDataplane("vct-unk",
 			etcdclusterv1alpha1.DataplaneVolumeClaimTemplate{Name: "logs", Spec: claimSpec("8Gi")})
 		q := &etcdclusterv1alpha1.EtcdCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "vct-unknown-quorum", Namespace: metav1.NamespaceDefault},

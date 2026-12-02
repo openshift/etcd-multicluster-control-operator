@@ -532,6 +532,10 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'name must be at most 16 characters: a member is named <quorum>-<name>-a|b
+            and must fit the 63-character DNS-label budget'
+          rule: size(self.metadata.name) <= 16
     served: true
     storage: true
     subresources:
