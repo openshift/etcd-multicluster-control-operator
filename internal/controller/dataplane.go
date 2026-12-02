@@ -748,7 +748,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		if err != nil {
 			return nil, err
 		}
-		current, err := currentMember(ctx, remote, q.Name, e.Member)
+		current, err := currentMember(ctx, remote, r.fleetNamespace(ctx, q), e.Member)
 		if err != nil {
 			return nil, fmt.Errorf("reading Member on %s: %w", e.Name, err)
 		}
@@ -818,7 +818,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 			continue // an unreachable plane's scan is skipped, not fatal
 		}
 		var members memberv1alpha1.MemberList
-		if err := remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
+		if err := remote.List(ctx, &members, client.InNamespace(r.fleetNamespace(ctx, q))); err != nil {
 			continue
 		}
 		for j := range members.Items {
@@ -867,7 +867,7 @@ func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcd
 	case err != nil:
 		return pred
 	}
-	existing, err := currentMember(ctx, remote, q.Name, pred)
+	existing, err := currentMember(ctx, remote, r.fleetNamespace(ctx, q), pred)
 	switch {
 	case err != nil:
 		return pred

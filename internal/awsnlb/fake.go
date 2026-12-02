@@ -130,11 +130,11 @@ func (f *FakeClient) EnsureLoadBalancerAt(_ context.Context, cfg Config, index i
 }
 
 // EnsureTargetGroup implements Client.
-func (f *FakeClient) EnsureTargetGroup(_ context.Context, _ Config, quorum string, _ int32) (string, error) {
+func (f *FakeClient) EnsureTargetGroup(_ context.Context, _ Config, fleetID string, _ int32) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("EnsureTargetGroup/" + quorum)
-	name := TargetGroupName(quorum)
+	f.record("EnsureTargetGroup/" + fleetID)
+	name := TargetGroupName(fleetID)
 	if arn, ok := f.TargetGroups[name]; ok {
 		return arn, nil
 	}
@@ -144,10 +144,10 @@ func (f *FakeClient) EnsureTargetGroup(_ context.Context, _ Config, quorum strin
 }
 
 // EnsureListener implements Client.
-func (f *FakeClient) EnsureListener(_ context.Context, _ Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error) {
+func (f *FakeClient) EnsureListener(_ context.Context, _ Config, lbARN, fleetID string, port int32, targetGroupARN string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record(fmt.Sprintf("EnsureListener/%s/%d", quorum, port))
+	f.record(fmt.Sprintf("EnsureListener/%s/%d", fleetID, port))
 	lb := f.lbByARN(lbARN)
 	if lb == nil {
 		return "", fmt.Errorf("fake: no load balancer %s", lbARN)
@@ -162,10 +162,10 @@ func (f *FakeClient) EnsureListener(_ context.Context, _ Config, lbARN, quorum s
 		return "", fmt.Errorf("fake: TooManyListeners on %s (quota %d)", lb.Name, f.quota())
 	}
 	l := FakeListener{
-		ARN:            fakeARN("listener/net", fmt.Sprintf("%s/%s-%d", lb.Name, quorum, port)),
+		ARN:            fakeARN("listener/net", fmt.Sprintf("%s/%s-%d", lb.Name, fleetID, port)),
 		Port:           port,
 		TargetGroupARN: targetGroupARN,
-		Quorum:         quorum,
+		Quorum:         fleetID,
 	}
 	lb.Listeners[port] = l
 	return l.ARN, nil
@@ -187,11 +187,11 @@ func (f *FakeClient) DeleteListener(_ context.Context, listenerARN string) error
 }
 
 // DeleteTargetGroup implements Client.
-func (f *FakeClient) DeleteTargetGroup(_ context.Context, quorum string) error {
+func (f *FakeClient) DeleteTargetGroup(_ context.Context, fleetID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.record("DeleteTargetGroup/" + quorum)
-	name := TargetGroupName(quorum)
+	f.record("DeleteTargetGroup/" + fleetID)
+	name := TargetGroupName(fleetID)
 	arn, ok := f.TargetGroups[name]
 	if !ok {
 		return nil

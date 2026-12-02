@@ -142,7 +142,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		Expect(r.projectMemberOn(ctx, q, remote, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane},
 			p, nil, clusterStateNew, false, "", templates)).To(Succeed())
 
-		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
+		m := getMember(remote, planeNS(q.Namespace, q.Name), memberName(q.Name, p.DataPlane))
 		Expect(m.Spec.DataDir).To(BeEmpty(), "a PVC member has no host path")
 		Expect(m.Spec.VolumeClaimTemplates).To(HaveLen(1))
 		Expect(m.Spec.VolumeClaimTemplates[0].Name).To(Equal(testDataClaimName))
@@ -159,7 +159,7 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "", bornWith)).To(Succeed())
 		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "", changed)).To(Succeed())
 
-		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
+		m := getMember(remote, planeNS(q.Namespace, q.Name), memberName(q.Name, p.DataPlane))
 		Expect(m.Spec.VolumeClaimTemplates).To(HaveLen(1))
 		Expect(m.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("8Gi"),
 			"storage changes roll out through replacement, never in place")
@@ -174,8 +174,8 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		Expect(r.projectMemberOn(ctx, q, remote, dp, p, nil, clusterStateNew, false, "",
 			[]memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: claimSpec("8Gi")}})).To(Succeed())
 
-		m := getMember(remote, q.Name, memberName(q.Name, p.DataPlane))
-		Expect(m.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(q.Name, m.Name)))
+		m := getMember(remote, planeNS(q.Namespace, q.Name), memberName(q.Name, p.DataPlane))
+		Expect(m.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(planeNS(q.Namespace, q.Name), m.Name)))
 		Expect(m.Spec.VolumeClaimTemplates).To(BeEmpty(), "a live member keeps the backing it was born with")
 	})
 

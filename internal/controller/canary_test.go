@@ -209,9 +209,9 @@ func TestCanaryPodShape(t *testing.T) {
 		t.Error("canaryPodName() collides across images")
 	}
 
-	pod := canaryPod(q, image, name)
-	if pod.Namespace != q.Name || pod.Name != name {
-		t.Errorf("canary pod is %s/%s, want %s/%s", pod.Namespace, pod.Name, q.Name, name)
+	pod := canaryPod(q, fixtureNamespace, image, name)
+	if pod.Namespace != fixtureNamespace || pod.Name != name {
+		t.Errorf("canary pod is %s/%s, want %s/%s", pod.Namespace, pod.Name, fixtureNamespace, name)
 	}
 	if got := pod.Labels[canaryLabel]; got != canaryEtcdVersion {
 		t.Errorf("canary label = %q, want %q", got, canaryEtcdVersion)
@@ -285,7 +285,7 @@ var _ = Describe("etcd-version canary (#44)", func() {
 	// with the given pod-start stamp ("" for a pod that predates it).
 	memberCR := func(i int, image, stamp string) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: canQuorum, Name: member(i)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, canQuorum), Name: member(i)},
 			Spec:       memberv1alpha1.MemberSpec{QuorumName: canQuorum, MemberName: member(i), Image: image},
 			Status: memberv1alpha1.MemberStatus{Image: image, EtcdVersion: stamp,
 				Conditions: []metav1.Condition{{
@@ -326,7 +326,7 @@ var _ = Describe("etcd-version canary (#44)", func() {
 	// canaryPodInState pre-creates the canary pod of one image in a given
 	// state, the way a plane's kubelet would have left it.
 	canaryPodInState := func(image string, mutate func(*corev1.Pod)) *corev1.Pod {
-		pod := canaryPod(q, image, canaryPodName(image))
+		pod := canaryPod(q, planeNS(fixtureNamespace, canQuorum), image, canaryPodName(image))
 		// The fake client stamps no creationTimestamp; the API server
 		// always does, and the controller-enforced deadline reads it.
 		pod.CreationTimestamp = metav1.Now()
@@ -368,7 +368,7 @@ var _ = Describe("etcd-version canary (#44)", func() {
 	}
 	canaries := func(i int) []corev1.Pod {
 		var pods corev1.PodList
-		Expect(remote["eqo-"+plane(i)].List(ctx, &pods, client.InNamespace(canQuorum),
+		Expect(remote["eqo-"+plane(i)].List(ctx, &pods, client.InNamespace(planeNS(fixtureNamespace, canQuorum)),
 			client.MatchingLabels{canaryLabel: canaryEtcdVersion})).To(Succeed())
 		return pods.Items
 	}
@@ -620,7 +620,7 @@ var _ = Describe("etcd-version canary (#44)", func() {
 			for i := 1; i <= 3; i++ {
 				var pod corev1.Pod
 				Expect(remote["eqo-"+plane(i)].Get(ctx, client.ObjectKey{
-					Namespace: canQuorum, Name: canaryPodName(canImageMember)}, &pod)).To(Succeed())
+					Namespace: planeNS(fixtureNamespace, canQuorum), Name: canaryPodName(canImageMember)}, &pod)).To(Succeed())
 				succeededCanary(fixtureVersion)(&pod)
 				Expect(remote["eqo-"+plane(i)].Status().Update(ctx, &pod)).To(Succeed())
 			}

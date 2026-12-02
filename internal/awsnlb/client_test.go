@@ -19,7 +19,10 @@ package awsnlb
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
 )
 
 func TestConfig(t *testing.T) {
@@ -43,24 +46,23 @@ func TestConfig(t *testing.T) {
 	}
 }
 
+// TestTargetGroupName pins the one format ADR-0049 left behind: the fleet
+// identity plus "-tg", never a second hashed form. The identity is bounded at
+// fleet.MaxIDLength, so a maximum-length identity lands exactly on the 32-
+// character ELBv2 cap; anything longer is a caller bug the identity function
+// makes impossible, and the name is not silently truncated.
 func TestTargetGroupName(t *testing.T) {
-	cases := []struct {
-		quorum string
-		want   string
-	}{
-		{"q1", "q1-tg"},
-		{"abcdefghijklmnopqrstuvwxyzab", "abcdefghijklmnopqrstuvwxyzab-tg"}, // 31 chars: fits
-		{"abcdefghijklmnopqrstuvwxyzabcd", "abcdefghijklmnopqrstuvw-df2d142f"},
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaa-e33cdf9c"},
-	}
-	for _, tc := range cases {
-		got := TargetGroupName(tc.quorum)
-		if got != tc.want {
-			t.Errorf("TargetGroupName(%q) = %q, want %q", tc.quorum, got, tc.want)
+	for _, id := range []string{"q1", "orders-1a2b3c4d", strings.Repeat("a", fleet.MaxIDLength)} {
+		got := TargetGroupName(id)
+		if want := id + "-tg"; got != want {
+			t.Errorf("TargetGroupName(%q) = %q, want %q", id, got, want)
 		}
 		if len(got) > 32 {
-			t.Errorf("TargetGroupName(%q) = %q has %d characters, more than 32", tc.quorum, got, len(got))
+			t.Errorf("TargetGroupName(%q) = %q has %d characters, more than 32", id, got, len(got))
 		}
+	}
+	if got := TargetGroupName(strings.Repeat("a", fleet.MaxIDLength)); len(got) != 32 {
+		t.Errorf("a maximum-length identity yields %d characters, want exactly 32", len(got))
 	}
 }
 

@@ -212,7 +212,7 @@ func (r *EtcdClusterReconciler) ensureAWSNLB(ctx context.Context,
 	cfg := *r.AWSNLB
 	p := r.nlbPool()
 
-	slot, ok := p.slot(q.Name)
+	slot, ok := p.slot(r.fleetNamespace(ctx, q))
 	if !ok {
 		var err error
 		if slot, err = r.assignAWSNLBSlot(ctx, cfg, q); err != nil {
@@ -221,7 +221,7 @@ func (r *EtcdClusterReconciler) ensureAWSNLB(ctx context.Context,
 	}
 	health, err := r.NLBClient.TargetHealth(ctx, slot.tgARN)
 	if err != nil {
-		p.forget(q.Name) // any ELB error on the steady path: verify again next pass
+		p.forget(r.fleetNamespace(ctx, q)) // any ELB error on the steady path: verify again next pass
 		return awsnlbState{}, fmt.Errorf("reading target health for %s: %w", q.Name, err)
 	}
 
@@ -232,7 +232,7 @@ func (r *EtcdClusterReconciler) ensureAWSNLB(ctx context.Context,
 	case health.Total == 0:
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = "NoTargets"
-		cond.Message = fmt.Sprintf("target group %s has no registered targets yet", awsnlb.TargetGroupName(q.Name))
+		cond.Message = fmt.Sprintf("target group %s has no registered targets yet", awsnlb.TargetGroupName(r.fleetNamespace(ctx, q)))
 	case health.AllHealthy():
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = "TargetsHealthy"
@@ -271,7 +271,7 @@ func (r *EtcdClusterReconciler) assignAWSNLBSlot(ctx context.Context, cfg awsnlb
 
 	slot, err := r.assignLocked(ctx, cfg, q, p)
 	if err != nil {
-		p.forget(q.Name)
+		p.forget(r.fleetNamespace(ctx, q))
 		if !errors.Is(err, endpointalloc.ErrExhausted) {
 			p.invalidateLocked()
 		}
@@ -287,7 +287,7 @@ func (r *EtcdClusterReconciler) assignLocked(ctx context.Context, cfg awsnlb.Con
 	if _, err := p.refreshLocked(ctx, r.NLBClient, cfg, false); err != nil {
 		return slotState{}, err
 	}
-	index, port, create, err := endpointalloc.Pick(p.snapshot.Hosts(), rng, q.Name, true, r.maxNLBPool())
+	index, port, create, err := endpointalloc.Pick(p.snapshot.Hosts(), rng, r.fleetNamespace(ctx, q), true, r.maxNLBPool())
 	if err != nil {
 		return slotState{}, fmt.Errorf("the aws-nlb pool is full (%d NLBs of at most %d, ports %s each): %w",
 			len(p.snapshot.LBs), r.maxNLBPool(), rng, err)
@@ -315,16 +315,16 @@ func (r *EtcdClusterReconciler) assignLocked(ctx context.Context, cfg awsnlb.Con
 	member := p.snapshot.LB(index)
 	slot := slotState{index: index, port: port, lbName: member.Name, lbDNS: lb.DNSName, verifiedAt: p.now()}
 
-	held, isHeld := heldListener(member, q.Name, port)
-	if cached, ok := p.cached(q.Name); isHeld && ok && cached.index == index && cached.port == port &&
+	held, isHeld := heldListener(member, r.fleetNamespace(ctx, q), port)
+	if cached, ok := p.cached(r.fleetNamespace(ctx, q)); isHeld && ok && cached.index == index && cached.port == port &&
 		cached.tgARN == held.TargetGroupARN && cached.lbDNS == lb.DNSName {
 		// AWS still shows exactly what this process verified: nothing to converge.
 		slot.tgARN = cached.tgARN
-		p.setSlot(q.Name, slot)
+		p.setSlot(r.fleetNamespace(ctx, q), slot)
 		return slot, nil
 	}
 
-	slot.tgARN, err = r.NLBClient.EnsureTargetGroup(ctx, cfg, q.Name, port)
+	slot.tgARN, err = r.NLBClient.EnsureTargetGroup(ctx, cfg, r.fleetNamespace(ctx, q), port)
 	if err != nil {
 		return slotState{}, fmt.Errorf("ensuring target group for %s: %w", q.Name, err)
 	}
@@ -334,14 +334,14 @@ func (r *EtcdClusterReconciler) assignLocked(ctx context.Context, cfg awsnlb.Con
 				awsnlb.ErrListenerConflict, port, member.Name, held.TargetGroupARN, slot.tgARN)
 		}
 	} else {
-		arn, err := r.NLBClient.EnsureListener(ctx, cfg, lb.ARN, q.Name, port, slot.tgARN)
+		arn, err := r.NLBClient.EnsureListener(ctx, cfg, lb.ARN, r.fleetNamespace(ctx, q), port, slot.tgARN)
 		if err != nil {
 			return slotState{}, fmt.Errorf("ensuring listener :%d for %s on %s: %w", port, q.Name, member.Name, err)
 		}
-		p.snapshot.AddListener(index, awsnlb.PoolListener{ARN: arn, Port: port, Quorum: q.Name, TargetGroupARN: slot.tgARN})
+		p.snapshot.AddListener(index, awsnlb.PoolListener{ARN: arn, Port: port, Quorum: r.fleetNamespace(ctx, q), TargetGroupARN: slot.tgARN})
 		awsnlb.ObservePool(p.snapshot)
 	}
-	p.setSlot(q.Name, slot)
+	p.setSlot(r.fleetNamespace(ctx, q), slot)
 	return slot, nil
 }
 
@@ -384,7 +384,7 @@ func (r *EtcdClusterReconciler) deleteQuorumTargetGroupBindings(ctx context.Cont
 		if err != nil {
 			continue
 		}
-		if err := deleteTargetGroupBinding(ctx, remote, q.Name, b.member); err != nil {
+		if err := deleteTargetGroupBinding(ctx, remote, r.fleetNamespace(ctx, q), b.member); err != nil {
 			logf.FromContext(ctx).Error(err, "Failed to delete TargetGroupBinding", "dataPlane", b.plane)
 		}
 	}
@@ -406,7 +406,7 @@ func (r *EtcdClusterReconciler) deleteAWSNLB(ctx context.Context, q *etcdcluster
 	}
 	// The target group goes outside the pool lock: its in-use retry sleeps up
 	// to a minute and must not stall other quorums' assignments.
-	if err := r.NLBClient.DeleteTargetGroup(ctx, q.Name); err != nil {
+	if err := r.NLBClient.DeleteTargetGroup(ctx, r.cleanupNamespace(ctx, q)); err != nil {
 		return fmt.Errorf("deleting the target group of %s: %w", q.Name, err)
 	}
 	return nil
@@ -437,12 +437,12 @@ func (r *EtcdClusterReconciler) releaseLocked(ctx context.Context, cfg awsnlb.Co
 	if err != nil {
 		return err
 	}
-	owned := p.snapshot.ListenersOf(q.Name)
+	owned := p.snapshot.ListenersOf(r.fleetNamespace(ctx, q))
 	if len(owned) == 0 && !refreshed {
 		if _, err := p.refreshLocked(ctx, r.NLBClient, cfg, true); err != nil {
 			return err
 		}
-		owned = p.snapshot.ListenersOf(q.Name)
+		owned = p.snapshot.ListenersOf(r.fleetNamespace(ctx, q))
 	}
 	for _, l := range owned {
 		if err := r.NLBClient.DeleteListener(ctx, l.ARN); err != nil {
@@ -450,7 +450,7 @@ func (r *EtcdClusterReconciler) releaseLocked(ctx context.Context, cfg awsnlb.Co
 		}
 		p.snapshot.RemoveListener(l.ARN)
 	}
-	p.forget(q.Name)
+	p.forget(r.fleetNamespace(ctx, q))
 
 	var empty []int
 	for _, lb := range p.snapshot.LBs {

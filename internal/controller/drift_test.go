@@ -150,7 +150,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 	// the member reports its measured version.
 	staleMember := func(quorum string, i int, ready bool) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: quorum, Name: member(quorum, i), UID: uid(quorum, i)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, quorum), Name: member(quorum, i), UID: uid(quorum, i)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: quorum, MemberName: member(quorum, i), Image: fixtureImage,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)},
@@ -177,7 +177,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 
 	memberPod := func(quorum string, i int) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Namespace: quorum, Name: podName(quorum, i),
+			Namespace: planeNS(fixtureNamespace, quorum), Name: podName(quorum, i),
 			Labels: map[string]string{quorumLabel: quorum},
 		}}
 	}
@@ -245,13 +245,13 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 
 	podsOn := func(quorum string, i int) []corev1.Pod {
 		var pods corev1.PodList
-		Expect(remote[stsName(quorum, i)].List(ctx, &pods, client.InNamespace(quorum))).To(Succeed())
+		Expect(remote[stsName(quorum, i)].List(ctx, &pods, client.InNamespace(planeNS(fixtureNamespace, quorum)))).To(Succeed())
 		return pods.Items
 	}
 
 	memberAt := func(quorum string, i int) *memberv1alpha1.Member {
 		var m memberv1alpha1.Member
-		Expect(remote[stsName(quorum, i)].Get(ctx, client.ObjectKey{Namespace: quorum, Name: member(quorum, i)}, &m)).To(Succeed())
+		Expect(remote[stsName(quorum, i)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, quorum), Name: member(quorum, i)}, &m)).To(Succeed())
 		return &m
 	}
 

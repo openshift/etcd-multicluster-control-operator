@@ -295,7 +295,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		m := &memberv1alpha1.Member{
 			// The annotations map is initialized so specs can mark a
 			// Member with its in-flight record (successor-of).
-			ObjectMeta: metav1.ObjectMeta{Namespace: repQuorum, Name: name, UID: types.UID("uid-" + name),
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, repQuorum), Name: name, UID: types.UID("uid-" + name),
 				Annotations: map[string]string{}},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: repQuorum, MemberName: name, Image: image,
@@ -394,7 +394,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			// pass starts from reports what the members run).
 			v := ""
 			var qm memberv1alpha1.Member
-			if err := remote["eqo-"+pm.Name].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pm.Member}, &qm); err == nil {
+			if err := remote["eqo-"+pm.Name].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: pm.Member}, &qm); err == nil {
 				v = qm.Status.EtcdVersion
 			}
 			if rv, ok := reported[pm.Member]; ok {
@@ -432,7 +432,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 	memberNamesOnPlane := func(i int) []string {
 		var list memberv1alpha1.MemberList
-		Expect(remote["eqo-"+plane(i)].List(ctx, &list, client.InNamespace(repQuorum))).To(Succeed())
+		Expect(remote["eqo-"+plane(i)].List(ctx, &list, client.InNamespace(planeNS(fixtureNamespace, repQuorum)))).To(Succeed())
 		names := make([]string, 0, len(list.Items))
 		for j := range list.Items {
 			names = append(names, list.Items[j].Name)
@@ -467,12 +467,12 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(memberNamesOnPlane(3)).To(ConsistOf(pred(3)), "the leader's plane is touched last")
 
 		var shell memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(1)}, &shell)).To(Succeed())
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(1)}, &shell)).To(Succeed())
 		Expect(shell.Spec.Image).To(Equal(repNewImage))
 		Expect(shell.Spec.InitialClusterState).To(Equal(clusterStateExisting))
 		Expect(shell.Spec.InitialCluster).To(BeEmpty())
 		Expect(shell.Annotations[successorOfAnnotation]).To(Equal(pred(1)))
-		Expect(shell.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(repQuorum, succ(1))),
+		Expect(shell.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(planeNS(fixtureNamespace, repQuorum), succ(1))),
 			"the data dir derives from the NEW member name")
 		Expect(updating().Reason).To(Equal(reasonReplacing))
 
@@ -496,7 +496,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(succ(1)), "the predecessor's Member is deleted so its finalizer cleans the data")
 		Expect(eventLog()).To(ContainSubstring("MemberRetired"))
 		var settled memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(1)}, &settled)).To(Succeed())
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(1)}, &settled)).To(Succeed())
 		Expect(settled.Annotations).NotTo(HaveKey(successorOfAnnotation),
 			"the in-flight record is spent once the replacement completes: a later roll re-creates the name it pointed at")
 		Expect(liveQuorum().Status.AppliedImage).To(Equal(repOldImage), "the roll is not done yet")
@@ -572,7 +572,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "the predecessor stays until the successor is promoted")
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(cross), "the successor lands on another plane")
 		var shell memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: cross}, &shell)).To(Succeed())
+		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: cross}, &shell)).To(Succeed())
 		Expect(shell.Annotations[successorOfAnnotation]).To(Equal(pred(1)))
 		Expect(shell.Spec.Image).To(Equal(repNewImage))
 
@@ -698,7 +698,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 
 		By("the retiree gone, the roll continues around the gap's replacement")
 		Expect(remote["eqo-"+plane(1)].Delete(ctx, &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: repQuorum, Name: pred(1)}})).To(Succeed())
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, repQuorum), Name: pred(1)}})).To(Succeed())
 		_, _, err = runPass(probe(3, predRaft(2, 2), predRaft(3, 3), gapRaft))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(pred(2), succ(2)), "the same flow runs on the next member")
@@ -812,7 +812,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
 		Expect(memberNamesOnPlane(3)).To(ConsistOf(succ(3)), "the predecessor's Member is deleted, never orphaned")
 		var settled memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(3)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: succ(3)}, &settled)).To(Succeed())
+		Expect(remote["eqo-"+plane(3)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(3)}, &settled)).To(Succeed())
 		Expect(settled.Annotations).NotTo(HaveKey(successorOfAnnotation), "the record is cleared on completion")
 		Expect(updating().Reason).To(Equal(reasonReplacing), "the post-flip pass is driven as a replacement")
 		Expect(eventLog()).To(ContainSubstring("MemberRetired"))
@@ -852,7 +852,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(updating().Reason).To(Equal(reasonReplacing), "the measured etcd line still crosses a minor mid-roll")
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(pred(2), succ(2)), "the next member is replaced join-first")
 		var unmoved memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(2)}, &unmoved)).To(Succeed())
+		Expect(remote["eqo-"+plane(2)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: pred(2)}, &unmoved)).To(Succeed())
 		Expect(unmoved.UID).To(Equal(types.UID("uid-"+pred(2))), "never patch-restarted in place across the line")
 		Expect(unmoved.Spec.Image).To(Equal(repOldImage))
 	})
@@ -891,7 +891,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(succ(1), pred(1)), "the successor reuses the freed -a name")
 		var next memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: repQuorum, Name: pred(1)}, &next)).To(Succeed())
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: pred(1)}, &next)).To(Succeed())
 		Expect(next.Annotations[successorOfAnnotation]).To(Equal(succ(1)))
 	})
 

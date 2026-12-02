@@ -80,29 +80,29 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 
 	It("creates the binding once and converges it on change", func() {
 		remote := tgbPlaneClient()
-		Expect(ensureTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
+		Expect(ensureTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
 
-		tgb, err := getTGB(ctx, remote, "quorum-a", "quorum-a-dp1")
+		tgb, err := getTGB(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tgb.Object["spec"]).To(HaveKeyWithValue("targetGroupARN", "tg-arn"))
 
 		// Re-applying the same desired state is a no-op.
-		Expect(ensureTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
+		Expect(ensureTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
 		// A changed ARN (target group recreation) is written through.
-		Expect(ensureTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1", "tg-new", "vpc-123")).To(Succeed())
-		tgb, err = getTGB(ctx, remote, "quorum-a", "quorum-a-dp1")
+		Expect(ensureTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1", "tg-new", "vpc-123")).To(Succeed())
+		tgb, err = getTGB(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tgb.Object["spec"]).To(HaveKeyWithValue("targetGroupARN", "tg-new"))
 	})
 
 	It("deletes the binding on unproject, ignoring its absence", func() {
 		remote := tgbPlaneClient()
-		Expect(ensureTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
+		Expect(ensureTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1", "tg-arn", "vpc-123")).To(Succeed())
 
-		Expect(deleteTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1")).To(Succeed())
-		_, err := getTGB(ctx, remote, "quorum-a", "quorum-a-dp1")
+		Expect(deleteTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")).To(Succeed())
+		_, err := getTGB(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
-		Expect(deleteTargetGroupBinding(ctx, remote, "quorum-a", "quorum-a-dp1")).To(Succeed())
+		Expect(deleteTargetGroupBinding(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")).To(Succeed())
 	})
 
 	It("projects a binding with the Member and skips it for external quorums", func() {
@@ -143,7 +143,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 
 		By("projecting with a known target-group ARN")
 		Expect(r.projectMemberOn(ctx, q, remote, dp, placement, nil, clusterStateNew, false, "tg-arn", nil)).To(Succeed())
-		tgb, err := getTGB(ctx, remote, "quorum-a", "quorum-a-dp1")
+		tgb, err := getTGB(ctx, remote, planeNS(fixtureNamespace, "quorum-a"), "quorum-a-dp1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tgb.Object["spec"]).To(HaveKeyWithValue("targetGroupARN", "tg-arn"))
 		Expect(tgb.Object["spec"]).To(HaveKeyWithValue("vpcID", "vpc-123"))
@@ -174,7 +174,7 @@ var _ = Describe("TargetGroupBinding rendering", func() {
 		}
 		Expect(r.projectMemberOn(ctx, external, remote, dp, memberPlacement{Quorum: "quorum-external", Member: "quorum-external-dp1", DataPlane: fixtureDP1, NodeName: "dp1-node", NodeIP: "10.0.0.2"},
 			nil, clusterStateNew, false, "", nil)).To(Succeed())
-		_, err = getTGB(ctx, remote, "quorum-external", "quorum-external-dp1")
+		_, err = getTGB(ctx, remote, planeNS(fixtureNamespace, "quorum-external"), "quorum-external-dp1")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 })

@@ -211,7 +211,7 @@ func (r *EtcdClusterReconciler) verifyImage(ctx context.Context, q *etcdclusterv
 			return imageVerified, fmt.Errorf("resolving the client of Dataplane %s for the image gate: %w", p.DataPlane, err)
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			return imageVerified, fmt.Errorf("reading Member %s for the image gate: %w", p.Member, err)
 		}
 		mi := memberImage{placement: p, stamp: qm.Status.EtcdVersion, image: qm.Status.Image}
@@ -376,10 +376,10 @@ func (r *EtcdClusterReconciler) measureImage(ctx context.Context, q *etcdcluster
 				"Resolving the client of Dataplane %s for the canary of %s: %v", p.DataPlane, image, err)}
 		}
 		var pod corev1.Pod
-		err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: name}, &pod)
+		err = remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: name}, &pod)
 		switch {
 		case apierrors.IsNotFound(err):
-			if err := remote.Create(ctx, canaryPod(q, image, name)); err != nil && !apierrors.IsAlreadyExists(err) {
+			if err := remote.Create(ctx, canaryPod(q, r.fleetNamespace(ctx, q), image, name)); err != nil && !apierrors.IsAlreadyExists(err) {
 				return canaryMeasurement{canaryFailed, "", reasonCanaryFailed, fmt.Sprintf(
 					"Creating the canary pod for %s on Dataplane %s: %v", image, p.DataPlane, err)}
 			}
@@ -411,7 +411,7 @@ func (r *EtcdClusterReconciler) measureImage(ctx context.Context, q *etcdcluster
 			// starts fresh.
 			for _, done := range settledPlacements(placements) {
 				if remote, err := r.dataplaneClient(ctx, done.DataPlane); err == nil {
-					pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: q.Name, Name: name}}
+					pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: r.fleetNamespace(ctx, q), Name: name}}
 					if err := remote.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 						logf.FromContext(ctx).Error(err, "Failed to delete the canary pod", "pod", name, "plane", done.DataPlane)
 					}
@@ -436,7 +436,7 @@ func (r *EtcdClusterReconciler) measureImage(ctx context.Context, q *etcdcluster
 		if err != nil {
 			continue // the pod is one-shot and swept on a later pass
 		}
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: q.Name, Name: name}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: r.fleetNamespace(ctx, q), Name: name}}
 		if err := remote.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 			logf.FromContext(ctx).Error(err, "Failed to delete the canary pod", "pod", name, "plane", p.DataPlane)
 		}
@@ -509,11 +509,11 @@ func canaryPodName(image string) string {
 // sets none), 10m CPU / 32Mi — with a preferred affinity for the nodes
 // already running this quorum's members, which gives node and FIPS
 // parity and pre-pulls the image where a roll will restart anyway.
-func canaryPod(q *etcdclusterv1alpha1.EtcdCluster, image, name string) *corev1.Pod {
+func canaryPod(q *etcdclusterv1alpha1.EtcdCluster, namespace, image, name string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: q.Name,
+			Namespace: namespace,
 			Labels: map[string]string{
 				canaryLabel: canaryEtcdVersion,
 				quorumLabel: q.Name,
@@ -572,7 +572,7 @@ func (r *EtcdClusterReconciler) sweepCanaries(ctx context.Context, q *etcdcluste
 			continue // an unreachable plane's sweep is skipped, not fatal
 		}
 		var pods corev1.PodList
-		if err := remote.List(ctx, &pods, client.InNamespace(q.Name),
+		if err := remote.List(ctx, &pods, client.InNamespace(r.fleetNamespace(ctx, q)),
 			client.MatchingLabels{canaryLabel: canaryEtcdVersion}); err != nil {
 			continue
 		}

@@ -427,7 +427,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 			return false, err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			continue // not readable this pass; the work loop decides whether that is a gap
 		}
 		if !memberAtTarget(&qm, target) {
@@ -471,7 +471,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 			predRemote = pr
 		}
 		var pred memberv1alpha1.Member
-		err = predRemote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: predecessor}, &pred)
+		err = predRemote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: predecessor}, &pred)
 		switch {
 		case apierrors.IsNotFound(err):
 			continue // the predecessor is gone: the successor is settled
@@ -515,7 +515,7 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			return false, err
 		}
 		var qm memberv1alpha1.Member
-		err = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm)
+		err = remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm)
 		switch {
 		case apierrors.IsNotFound(err):
 			continue // retired and cleaned: its replacement is a settled member
@@ -534,7 +534,7 @@ func (r *EtcdClusterReconciler) startNextReplacement(ctx context.Context, q *etc
 			return false, err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue // not projected; the projection phase owns it
 			}
@@ -664,7 +664,7 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 
 	target := q.Spec.Image
 	var qm memberv1alpha1.Member
-	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 		return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
 	}
 
@@ -793,7 +793,7 @@ func (r *EtcdClusterReconciler) createSuccessor(ctx context.Context, q *etcdclus
 		return false, err
 	}
 	var members memberv1alpha1.MemberList
-	if err := remote.List(ctx, &members, client.InNamespace(q.Name)); err != nil {
+	if err := remote.List(ctx, &members, client.InNamespace(r.fleetNamespace(ctx, q))); err != nil {
 		return false, fmt.Errorf("listing Members on %s: %w", plane, err)
 	}
 	names := make([]string, 0, len(members.Items))
@@ -845,7 +845,7 @@ func (r *EtcdClusterReconciler) abortSuccessors(ctx context.Context, q *etcdclus
 			return aborted, err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
@@ -1062,7 +1062,7 @@ func (r *EtcdClusterReconciler) rollInPlaceStep(ctx context.Context, q *etcdclus
 			return false, err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			if apierrors.IsNotFound(err) {
 				r.rolling(ctx, q, why, "waiting for member %s to be projected", p.Member)
 				return false, nil // not projected: the projection phase owns it
@@ -1274,7 +1274,7 @@ func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etc
 			return err
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue // not projected: the projection phase owns it
 			}
@@ -1350,7 +1350,7 @@ func (r *EtcdClusterReconciler) startSuccessor(ctx context.Context, q *etcdclust
 	cli quorumProbe, remote client.Client, p memberPlacement) {
 
 	log := logf.FromContext(ctx)
-	key := client.ObjectKey{Namespace: q.Name, Name: p.Member}
+	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}
 	if !r.awaitPeerPort(ctx, remote, key) {
 		log.V(1).Info("Successor did not publish its peer NodePort in time", "member", p.Member)
 	}
@@ -1399,7 +1399,7 @@ func (r *EtcdClusterReconciler) awaitPeerPort(ctx context.Context, remote client
 func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	remote client.Client, member, targetImage string) error {
 
-	key := client.ObjectKey{Namespace: q.Name, Name: member}
+	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: member}
 	var live memberv1alpha1.Member
 	if err := remote.Get(ctx, key, &live); err != nil {
 		return fmt.Errorf("reading Member %s: %w", member, err)
@@ -1445,7 +1445,7 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	successor := &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        member,
-			Namespace:   q.Name,
+			Namespace:   r.fleetNamespace(ctx, q),
 			Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: string(live.UID)},
 		},
 		Spec: savedSpec,
@@ -1509,7 +1509,7 @@ func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etc
 		return nil // not in the quorum: the membership phase owns its list
 	}
 	var qm memberv1alpha1.Member
-	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &qm); err != nil {
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: member}, &qm); err != nil {
 		return fmt.Errorf("reading Member %s: %w", member, err)
 	}
 	want := voterPeers(ml.Members)
@@ -1614,7 +1614,7 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 	expectedVersion := q.Status.MeasuredImage.EtcdVersion
 
 	var qm memberv1alpha1.Member
-	if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 		return false, fmt.Sprintf("the Member is not readable: %v", err)
 	}
 	cctx, cancel := etcdCallCtx(ctx)

@@ -7,6 +7,16 @@
 // and keeps the linter's repeated-string check meaningful.
 package controller
 
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	. "github.com/onsi/gomega"
+
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
+)
+
 const (
 	// fixtureImage is the pinned origin-etcd digest the fixtures carry. Its
 	// value is irrelevant to reconcile assertions; its presence is not.
@@ -34,7 +44,28 @@ const (
 	fixtureEndpointIP = "10.0.0.5"
 	// fixtureNamespace is the namespace the fixtures live in.
 	fixtureNamespace = "default"
+	// testClusterID is the management-cluster identity plain tests stamp on a
+	// reconciler: they run outside envtest, so no kube-system UID exists to
+	// read, and every fleet-global name is derived from it (#54).
+	testClusterID = "test-cluster"
 )
+
+// managementClusterID is the envtest management cluster's kube-system
+// Namespace UID: the identity input #53 stamps into Member.spec.owner and #54
+// folds into the quorum's fleet-global identity.
+func managementClusterID() string {
+	var ns corev1.Namespace
+	Expect(k8sClient.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns)).To(Succeed())
+	return string(ns.UID)
+}
+
+// planeNS is the namespace a quorum's members and plane-side objects occupy
+// on every data plane: the fleet identity the control operator derives from
+// (management cluster, namespace, name) (#54, ADR-0049). Specs that assert on
+// plane objects use it instead of the bare quorum name.
+func planeNS(namespace, name string) string {
+	return fleet.Identity(managementClusterID(), namespace, name)
+}
 
 // memberName is the UNSUFFIXED member name of a member placed before
 // #42's ND11 naming: <quorum>-<plane>. Production code mints suffixed

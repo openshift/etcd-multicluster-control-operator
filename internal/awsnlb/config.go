@@ -24,9 +24,9 @@ limitations under the License.
 package awsnlb
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
+
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
 )
 
 // Config describes the operator-owned NLB pool. Every field comes from
@@ -63,14 +63,11 @@ func (c Config) Fleet() string {
 	return strings.TrimSuffix(c.LoadBalancerName, "-vip")
 }
 
-// TargetGroupName is the quorum's target-group name, at most 32
-// characters. A sha256 suffix keeps long quorum names valid without
-// collisions — the same rule as harness/aws/nlb.sh's tg_name.
-func TargetGroupName(quorum string) string {
-	name := quorum + "-tg"
-	if len(name) <= 32 {
-		return name
-	}
-	sum := sha256.Sum256([]byte(quorum))
-	return name[:23] + "-" + hex.EncodeToString(sum[:])[:8]
+// TargetGroupName is the quorum's target-group name: its fleet identity plus
+// "-tg", always. The identity is at most fleet.MaxIDLength (29) characters, so
+// the name always fits the 32-character ELBv2 cap and the conditional hashed
+// form ADR-0031 inherited is gone (#54, ADR-0049). No shell re-implements this
+// rule any more: harness helpers find a quorum's group by its listener tag.
+func TargetGroupName(fleetID string) string {
+	return fleet.TargetGroupName(fleetID)
 }

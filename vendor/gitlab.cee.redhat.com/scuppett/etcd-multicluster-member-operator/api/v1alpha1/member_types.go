@@ -32,6 +32,18 @@ import (
 // eviction thresholds. This is the single definition of the default:
 // the control operator (projection and stale-data cleaning), the member
 // operator fallback and the harness kind cleanup all derive from it.
+// The ownership labels the control operator stamps on a quorum's namespace
+// (#54, ADR-0049). The namespace is named by the quorum's fleet identity —
+// (management cluster, management namespace, name) rendered as one bounded
+// label — so the quorum's own name cannot be read off the namespace name.
+// These labels are how the plane knows whose namespace it is holding, and
+// they are the contract the Member webhook checks a projection against.
+const (
+	LabelQuorumNamespace = "etcd-multicluster.managed.openshift.io/quorum-namespace"
+	LabelQuorumName      = "etcd-multicluster.managed.openshift.io/quorum-name"
+	AnnotationQuorumUID  = "etcd-multicluster.managed.openshift.io/quorum-uid"
+)
+
 const DefaultDataRoot = "/var/lib/kubelet/etcd-multicluster"
 
 // DefaultDataDir is the default host path for a member's data:

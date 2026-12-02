@@ -30,6 +30,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -48,8 +49,15 @@ func (r *EtcdClusterReconciler) clusterID(ctx context.Context) string {
 	if r.ClusterID != "" {
 		return r.ClusterID
 	}
+	// A direct-reconciler test may build one with no client at all; there is
+	// nothing to resolve then, and the identity falls back to the caller's
+	// guard (Reconcile refuses the pass) rather than panicking here.
+	reader := r.freshReader()
+	if reader == nil {
+		return ""
+	}
 	var ns corev1.Namespace
-	if err := r.freshReader().Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns); err == nil && ns.UID != "" {
+	if err := reader.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns); err == nil && ns.UID != "" {
 		r.ClusterID = string(ns.UID)
 	}
 	return r.ClusterID
@@ -259,7 +267,11 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	initialCluster []memberv1alpha1.MemberPeer, clusterState string, refreshInitial bool,
 	targetGroupARN string, volumeClaimTemplates []memberv1alpha1.MemberVolumeClaimTemplate) error {
 
-	if err := ensureNamespace(ctx, remote, q.Name, dp.Name); err != nil {
+	// The per-quorum namespace and the objects inside it are named by the
+	// quorum's fleet identity (#54, ADR-0049): the identity is the namespace,
+	// while the Secret names inside it stay readable (they are namespace-local).
+	ns := r.fleetNamespace(ctx, q)
+	if err := ensureNamespace(ctx, remote, q, ns, dp.Name); err != nil {
 		return err
 	}
 
@@ -268,7 +280,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: q.Name + "-ca-tls"}, caSecret); err != nil {
 		return fmt.Errorf("reading CA secret: %w", err)
 	}
-	if err := copySecret(ctx, remote, caSecret, q.Name, q.Name+"-ca", []string{"ca.crt"}); err != nil {
+	if err := copySecret(ctx, remote, caSecret, ns, q.Name+"-ca", []string{"ca.crt"}); err != nil {
 		return fmt.Errorf("copying CA secret to %s: %w", dp.Name, err)
 	}
 	member := placement.Member
@@ -276,7 +288,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: member + "-tls"}, memberSecret); err != nil {
 		return fmt.Errorf("reading member secret %s: %w", member+"-tls", err)
 	}
-	if err := copySecret(ctx, remote, memberSecret, q.Name, member+"-tls",
+	if err := copySecret(ctx, remote, memberSecret, ns, member+"-tls",
 		[]string{"tls.crt", "tls.key"}); err != nil {
 		return fmt.Errorf("copying member secret to %s: %w", dp.Name, err)
 	}
@@ -284,13 +296,16 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 	// A PVC-backed member has no host path: dataDir stays empty and the
 	// member operator mounts the data claim at the in-pod data directory
 	// (design decision B2). Without templates the hostPath default stands.
-	dataDir := memberv1alpha1.DefaultDataDir(q.Name, member)
+	// The default host path is node-global, so it is keyed by the fleet
+	// identity too (#54): two same-named quorums whose pods land on one node
+	// must not share a data directory.
+	dataDir := memberv1alpha1.DefaultDataDir(ns, member)
 	if len(volumeClaimTemplates) > 0 {
 		dataDir = ""
 	}
 
 	desired := &memberv1alpha1.Member{
-		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: q.Name},
+		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: ns},
 		Spec: memberv1alpha1.MemberSpec{
 			QuorumName:           q.Name,
 			MemberName:           member,
@@ -341,7 +356,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 		if r.AWSNLB == nil {
 			return fmt.Errorf("projecting TargetGroupBinding for %s on %s: aws-nlb provider is not configured", member, dp.Name)
 		}
-		if err := ensureTargetGroupBinding(ctx, remote, q.Name, member, targetGroupARN, r.AWSNLB.VPCID); err != nil {
+		if err := ensureTargetGroupBinding(ctx, remote, ns, member, targetGroupARN, r.AWSNLB.VPCID); err != nil {
 			return fmt.Errorf("projecting TargetGroupBinding for %s on %s: %w", member, dp.Name, err)
 		}
 	}
@@ -445,18 +460,27 @@ func keysAsBytes(keys []string) []byte {
 }
 
 // ensureNamespace guarantees the per-quorum namespace on a member
-// cluster (ADR-0009). A namespace still terminating (a just-deleted
-// quorum's cleanup) must finish before content can be projected into
-// its replacement — surface a retryable error instead of racing the
+// cluster (ADR-0009). The namespace is named by the quorum's fleet identity
+// and labelled with its owner (#54, ADR-0049), which is what lets a plane —
+// or a human — attribute the projected residue to a quorum whose EtcdCluster
+// may already be gone. A namespace of that name that another quorum owns, or
+// one nobody labelled, is never adopted: two hubs holding same-named
+// EtcdClusters must stay disjoint. A namespace still terminating (a
+// just-deleted quorum's cleanup) must finish before content can be projected
+// into its replacement — surface a retryable error instead of racing the
 // deletion.
-func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane string) error {
+func ensureNamespace(ctx context.Context, remote client.Client, q *etcdclusterv1alpha1.EtcdCluster, name, dataPlane string) error {
 	var ns corev1.Namespace
 	if err := remote.Get(ctx, client.ObjectKey{Name: name}, &ns); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("reading namespace %s on %s: %w", name, dataPlane, err)
 		}
 		if err := remote.Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Labels:      fleet.Labels(q.Namespace, q.Name),
+				Annotations: map[string]string{fleet.AnnotationQuorumUID: string(q.UID)},
+			},
 		}); err != nil && !apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("creating namespace %s on %s: %w", name, dataPlane, err)
 		}
@@ -465,6 +489,11 @@ func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane 
 	if !ns.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("namespace %s on %s is still terminating", name, dataPlane)
 	}
+	if !fleet.Owns(ns.Labels, q.Namespace, q.Name) {
+		return fmt.Errorf("namespace %s on %s belongs to quorum %s/%s, refusing to adopt it for %s/%s",
+			name, dataPlane, ns.Labels[fleet.LabelQuorumNamespace], ns.Labels[fleet.LabelQuorumName],
+			q.Namespace, q.Name)
+	}
 	return nil
 }
 
@@ -472,6 +501,7 @@ func ensureNamespace(ctx context.Context, remote client.Client, name, dataPlane 
 // projected Members, pods, and copied Secrets) from every data
 // plane the quorum has ever used. Used by the finalizer path.
 func (r *EtcdClusterReconciler) cleanupDataplanes(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) error {
+	ns := r.cleanupNamespace(ctx, q)
 	for _, dp := range allDataplaneRefs(q) {
 		remote, err := r.dataplaneClient(ctx, dp.Name)
 		if err != nil {
@@ -479,9 +509,9 @@ func (r *EtcdClusterReconciler) cleanupDataplanes(ctx context.Context, q *etcdcl
 			// nothing more to do.
 			continue
 		}
-		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
-		if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("deleting namespace %s on %s: %w", q.Name, dp.Name, err)
+		obj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+		if err := remote.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("deleting namespace %s on %s: %w", ns, dp.Name, err)
 		}
 	}
 	return nil
@@ -510,7 +540,7 @@ func (r *EtcdClusterReconciler) cleanupRetiredPlanes(ctx context.Context, q *etc
 			// or the Dataplane / kubeconfig Secret is gone; nothing to do.
 			continue
 		}
-		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: r.cleanupNamespace(ctx, q)}}
 		if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
 			logf.FromContext(ctx).Error(err, "Failed to clean retired plane", "dataPlane", dp.Name)
 		}

@@ -36,6 +36,7 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
 )
 
 // TestConcurrencyOptions pins how --max-concurrent-reconciles reaches the
@@ -279,7 +280,14 @@ func TestConcurrencyAWSNLBPool(t *testing.T) {
 		PortRange:  endpointalloc.PortRange{First: 2379, Last: 2379 + perNLB - 1},
 		MaxNLBPool: 10,
 		Recorder:   record.NewFakeRecorder(10 * quorums),
+		// A plain test has no envtest cluster to read a UID from; every
+		// fleet-global name is derived from this identity, so the fake pool
+		// below looks the same string up (#54, ADR-0049).
+		ClusterID: testClusterID,
 	}
+
+	// fleetID is the identity the operator derives for a quorum in this test.
+	fleetID := func(name string) string { return fleet.Identity(testClusterID, fixtureNamespace, name) }
 
 	// reconcileAll drives every quorum through the endpoint step from the
 	// workers, the way the workqueue would hand them out.
@@ -312,7 +320,7 @@ func TestConcurrencyAWSNLBPool(t *testing.T) {
 		slots := map[string]string{} // "index:port" -> quorum
 		byQuorum := map[string]string{}
 		for _, n := range names {
-			index, l, ok := nlb.ListenerOf(n)
+			index, l, ok := nlb.ListenerOf(fleetID(n))
 			if !ok {
 				t.Fatalf("%s: %s has no listener", when, n)
 			}
