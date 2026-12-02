@@ -55,10 +55,24 @@ import (
 //     never shrunk on a guess (ND9 — the refusal is about planes, and
 //     the finalizer stays held).
 
-// maxMemberNameLength bounds <quorum>-<plane>-<suffix>, which names the
+// MaxMemberNameLength bounds <quorum>-<plane>-<suffix>, which names the
 // member, its Certificate and its projected Member: an etcd member name
 // and a DNS label.
-const maxMemberNameLength = 63
+const MaxMemberNameLength = 63
+
+// MaxPlaneNameLength bounds Dataplane.metadata.name. It is the worst-case
+// plane-name reserve inside MaxMemberNameLength, enforced at admission by
+// the Dataplane CRD's root-level CEL rule so the quorum-name bound is exact.
+const MaxPlaneNameLength = 16
+
+// MaxQuorumNameLength is the admission bound on EtcdCluster.metadata.name:
+// a member name is <quorum>-<plane>-<suffix>, so the quorum name must fit
+// the 63-char DNS-label budget with the worst-case plane name and suffix
+// reserved. Plane names are bounded at MaxPlaneNameLength by the Dataplane
+// CRD's CEL rule, making this bound exact. See ADR-0049.
+func MaxQuorumNameLength() int {
+	return MaxMemberNameLength - 1 - len(memberSuffixA) - MaxPlaneNameLength
+}
 
 // The two member-name suffixes (ND11): a member's name is not its plane —
 // the suffix alternates so a successor can coexist with the member it
@@ -98,9 +112,9 @@ func (e *placementError) Error() string {
 // exist — and the name must fit an etcd member name and a DNS label.
 func memberNameFor(quorum, plane string, existing []string) (string, error) {
 	base := quorum + "-" + plane
-	if len(base)+len(memberSuffixA) > maxMemberNameLength {
+	if len(base)+len(memberSuffixA) > MaxMemberNameLength {
 		return "", fmt.Errorf("member name %s%s would be %d characters; at most %d",
-			base, memberSuffixA, len(base)+len(memberSuffixA), maxMemberNameLength)
+			base, memberSuffixA, len(base)+len(memberSuffixA), MaxMemberNameLength)
 	}
 	for _, suffix := range []string{memberSuffixA, memberSuffixB} {
 		name := base + suffix
