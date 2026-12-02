@@ -1308,12 +1308,12 @@ var _ = Describe("in-place update engine (#42)", func() {
 			untouched(2, 3)
 		})
 
-		It("deletes, awaits the delete and creates the successor inside ONE pass, never across two (plan §3)", func() {
-			// If a pass ended between the delete and the create, the next pass's
-			// projection would recreate the Member as a plain shell without
-			// replaced-from, and the join-wipe would delete the retained WAL.
-			// The plane here keeps the Member visible for one read after its
-			// delete, the way its finalizer holds it.
+		It("deletes, awaits the delete and creates the successor inside ONE pass on the fast path (plan §3)", func() {
+			// A pass that ends between the delete and the create is recovered
+			// by the next one from the quorum's in-place intent (#56,
+			// inplace_intent_test.go); the step itself still finishes inside
+			// one pass whenever it can. The plane here keeps the Member visible
+			// for one read after its delete, the way its finalizer holds it.
 			pc := newPlane(1, settleOnImage(newImage), liveMember(1, oldImage, true))
 			pc.deleteLag = 1
 			newPlane(2, nil, liveMember(2, oldImage, true))
@@ -1693,8 +1693,9 @@ var _ = Describe("in-place update engine (#42)", func() {
 				Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{},
 			}}
 			pc := newPlane(1, nil, m)
+			persistApplied("", "") // the step's intent is persisted on the quorum (#56)
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
 
 			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
 			Expect(pc.retained).To(Equal([]bool{true}))
@@ -1722,8 +1723,9 @@ var _ = Describe("in-place update engine (#42)", func() {
 			m := liveMember(1, oldImage, true)
 			Expect(m.Spec.Owner).To(BeZero(), "precondition: the predecessor predates spec.owner")
 			pc := newPlane(1, nil, m)
+			persistApplied("", "")
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
 
 			var kubeSystem corev1.Namespace
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &kubeSystem)).To(Succeed())
