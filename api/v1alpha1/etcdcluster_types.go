@@ -597,6 +597,7 @@ type KnownMember struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=ec
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 44",message="name must be at most 44 characters: a member is named <name>-<plane>-a|b and must fit the 63-character DNS-label budget (16 characters reserved for dataplane names)"
 // +kubebuilder:printcolumn:name="PKI",type=string,JSONPath=`.status.conditions[?(@.type=='PKIReady')].status`,description="Whether all member and client certificates are issued"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='QuorumHealthy')].status`,description="Whether the etcd quorum is healthy with a leader"
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.appliedImage`,description="Image every member currently runs"

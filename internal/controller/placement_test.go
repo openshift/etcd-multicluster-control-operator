@@ -139,6 +139,20 @@ var _ = Describe("member name minting (ND11)", func() {
 		Expect(err).To(MatchError(ContainSubstring("at most 63")))
 	})
 
+	It("mints exactly the member-name budget at the quorum and plane bounds, and refuses one more on either side", func() {
+		quorum := strings.Repeat("q", MaxQuorumNameLength())
+		plane := strings.Repeat("p", MaxPlaneNameLength)
+
+		name, err := memberNameFor(quorum, plane, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(HaveLen(MaxMemberNameLength))
+
+		_, err = memberNameFor(quorum+"q", plane, nil)
+		Expect(err).To(MatchError(ContainSubstring("at most 63")), "one more quorum character")
+		_, err = memberNameFor(quorum, plane+"p", nil)
+		Expect(err).To(MatchError(ContainSubstring("at most 63")), "one more plane character")
+	})
+
 	It("does not mint against remembered history: a plane that hosted both suffixes stays placeable", func() {
 		// KnownMembers is append-only attribution (ADR-0019): once a plane
 		// has cycled through -a and -b, consulting it would refuse a third

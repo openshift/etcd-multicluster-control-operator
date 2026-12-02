@@ -233,6 +233,7 @@ type DataplaneZone struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=dp
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 16",message="name must be at most 16 characters: a member is named <quorum>-<name>-a|b and must fit the 63-character DNS-label budget"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`,description="Whether the data plane's API answers"
 // +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=`.status.members`,description="etcd members the data plane hosts, from every hub"
 // +kubebuilder:printcolumn:name="Evacuating",type=string,JSONPath=`.status.conditions[?(@.type=='Evacuating')].status`,description="Whether members are being drained off the data plane"
