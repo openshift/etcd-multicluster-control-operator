@@ -35,6 +35,7 @@ import (
 	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
+	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
 )
 
 func testAWSNLBConfig() *awsnlb.Config {
@@ -114,8 +115,14 @@ var _ = Describe("EtcdCluster aws-nlb pool", func() {
 		return qs
 	}
 
+	// quorumNS is the fleet namespace of a quorum this suite created: the
+	// identity of (management cluster, this suite's namespace, quorum) (#54).
+	quorumNS := func(name string) string {
+		return fleet.Identity(managementClusterID(), namespace, name)
+	}
+
 	slotOf := func(fake *awsnlb.FakeClient, name string) string {
-		index, l, ok := fake.ListenerOf(name)
+		index, l, ok := fake.ListenerOf(quorumNS(name))
 		Expect(ok).To(BeTrue(), "%s has no listener", name)
 		return fmt.Sprintf("%d:%d", index, l.Port)
 	}
@@ -140,7 +147,7 @@ var _ = Describe("EtcdCluster aws-nlb pool", func() {
 		reconcileQuorum(newReconciler(fake), q)
 
 		Expect(fake.LBIndexes()).To(Equal([]int{0}))
-		Expect(fake.TargetGroups).To(HaveKey(awsnlb.TargetGroupName("nlb-create")))
+		Expect(fake.TargetGroups).To(HaveKey(awsnlb.TargetGroupName(quorumNS("nlb-create"))))
 		Expect(fake.ListenerPorts(0)).To(Equal([]int32{poolRange.First}))
 
 		l := live("nlb-create")
@@ -159,13 +166,13 @@ var _ = Describe("EtcdCluster aws-nlb pool", func() {
 		r := newReconciler(fake)
 		reconcileQuorum(r, q)
 
-		fake.SetHealth("nlb-health", awsnlb.Health{Total: 1, Healthy: 0})
+		fake.SetHealth(quorumNS("nlb-health"), awsnlb.Health{Total: 1, Healthy: 0})
 		reconcileQuorum(r, q)
 		cond := endpointReady("nlb-health")
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 		Expect(cond.Reason).To(Equal("TargetsUnhealthy"))
 
-		fake.SetHealth("nlb-health", awsnlb.Health{Total: 3, Healthy: 3})
+		fake.SetHealth(quorumNS("nlb-health"), awsnlb.Health{Total: 3, Healthy: 3})
 		reconcileQuorum(r, q)
 		cond = endpointReady("nlb-health")
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
@@ -231,7 +238,7 @@ var _ = Describe("EtcdCluster aws-nlb pool", func() {
 
 		Expect(r.deleteAWSNLB(ctx, qs[0])).To(Succeed())
 		Expect(fake.ListenerPorts(0)).To(Equal([]int32{2380}))
-		Expect(fake.TargetGroups).NotTo(HaveKey(awsnlb.TargetGroupName("nlb-teardown-a")))
+		Expect(fake.TargetGroups).NotTo(HaveKey(awsnlb.TargetGroupName(quorumNS("nlb-teardown-a"))))
 		Expect(fake.LBIndexes()).To(Equal([]int{0}), "the NLB still fronts the second quorum")
 
 		Expect(r.deleteAWSNLB(ctx, qs[1])).To(Succeed())

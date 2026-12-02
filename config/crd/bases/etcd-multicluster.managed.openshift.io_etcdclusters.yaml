@@ -315,6 +315,33 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
+              fleet:
+                description: |-
+                  fleet is the quorum's fleet-global identity (#54, ADR-0049). Every
+                  fleet-global name the operator creates derives from it — the
+                  per-quorum namespace on each data plane (which equals id), the AWS
+                  target-group name ("<id>-tg") and the listener tag value — so two
+                  hubs owning same-named EtcdClusters never share a fleet object.
+                  When omitted, the identity is not resolvable yet and nothing has
+                  been projected.
+                minProperties: 1
+                properties:
+                  id:
+                    description: |-
+                      id is the bounded identity every fleet-global name derives from: the
+                      per-quorum namespace on each data plane, the AWS target-group name
+                      with its "-tg" suffix, and the listener tag value. It is a
+                      DNS-1123 label of at most 29 characters, so the target-group name
+                      stays inside the 32-character ELBv2 cap. It is derived from the
+                      management cluster's kube-system Namespace UID, the EtcdCluster's
+                      namespace and its name, and is stable for the life of the quorum.
+                    maxLength: 29
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: id must be a DNS-1123 label
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+                type: object
               knownDataplanes:
                 description: |-
                   knownDataplanes records every Dataplane this quorum has used.

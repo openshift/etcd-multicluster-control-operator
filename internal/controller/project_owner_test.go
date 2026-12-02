@@ -71,7 +71,7 @@ var _ = Describe("Member.spec.owner projection (#53)", func() {
 		Expect(r.projectMemberOn(ctx, q, remote, etcdclusterv1alpha1.DataplaneReference{Name: planeName},
 			p, nil, clusterStateNew, false, "", nil)).To(Succeed())
 		var m memberv1alpha1.Member
-		Expect(remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: member}, &m)).To(Succeed())
+		Expect(remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: member}, &m)).To(Succeed())
 		return m.Spec
 	}
 

@@ -245,6 +245,19 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return res, err
 	}
 
+	// Fleet identity (#54, ADR-0049): every fleet-global name this pass may
+	// create — the per-quorum namespace on each plane, the AWS target group,
+	// the listener tag value — derives from the quorum's identity. An
+	// unreadable management-cluster identity would attribute those objects to
+	// the wrong hub, so the pass stops before its first write; the identity is
+	// published in status.fleet.id for the harness and for operators.
+	if !r.fleetIdentityResolved(ctx) {
+		r.record(&quorum, "Warning", "FleetIdentityUnknown",
+			"the management cluster's kube-system Namespace UID is unreadable; refusing to create fleet-global objects")
+		return ctrl.Result{}, fmt.Errorf("cannot resolve the management cluster identity for quorum %s/%s: fleet-global names are derived from it (#54, ADR-0049)", quorum.Namespace, quorum.Name)
+	}
+	r.recordFleetIdentity(ctx, &quorum)
+
 	targetGroupARN, proceed, res, err := r.reconcileEndpointTier(ctx, &quorum)
 	if !proceed {
 		return res, err
@@ -576,7 +589,7 @@ func (r *EtcdClusterReconciler) observeMembers(ctx context.Context, q *etcdclust
 		var qm memberv1alpha1.Member
 		readErr := error(nil)
 		if err == nil {
-			readErr = remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: m.Name}, &qm)
+			readErr = remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: m.Name}, &qm)
 		}
 		// settled: a member the quorum converges on — neither retiring nor
 		// an in-flight successor.

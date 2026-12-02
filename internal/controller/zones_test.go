@@ -343,7 +343,7 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 	// existing is a Member already projected on a plane.
 	existing := func(plane, zone, node string) memberv1alpha1.Member {
 		m := memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "zq", Name: memberName("zq", plane)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(metav1.NamespaceDefault, "zq"), Name: memberName("zq", plane)},
 			Spec:       memberv1alpha1.MemberSpec{Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: node}, Zone: zone},
 		}
 		m.Spec.VolumeClaimTemplates = []memberv1alpha1.MemberVolumeClaimTemplate{{Name: testDataClaimName, Spec: &corev1.PersistentVolumeClaimSpec{}}}
@@ -531,14 +531,14 @@ var _ = Describe("zone assignment at member creation (#8)", func() {
 
 		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
 		var m memberv1alpha1.Member
-		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
+		Expect(plane.Get(ctx, client.ObjectKey{Namespace: planeNS(metav1.NamespaceDefault, "zq"), Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
 		Expect(m.Spec.Advertisement).To(BeZero(), "projected as a shell: no advertisement")
 		Expect(m.Spec.InitialCluster).To(BeEmpty())
 
 		p.Zone = zoneCName // a later reconcile would assign differently; the live value wins
 		Expect(r.projectMemberOn(ctx, q, plane, dp, p, nil, clusterStateNew, false, "", nil)).To(Succeed())
-		Expect(plane.Get(ctx, client.ObjectKey{Namespace: "zq", Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
+		Expect(plane.Get(ctx, client.ObjectKey{Namespace: planeNS(metav1.NamespaceDefault, "zq"), Name: memberName("zq", p.DataPlane)}, &m)).To(Succeed())
 		Expect(m.Spec.Zone).To(Equal(zoneBName))
 	})
 })
@@ -599,7 +599,7 @@ var _ = Describe("zone observation under cluster (#53)", func() {
 		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: quorum, Name: memberName(quorum, planeName)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(metav1.NamespaceDefault, quorum), Name: memberName(quorum, planeName)},
 			Spec:       memberv1alpha1.MemberSpec{Zone: zoneBName, Advertisement: memberv1alpha1.MemberAdvertisement{NodeName: "node-2b"}},
 		}
 		remote["eqo-"+planeName] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(m).Build()

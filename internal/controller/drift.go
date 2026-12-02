@@ -216,7 +216,7 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 			return ctrl.Result{}, fmt.Errorf("resolving the client of Dataplane %s for the drift roll: %w", p.DataPlane, err)
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			return ctrl.Result{}, fmt.Errorf("reading Member %s for the drift roll: %w", p.Member, err)
 		}
 		members[p.Member] = &qm
@@ -344,7 +344,7 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 	if qm.Status.PodName == "" {
 		return ctrl.Result{}, fmt.Errorf("member %s reports no pod to restart for the drift roll", choice.Member)
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: q.Name, Name: qm.Status.PodName}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: r.fleetNamespace(ctx, q), Name: qm.Status.PodName}}
 	if err := remote.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("deleting the pod of Member %s for the drift roll: %w", choice.Member, err)
 	}
@@ -372,7 +372,7 @@ func (r *EtcdClusterReconciler) reportHeldDrift(ctx context.Context, q *etcdclus
 			continue
 		}
 		var qm memberv1alpha1.Member
-		if err := remote.Get(ctx, client.ObjectKey{Namespace: q.Name, Name: p.Member}, &qm); err != nil {
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
 			continue
 		}
 		if memberReady(&qm) == metav1.ConditionTrue && podTemplateStale(&qm) {

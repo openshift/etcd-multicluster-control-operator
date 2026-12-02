@@ -319,6 +319,17 @@ type EtcdClusterStatus struct {
 	// +optional
 	Placement PlacementStatus `json:"placement,omitzero"`
 
+	// fleet is the quorum's fleet-global identity (#54, ADR-0049). Every
+	// fleet-global name the operator creates derives from it — the
+	// per-quorum namespace on each data plane (which equals id), the AWS
+	// target-group name ("<id>-tg") and the listener tag value — so two
+	// hubs owning same-named EtcdClusters never share a fleet object.
+	// When omitted, the identity is not resolvable yet and nothing has
+	// been projected.
+	//
+	// +optional
+	Fleet FleetStatus `json:"fleet,omitzero"`
+
 	// knownDataplanes records every Dataplane this quorum has used.
 	// Retired planes leave the placement but still need their projections
 	// cleaned up during member removal, retirement, and finalization; the
@@ -457,6 +468,26 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Zone string `json:"zone,omitempty"`
+}
+
+// FleetStatus reports the quorum's fleet-global identity (#54, ADR-0049).
+// At least one field is set whenever the identity is.
+//
+// +kubebuilder:validation:MinProperties=1
+type FleetStatus struct {
+	// id is the bounded identity every fleet-global name derives from: the
+	// per-quorum namespace on each data plane, the AWS target-group name
+	// with its "-tg" suffix, and the listener tag value. It is a
+	// DNS-1123 label of at most 29 characters, so the target-group name
+	// stays inside the 32-character ELBv2 cap. It is derived from the
+	// management cluster's kube-system Namespace UID, the EtcdCluster's
+	// namespace and its name, and is stable for the life of the quorum.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=29
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",message="id must be a DNS-1123 label"
+	ID string `json:"id,omitempty"`
 }
 
 // PlacementStatus reports the quorum's placement as two sets: where the

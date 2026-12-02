@@ -738,7 +738,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 	liveMember := func(i int, image string, ready bool) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: updQuorum, Name: member(i), UID: uid(i)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, updQuorum), Name: member(i), UID: uid(i)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: updQuorum, MemberName: member(i), Image: image,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: node(i), Address: ip(i)},
@@ -851,7 +851,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 	memberAt := func(i int) *memberv1alpha1.Member {
 		var m memberv1alpha1.Member
-		Expect(remote["eqo-"+plane(i)].Get(ctx, client.ObjectKey{Namespace: updQuorum, Name: member(i)}, &m)).To(Succeed())
+		Expect(remote["eqo-"+plane(i)].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, updQuorum), Name: member(i)}, &m)).To(Succeed())
 		return &m
 	}
 
@@ -1796,13 +1796,13 @@ var _ = Describe("in-place update engine (#42)", func() {
 			By("the first member's successor exists on its own plane, a shell on the target image")
 			var successor memberv1alpha1.Member
 			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
-				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &successor)).To(Succeed())
+				Namespace: planeNS(fixtureNamespace, updQuorum), Name: member(1) + memberSuffixA}, &successor)).To(Succeed())
 			Expect(successor.Spec.Image).To(Equal(newImage))
 			Expect(successor.Spec.InitialClusterState).To(Equal(clusterStateExisting))
 			Expect(successor.Spec.InitialCluster).To(BeEmpty(), "no bootstrap list until the learner joins")
 			Expect(successor.Spec.Advertisement).To(Equal(memberv1alpha1.MemberAdvertisement{}), "a shell until the pod is scheduled")
 			Expect(successor.Annotations[successorOfAnnotation]).To(Equal(member(1)))
-			Expect(successor.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(updQuorum, member(1)+memberSuffixA)),
+			Expect(successor.Spec.DataDir).To(Equal(memberv1alpha1.DefaultDataDir(planeNS(fixtureNamespace, updQuorum), member(1)+memberSuffixA)),
 				"the data dir derives from the NEW member name")
 
 			By("the roll stops at one member: the others are untouched, the predecessor stays")
@@ -1852,7 +1852,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			By("the successor is NOT aborted by an in-place re-classification")
 			var shell memberv1alpha1.Member
 			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
-				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
+				Namespace: planeNS(fixtureNamespace, updQuorum), Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
 			Expect(shell.Annotations[successorOfAnnotation]).To(Equal(member(1)))
 			Expect(st.AppliedImage).To(BeEmpty(), "the applied state advances only when the replacement completes")
 			live := liveQuorum()
@@ -1943,7 +1943,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 		}
 		canaries := func(i int) []corev1.Pod {
 			var pods corev1.PodList
-			Expect(remote["eqo-"+plane(i)].List(ctx, &pods, client.InNamespace(updQuorum),
+			Expect(remote["eqo-"+plane(i)].List(ctx, &pods, client.InNamespace(planeNS(fixtureNamespace, updQuorum)),
 				client.MatchingLabels{canaryLabel: canaryEtcdVersion})).To(Succeed())
 			return pods.Items
 		}
@@ -2109,7 +2109,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 
 			var shell memberv1alpha1.Member
 			Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
-				Namespace: updQuorum, Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
+				Namespace: planeNS(fixtureNamespace, updQuorum), Name: member(1) + memberSuffixA}, &shell)).To(Succeed())
 			Expect(shell.Annotations[successorOfAnnotation]).To(Equal(member(1)),
 				"the replacement record is held, never aborted by a gate refusal")
 			Expect(memberAt(1).UID).To(Equal(uid(1)), "the predecessor is untouched")
@@ -2133,7 +2133,7 @@ var _ = Describe("bootstrap list refresh under member status churn (#44)", func(
 		s := runtime.NewScheme()
 		Expect(memberv1alpha1.AddToScheme(s)).To(Succeed())
 		successor := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: quorum},
+			ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: planeNS(fixtureNamespace, quorum)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: quorum, MemberName: member, Image: fixtureImage,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{Address: "10.0.0.2", NodeName: "node-2"},
@@ -2170,14 +2170,14 @@ var _ = Describe("bootstrap list refresh under member status churn (#44)", func(
 			voter(2, member, "https://10.0.0.2:30001"),
 			voter(3, "refresh-dp3-b", "https://10.0.0.3:31003"),
 		}}
-		r := &EtcdClusterReconciler{Recorder: record.NewFakeRecorder(10)}
+		r := &EtcdClusterReconciler{Recorder: record.NewFakeRecorder(10), ClusterID: managementClusterID()}
 		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: "default"}}
 
 		Expect(r.refreshBootstrapList(ctx, q, probe, remote, memberPlacement{Member: member, DataPlane: "dp2"})).
 			To(Succeed())
 
 		var live memberv1alpha1.Member
-		Expect(base.Get(ctx, client.ObjectKey{Namespace: quorum, Name: member}, &live)).To(Succeed())
+		Expect(base.Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, quorum), Name: member}, &live)).To(Succeed())
 		Expect(live.Spec.InitialCluster).To(Equal([]memberv1alpha1.MemberPeer{
 			{Name: "refresh-dp1-b", PeerURL: "https://10.0.0.1:31001"},
 			{Name: member, PeerURL: "https://10.0.0.2:31885"},

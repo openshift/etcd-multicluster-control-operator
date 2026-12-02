@@ -171,13 +171,16 @@ func newSDKClient(api elbv2API) *sdkClient {
 	}
 }
 
-// tags renders the fleet tags. Every per-quorum object additionally
-// carries etcdcluster=<quorum>, which is how teardown finds a quorum's
-// listeners without trusting spec (ADR-0031).
-func tags(fleet, quorum string) []elbv2types.Tag {
-	out := []elbv2types.Tag{{Key: aws.String("fleet"), Value: aws.String(fleet)}}
-	if quorum != "" {
-		out = append(out, elbv2types.Tag{Key: aws.String("etcdcluster"), Value: aws.String(quorum)})
+// tags renders the fleet tags. Every per-quorum object additionally carries
+// etcdcluster=<fleet identity>, which is how teardown finds a quorum's
+// listeners without trusting spec (ADR-0031). The value is the quorum's
+// fleet-global identity, not its bare name (#54, ADR-0049): two hubs owning
+// same-named EtcdClusters tag disjoint listeners, so neither teardown can find
+// — let alone delete — the other's.
+func tags(fleetName, fleetID string) []elbv2types.Tag {
+	out := []elbv2types.Tag{{Key: aws.String("fleet"), Value: aws.String(fleetName)}}
+	if fleetID != "" {
+		out = append(out, elbv2types.Tag{Key: aws.String("etcdcluster"), Value: aws.String(fleetID)})
 	}
 	return out
 }
@@ -288,8 +291,8 @@ func (c *sdkClient) describeTargetGroup(ctx context.Context, name string) (*elbv
 }
 
 // EnsureTargetGroup implements Client.
-func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum string, port int32) (string, error) {
-	name := TargetGroupName(quorum)
+func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, fleetID string, port int32) (string, error) {
+	name := TargetGroupName(fleetID)
 	existing, err := c.describeTargetGroup(ctx, name)
 	if err != nil {
 		return "", err
@@ -309,7 +312,7 @@ func (c *sdkClient) EnsureTargetGroup(ctx context.Context, cfg Config, quorum st
 			HealthCheckTimeoutSeconds:  aws.Int32(healthCheckTimeoutSeconds),
 			HealthyThresholdCount:      aws.Int32(healthyThresholdCount),
 			UnhealthyThresholdCount:    aws.Int32(unhealthyThresholdCount),
-			Tags:                       tags(cfg.Fleet(), quorum),
+			Tags:                       tags(cfg.Fleet(), fleetID),
 		})
 		if err != nil {
 			return "", fmt.Errorf("creating target group %s: %w", name, err)
@@ -428,7 +431,7 @@ func listenerForwardTarget(l elbv2types.Listener) string {
 }
 
 // EnsureListener implements Client.
-func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error) {
+func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, fleetID string, port int32, targetGroupARN string) (string, error) {
 	out, err := c.api.DescribeListeners(ctx, &elbv2.DescribeListenersInput{
 		LoadBalancerArn: aws.String(lbARN),
 	})
@@ -452,13 +455,13 @@ func (c *sdkClient) EnsureListener(ctx context.Context, cfg Config, lbARN, quoru
 			Type:           elbv2types.ActionTypeEnumForward,
 			TargetGroupArn: aws.String(targetGroupARN),
 		}},
-		Tags: tags(cfg.Fleet(), quorum),
+		Tags: tags(cfg.Fleet(), fleetID),
 	})
 	if err != nil {
-		return "", fmt.Errorf("creating listener :%d for %s: %w", port, quorum, err)
+		return "", fmt.Errorf("creating listener :%d for %s: %w", port, fleetID, err)
 	}
 	if len(created.Listeners) == 0 {
-		return "", fmt.Errorf("creating listener :%d for %s returned no listener", port, quorum)
+		return "", fmt.Errorf("creating listener :%d for %s returned no listener", port, fleetID)
 	}
 	return aws.ToString(created.Listeners[0].ListenerArn), nil
 }
@@ -571,8 +574,8 @@ func (c *sdkClient) DeleteListener(ctx context.Context, listenerARN string) erro
 }
 
 // DeleteTargetGroup implements Client.
-func (c *sdkClient) DeleteTargetGroup(ctx context.Context, quorum string) error {
-	tg, err := c.describeTargetGroup(ctx, TargetGroupName(quorum))
+func (c *sdkClient) DeleteTargetGroup(ctx context.Context, fleetID string) error {
+	tg, err := c.describeTargetGroup(ctx, TargetGroupName(fleetID))
 	if err != nil || tg == nil {
 		return err
 	}
@@ -591,7 +594,7 @@ func (c *sdkClient) DeleteTargetGroup(ctx context.Context, quorum string) error 
 		}
 	}
 	return fmt.Errorf("deleting target group %s for %s after %d attempts: %w",
-		TargetGroupName(quorum), quorum, c.retries, lastErr)
+		TargetGroupName(fleetID), fleetID, c.retries, lastErr)
 }
 
 // describeTags reads the tags of one batch of listeners. A batch naming a

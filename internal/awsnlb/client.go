@@ -80,20 +80,20 @@ type Client interface {
 	// EnsureTargetGroup converges the quorum's TCP/IP target group
 	// (health-check port traffic-port, 5s interval, 2/2 thresholds,
 	// deregistration delay 0, fleet/etcdcluster tags) and returns its ARN.
-	EnsureTargetGroup(ctx context.Context, cfg Config, quorum string, port int32) (string, error)
+	EnsureTargetGroup(ctx context.Context, cfg Config, fleetID string, port int32) (string, error)
 
 	// EnsureListener attaches one TCP listener on the quorum's port to the
 	// target group and returns its ARN, which the pool snapshot records so a
 	// later delete needs no rebuild. A listener already on that port must
 	// forward to the same target group or ErrListenerConflict is returned.
-	EnsureListener(ctx context.Context, cfg Config, lbARN, quorum string, port int32, targetGroupARN string) (string, error)
+	EnsureListener(ctx context.Context, cfg Config, lbARN, fleetID string, port int32, targetGroupARN string) (string, error)
 
 	// DeleteListener deletes one listener; a listener already gone is success.
 	DeleteListener(ctx context.Context, listenerARN string) error
 
 	// DeleteTargetGroup deletes the quorum's target group, retrying while AWS
 	// still reports it in use; an absent group is success.
-	DeleteTargetGroup(ctx context.Context, quorum string) error
+	DeleteTargetGroup(ctx context.Context, fleetID string) error
 
 	// DeleteLoadBalancerIfEmpty deletes pool member <index> only when it has
 	// no listeners (ErrLoadBalancerNotEmpty otherwise), so a teardown cannot

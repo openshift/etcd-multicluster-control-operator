@@ -202,7 +202,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 
 	member := func(pl string) *memberv1alpha1.Member {
 		var m memberv1alpha1.Member
-		Expect(remote["eqo-"+pl].Get(ctx, client.ObjectKey{Namespace: quorum, Name: memberName(quorum, pl)}, &m)).To(Succeed())
+		Expect(remote["eqo-"+pl].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, quorum), Name: memberName(quorum, pl)}, &m)).To(Succeed())
 		return &m
 	}
 	setStatus := func(pl, nodeName, addr string) {
@@ -222,7 +222,7 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 	// liveMember builds an adopted, bootstrapped Member.
 	liveMember := func(pl, nodeName, addr string, pvc bool) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: quorum, Name: memberName(quorum, pl)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, quorum), Name: memberName(quorum, pl)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: quorum, MemberName: memberName(quorum, pl), Image: testMemberImage,
 				Advertisement:       memberv1alpha1.MemberAdvertisement{NodeName: nodeName, Address: addr},

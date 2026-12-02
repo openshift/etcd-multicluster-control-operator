@@ -263,7 +263,7 @@ var _ = Describe("observeMembers version stamps (#44)", func() {
 	// stamp).
 	stampedMember := func(i int, ready bool, stamp string) *memberv1alpha1.Member {
 		m := &memberv1alpha1.Member{
-			ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: member(i)},
+			ObjectMeta: metav1.ObjectMeta{Namespace: planeNS(fixtureNamespace, name), Name: member(i)},
 			Spec: memberv1alpha1.MemberSpec{
 				QuorumName: name, MemberName: member(i), Image: fixtureImage,
 			},
