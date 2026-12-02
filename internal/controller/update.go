@@ -1027,13 +1027,15 @@ func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv
 //
 // When every member is on the target and gated in one pass the roll is done.
 //
-// THE TRAP: replaceMemberForPatch's delete, the wait for the delete to
-// finish and the create of the successor carrying replaced-from all happen
-// inside the one pass. "One member per pass" means one member ACTED ON per
-// pass, never half a replacement per pass: a pass that ended between the
-// delete and the create would leave the next pass's projection to recreate
-// the Member as a plain shell without replaced-from, and the join-wipe would
-// delete the retained WAL as stale.
+// "One member per pass" means one member ACTED ON per pass:
+// replaceMemberForPatch's delete, the wait for the delete to finish and the
+// create of the successor carrying replaced-from normally all happen inside
+// the one pass. That is the fast path, not the safety argument (#56): the
+// step persists its intent on the quorum before its first destructive write,
+// and a pass that ended between the delete and the create is finished by the
+// next pass's recoverInPlaceIntent — before the projection, which would
+// otherwise recreate the Member as a plain shell without replaced-from and
+// let the join-wipe delete the retained WAL as stale.
 //
 // Membership is never mutated and a successor's peer port is not re-adopted
 // here: the next pass's lag repair does that before membership and
@@ -1125,7 +1127,7 @@ func (r *EtcdClusterReconciler) rollInPlaceStep(ctx context.Context, q *etcdclus
 		}
 		r.memberUpdated(q, last)
 		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", m.p.Member, q.Spec.Image))
-		if err := r.replaceMemberForPatch(ctx, q, m.remote, m.p.Member, q.Spec.Image); err != nil {
+		if err := r.replaceMemberForPatch(ctx, q, m.remote, m.p.DataPlane, m.p.Member, q.Spec.Image); err != nil {
 			return false, fmt.Errorf("replacing Member %s: %w", m.p.Member, err)
 		}
 		r.startSuccessor(ctx, q, cli, m.remote, m.p)
@@ -1208,13 +1210,17 @@ func rollInProgress(q *etcdclusterv1alpha1.EtcdCluster) bool {
 //
 // A quorum that cannot be reached — no member has published an endpoint, no
 // client, no member list — skips the hook silently, as reconcileAddresses
-// does: the health gate reports real outages, and a single voter's list is
-// written by projection once it answers. The checks that need no etcd read
-// run first, so a steady quorum never builds a probe.
+// does: the health gate reports real outages. A single voter's in-place
+// successor is the exception: its quorum cannot answer while it is down, so
+// its list is written offline first (refreshLoneVoterOffline). The checks
+// that need no etcd read run first, so a steady quorum never builds a probe.
 func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
 	log := logf.FromContext(ctx)
+	if err := r.refreshLoneVoterOffline(ctx, q, placements); err != nil {
+		return err
+	}
 	watch := rollInProgress(q) && !successorInFlight(placements)
 	needsList := false
 	for _, p := range settledPlacements(placements) {
@@ -1290,6 +1296,60 @@ func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etc
 	return nil
 }
 
+// refreshLoneVoterOffline writes the bootstrap list of a single-voter
+// quorum's in-place successor without asking etcd (#56). The successor's
+// pod waits for its bootstrap flags, and with the lone voter down nothing
+// answers a member list — so the online refresh (refreshBootstrapList) can
+// never run, and a member in state existing is no founder to projection
+// either (projectMembers): without this the quorum would wait forever. A
+// lone voter's live membership is itself, so its list is its own entry at
+// its advertised address and published peer port; the state it carries is
+// kept. Only a replaced-from successor whose list is empty qualifies: a
+// fresh single-member bootstrap is projection's, and a three-member quorum
+// can always be asked.
+func (r *EtcdClusterReconciler) refreshLoneVoterOffline(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) error {
+
+	if q.Spec.Members != 1 || successorInFlight(placements) || len(settledPlacements(placements)) != 1 {
+		return nil
+	}
+	idx := slices.IndexFunc(placements, func(p memberPlacement) bool { return !p.Retiring && p.SuccessorOf == "" })
+	p := &placements[idx]
+	if !p.Exists || p.Bootstrapped || !p.adopted() || p.PeerNodePort == 0 {
+		return nil
+	}
+	remote, err := r.dataplaneClient(ctx, p.DataPlane)
+	if err != nil {
+		return err
+	}
+	var qm memberv1alpha1.Member
+	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil // not projected: the projection phase owns it
+		}
+		return fmt.Errorf("reading Member %s: %w", p.Member, err)
+	}
+	if !replacedFrom(&qm) || len(qm.Spec.InitialCluster) > 0 {
+		return nil
+	}
+	state := qm.Spec.InitialClusterState
+	if state == "" {
+		state = clusterStateNew
+	}
+	base := qm.DeepCopy()
+	qm.Spec.InitialCluster = []memberv1alpha1.MemberPeer{{Name: p.Member, PeerURL: memberPeerURL(*p)}}
+	qm.Spec.InitialClusterState = state
+	if err := remote.Patch(ctx, &qm, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("writing the bootstrap list of single voter %s: %w", p.Member, err)
+	}
+	// The rest of this pass must not take the member for a founder.
+	p.Bootstrapped = true
+	r.record(q, "Normal", "MemberBootstrapRefreshed", fmt.Sprintf(
+		"Member %s's bootstrap list names the live membership (1 member, written offline: a lone voter cannot be listed while it is down)",
+		p.Member))
+	return nil
+}
+
 // checkStep observes the gate of a member the roll has already moved to the
 // target image, once, and rolls the member back when the gate does not hold
 // and its step deadline has passed. ok reports that the gate holds; a
@@ -1328,7 +1388,7 @@ func (r *EtcdClusterReconciler) rollbackStep(ctx context.Context, q *etcdcluster
 	if from == "" {
 		return fmt.Errorf("cannot roll member %s back: no applied image is recorded", member)
 	}
-	if err := r.replaceMemberForPatch(ctx, q, remote, member, from); err != nil {
+	if err := r.replaceMemberForPatch(ctx, q, remote, p.DataPlane, member, from); err != nil {
 		return fmt.Errorf("rolling Member %s back to %s: %w", member, from, err)
 	}
 	r.startSuccessor(ctx, q, cli, remote, p)
@@ -1388,41 +1448,53 @@ func (r *EtcdClusterReconciler) awaitPeerPort(ctx context.Context, remote client
 }
 
 // replaceMemberForPatch replaces one member with a successor of the same
-// identity on targetImage, retaining its data (ND1, ND2): the retention
-// latch is patched on, the member is deleted, and once its finalizer has
-// released — a PVC-backed member's claims stripped of their owner
-// references and annotated, a hostPath member's directory left on its
-// node — the successor is created from the saved spec on the target
-// image and restarts etcd on the retained data. spec.image is never
-// mutated in place: member-side admission freezes it for the member's
-// life, and the plane cannot verify a digest-pinned image.
+// identity on targetImage, retaining its data (ND1, ND2): the step's intent
+// is persisted on the quorum, the retention latch is patched on, the member
+// is deleted, and once its finalizer has released — a PVC-backed member's
+// claims stripped of their owner references and annotated, a hostPath
+// member's directory left on its node — the successor is created from the
+// saved spec on the target image and restarts etcd on the retained data.
+// spec.image is never mutated in place: member-side admission freezes it
+// for the member's life, and the plane cannot verify a digest-pinned image.
+//
+// The intent goes on before anything destructive (#56): a pass that ends
+// anywhere between the latch and the create — an operator restart, a lost
+// API call — leaves the quorum carrying everything the next pass needs to
+// finish the step (recoverInPlaceIntent), so finishing it inside this one
+// call is the fast path, not what keeps the retained data safe. The
+// successor is built by the one constructor the recovery uses too.
 func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	remote client.Client, member, targetImage string) error {
+	remote client.Client, dataPlane, member, targetImage string) error {
 
 	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: member}
 	var live memberv1alpha1.Member
 	if err := remote.Get(ctx, key, &live); err != nil {
 		return fmt.Errorf("reading Member %s: %w", member, err)
 	}
-	savedSpec := *live.Spec.DeepCopy()
+	intent := newInPlaceIntent(dataPlane, &live, targetImage, r.ownerOf(ctx, q))
+	if err := r.setInPlaceIntent(ctx, q, intent); err != nil {
+		return err
+	}
 
 	// ND1: the latch goes on before the deletion, so the finalizer
 	// retains the data the successor must restart on.
-	base := live.DeepCopy()
-	live.Spec.RetainData = true
-	err := remote.Patch(ctx, &live, client.MergeFrom(base))
-	if apierrors.IsConflict(err) {
-		// One retry on conflict: re-read, re-latch.
-		var fresh memberv1alpha1.Member
-		if err := remote.Get(ctx, key, &fresh); err != nil {
-			return fmt.Errorf("re-reading Member %s: %w", member, err)
+	if !live.Spec.RetainData {
+		base := live.DeepCopy()
+		live.Spec.RetainData = true
+		err := remote.Patch(ctx, &live, client.MergeFrom(base))
+		if apierrors.IsConflict(err) {
+			// One retry on conflict: re-read, re-latch.
+			var fresh memberv1alpha1.Member
+			if err := remote.Get(ctx, key, &fresh); err != nil {
+				return fmt.Errorf("re-reading Member %s: %w", member, err)
+			}
+			freshBase := fresh.DeepCopy()
+			fresh.Spec.RetainData = true
+			err = remote.Patch(ctx, &fresh, client.MergeFrom(freshBase))
 		}
-		freshBase := fresh.DeepCopy()
-		fresh.Spec.RetainData = true
-		err = remote.Patch(ctx, &fresh, client.MergeFrom(freshBase))
-	}
-	if err != nil {
-		return fmt.Errorf("latching spec.retainData on Member %s: %w", member, err)
+		if err != nil {
+			return fmt.Errorf("latching spec.retainData on Member %s: %w", member, err)
+		}
 	}
 
 	if err := remote.Delete(ctx, &live); err != nil && !apierrors.IsNotFound(err) {
@@ -1431,38 +1503,24 @@ func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *et
 	if err := awaitMemberGone(ctx, remote, key, member); err != nil {
 		return err
 	}
-
-	// The successor keeps the member's identity — same name, quorum,
-	// advertisement, data dir, zone, claim templates, TLS and ports — and
-	// carries only the new image. The Service is deliberately not
-	// retained: a changed NodePort re-adopts through the existing
-	// ADR-0030/0036 path. The bootstrap list is deliberately NOT retained
-	// either: etcd validates the --initial-cluster member set against the
-	// membership restored from the retained WAL, and a list saved at the
-	// member's own join time names members that later replacements retired
-	// (and its own previous peer port), so the roll refreshes it from the
-	// live membership (refreshBootstrapList) before the gate opens.
-	successor := &memberv1alpha1.Member{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        member,
-			Namespace:   r.fleetNamespace(ctx, q),
-			Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: string(live.UID)},
-		},
-		Spec: savedSpec,
+	if r.afterInPlaceDelete != nil {
+		if err := r.afterInPlaceDelete(ctx, member); err != nil {
+			return err
+		}
 	}
-	successor.Spec.Image = targetImage
-	successor.Spec.RetainData = false
-	successor.Spec.InitialCluster = nil
-	// The successor is a fresh creation, not an in-place mutation, so it
-	// may carry the owner even when the predecessor was born before
-	// spec.owner existed (#53): the member webhook's immutability rule
-	// freezes the field only against updates of a live Member.
-	successor.Spec.Owner = r.ownerOf(ctx, q)
-	if err := remote.Create(ctx, successor); err != nil {
+
+	if err := remote.Create(ctx, successorMemberFromIntent(intent)); err != nil {
 		return fmt.Errorf("creating successor Member %s on %s: %w", member, targetImage, err)
 	}
 	r.record(q, "Normal", "MemberReplacedInPlace", fmt.Sprintf(
 		"Member %s replaced in place on %s, data retained (predecessor UID %s)", member, targetImage, live.UID))
+	// The step is done whether or not the intent clears: a spent intent
+	// names a predecessor UID no Member carries any more, and the next
+	// pass's recovery clears it.
+	if err := r.clearInPlaceIntent(ctx, q); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to clear the spent in-place intent; the next pass clears it",
+			"member", member)
+	}
 	return nil
 }
 

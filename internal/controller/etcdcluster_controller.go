@@ -67,6 +67,9 @@ const (
 
 	requeuePKI    = 5 * time.Second
 	requeueSteady = 30 * time.Second
+	// requeueInPlaceRecovery is the poll while an interrupted in-place
+	// step's predecessor finishes terminating (#56).
+	requeueInPlaceRecovery = 2 * time.Second
 
 	// DefaultMaxConcurrentReconciles is the default of
 	// --max-concurrent-reconciles: EtcdClusters reconciled at once (#36).
@@ -193,6 +196,11 @@ type EtcdClusterReconciler struct {
 	// shell.
 	ensureSuccessorPKI func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 		placements []memberPlacement, successor memberPlacement) (bool, error)
+
+	// afterInPlaceDelete runs inside an in-place step once the predecessor
+	// is gone and before its successor is created. Tests inject an error to
+	// end the pass inside the #56 window; nil does nothing.
+	afterInPlaceDelete func(ctx context.Context, member string) error
 }
 
 // successorPKIEnsure resolves the successor-certificate hook: the
@@ -277,8 +285,11 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 
-	if err := r.rememberDataplanes(ctx, &quorum); err != nil {
-		return ctrl.Result{}, err
+	// Remember every plane the quorum has used, and finish an in-place step
+	// a previous pass left half done (#56) — before placement resolution and
+	// projection could read it as a missing member.
+	if proceed, res, err := r.beforeResolution(ctx, &quorum); !proceed {
+		return res, err
 	}
 
 	// Resolve data-plane clients and each member's placement: its plane,
@@ -463,6 +474,27 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// beforeResolution runs what must precede placement resolution: every data
+// plane the quorum has used is remembered (ADR-0019), then an in-place step a
+// previous pass left between its first destructive write and its successor's
+// creation is finished or abandoned (recoverInPlaceIntent, #56). While that
+// step's predecessor is still terminating the pass ends, so nothing races it.
+// proceed=false carries the result to return.
+func (r *EtcdClusterReconciler) beforeResolution(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (bool, ctrl.Result, error) {
+	if err := r.rememberDataplanes(ctx, q); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	requeue, err := r.recoverInPlaceIntent(ctx, q)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to recover an interrupted in-place replacement")
+		return false, ctrl.Result{}, err
+	}
+	if requeue {
+		return false, ctrl.Result{RequeueAfter: requeueInPlaceRecovery}, nil
+	}
+	return true, ctrl.Result{}, nil
 }
 
 // gate runs the gates that must hold before any member work: spec
