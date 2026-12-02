@@ -302,6 +302,52 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 		})
 	})
 
+	Context("a shrunk-out member returning moved", func() {
+		var cl *fakeCluster
+
+		BeforeEach(func() {
+			newPlane(plane(1), liveMember(plane(1), node(1), ip(1), true))
+			newPlane(plane(2), liveMember(plane(2), node(2), ip(2), true))
+			// The joiner carries an adopted address from before the plane
+			// outage: its voter was shrunk out of the quorum while the node
+			// was down, and the node came back with a new IP.
+			newPlane(plane(4), liveMember(plane(4), node(4), ip(5), false))
+			cl = &fakeCluster{
+				nextLearnr: 99,
+				members: []*etcdserverpb.Member{
+					voter(1, memberName(quorum, plane(1)), peerURL(ip(1))), voter(2, memberName(quorum, plane(2)), peerURL(ip(2))),
+				},
+			}
+		})
+
+		movedJoiner := func(ps []memberPlacement) *memberPlacement {
+			for i := range ps {
+				if ps[i].DataPlane == plane(4) {
+					return &ps[i]
+				}
+			}
+			return nil
+		}
+
+		It("adopts the observed address before registering the learner, never the dead one", func() {
+			setStatus(plane(4), node(4), ip(4)) // same node, new IP
+
+			ps := placements()
+			Expect(movedJoiner(ps).moved()).To(BeTrue(), "same node name, different IP: the member moved")
+			ml, _ := cl.MemberList(ctx)
+			Expect(r.growMember(ctx, q, cl, movedJoiner(ps), 0, ml)).To(Succeed())
+
+			Expect(cl.added).To(Equal([]string{peerURL(ip(4))}),
+				"the learner is registered under the observed address; the adopted one died with the old node")
+			m := member(plane(4))
+			Expect(m.Spec.Advertisement.Address).To(Equal(ip(4)))
+			Expect(m.Spec.Advertisement.NodeName).To(Equal(node(4)))
+			Expect(m.Spec.InitialClusterState).To(Equal(clusterStateExisting))
+			Expect(m.Spec.InitialCluster).To(ContainElement(
+				memberv1alpha1.MemberPeer{Name: memberName(quorum, plane(4)), PeerURL: peerURL(ip(4))}))
+		})
+	})
+
 	Context("growth", func() {
 		var cl *fakeCluster
 

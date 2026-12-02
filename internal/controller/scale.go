@@ -259,6 +259,18 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 			return errAwaitingScheduling
 		}
 		p.adopt()
+	} else if p.moved() {
+		// A member that returned on a new node IP while it was out of the
+		// quorum — a plane outage healed after the member was shrunk out —
+		// carries a spec address that died with the old node, and the
+		// re-advertise path cannot fix it: there is no live member to
+		// MemberUpdate. Adopt the observed address into the spec here (the
+		// same projection readvertise uses), or the learner below is
+		// registered at a dead address and can never start, wedging the
+		// quorum one voter short.
+		if err := r.adoptMovedPlacement(ctx, q, p); err != nil {
+			return err
+		}
 	}
 
 	// Stale data from a previous membership would make the joiner resume
@@ -390,7 +402,10 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	}
 	if dpName != "" && !planeInTarget(q, dpName) {
 		if remote, err := r.dataplaneClient(ctx, dpName); err == nil {
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: q.Name}}
+			// The identity namespace (#54, ADR-0049) — cleanupNamespace
+			// resolves the published identity, falling back to the
+			// derivation while status is being torn down.
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: r.cleanupNamespace(ctx, q)}}
 			if err := remote.Delete(ctx, ns); client.IgnoreNotFound(err) != nil {
 				return fmt.Errorf("deleting namespace %s on %s: %w", q.Name, dpName, err)
 			}
