@@ -659,6 +659,11 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'name must be at most 44 characters: a member is named <name>-<plane>-a|b
+            and must fit the 63-character DNS-label budget (16 characters reserved
+            for dataplane names)'
+          rule: size(self.metadata.name) <= 44
     served: true
     storage: true
     subresources:
