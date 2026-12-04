@@ -1,351 +1,107 @@
-# control - AI Agent Guide
+# control-operator — Agent Guide
 
-## Project Structure
+> Injected into agent context on **every turn**. Keep edits terse; link out instead of
+> inlining. Humans: see `CONTRIBUTING.md`. Superproject (`etcd-multicluster-operator`,
+> `../` when checked out as a submodule): `../AGENTS.md`, `../DESIGN.md`, `../TESTING.md`,
+> `../docs/adr/`, `../docs/api-review-checklist.md`.
 
-**Single-group layout (default):**
+## Project Identity
+
+Management-plane operator (`etcd-multicluster-control-operator`). It reconciles
+`EtcdCluster` and `Dataplane` CRs (`etcd-multicluster.managed.openshift.io/v1alpha1`) on
+the management cluster and projects `Member` CRs (API owned by the sibling
+`member-operator`) onto remote Kubernetes/OpenShift data planes. Agent-first, not
+agent-only: a human owns every merge.
+
+## Canonical Commands
+
+| Command | Purpose |
+|---|---|
+| `make test` | manifests, generate, fmt, vet, then envtest suites (`go test` reads `vendor/`) |
+| `make lint` | `golangci-lint run` (`.golangci.yml`) |
+| `make api-lint` | OpenShift `kube-api-linter` on `./api/...` (`.golangci-api.yml`); **zero findings** |
+| `make manifests generate` | regenerate CRDs, RBAC, webhook config and deepcopy |
+| `go mod vendor` | **required** after any `member-operator/api` change |
+| `make build` | manager binary to `bin/manager` |
+| `make test-race` | concurrency specs under `-race` (no envtest) |
+| `bash hack/claude-guard-test.sh` | verify the agent edit/push guard |
+
+After editing `*.go`: `make lint-fix && make test`. After editing `api/**/*_types.go` or
+kubebuilder markers: `make manifests generate`, then `make api-lint`.
+Container builds: `make docker-build CONTAINER_TOOL=podman` on Red Hat Hardened Images
+FIPS builders (ADR-0033). `test/e2e/` is an unused scaffold; real e2e runs from the
+superproject harness (`../TESTING.md`).
+
+## Package & Manifest Map
+
 ```
-cmd/main.go                    Manager entry (registers controllers/webhooks)
-api/<version>/*_types.go       CRD schemas (+kubebuilder markers)
-api/<version>/zz_generated.*   Auto-generated (DO NOT EDIT)
-internal/controller/*          Reconciliation logic
-internal/webhook/*             Validation/defaulting (if present)
-config/crd/bases/*             Generated CRDs (DO NOT EDIT)
-config/rbac/role.yaml          Generated RBAC (DO NOT EDIT)
-config/samples/*               Example CRs (edit these)
-Makefile                       Build/test/deploy commands
-PROJECT                        Kubebuilder metadata Auto-generated (DO NOT EDIT)
-```
-
-**Multi-group layout** (for projects with multiple API groups):
-```
-api/<group>/<version>/*_types.go       CRD schemas by group
-internal/controller/<group>/*          Controllers by group
-internal/webhook/<group>/<version>/*   Webhooks by group and version (if present)
-```
-
-Multi-group layout organizes APIs by group name (e.g., `batch`, `apps`). Check the `PROJECT` file for `multigroup: true`.
-
-**To convert to multi-group layout:**
-1. Run: `kubebuilder edit --multigroup=true`
-2. Move APIs: `mkdir -p api/<group> && mv api/<version> api/<group>/`
-3. Move controllers: `mkdir -p internal/controller/<group> && mv internal/controller/*.go internal/controller/<group>/`
-4. Move webhooks (if present): `mkdir -p internal/webhook/<group> && mv internal/webhook/<version> internal/webhook/<group>/`
-5. Update import paths in all files
-6. Fix `path` in `PROJECT` file for each resource
-7. Update test suite CRD paths (add one more `..` to relative paths)
-
-## Critical Rules
-
-### Never Edit These (Auto-Generated)
-- `config/crd/bases/*.yaml` - from `make manifests`
-- `config/rbac/role.yaml` - from `make manifests`
-- `config/webhook/manifests.yaml` - from `make manifests`
-- `**/zz_generated.*.go` - from `make generate`
-- `PROJECT` - from `kubebuilder [OPTIONS]`
-
-### Never Remove Scaffold Markers
-Do NOT delete `// +kubebuilder:scaffold:*` comments. CLI injects code at these markers.
-
-### Keep Project Structure
-Do not move files around. The CLI expects files in specific locations.
-
-### Always Use CLI Commands
-Always use `kubebuilder create api` and `kubebuilder create webhook` to scaffold. Do NOT create files manually.
-
-### E2E Tests Require an Isolated Kind Cluster
-The e2e tests are designed to validate the solution in an isolated environment (similar to GitHub Actions CI).
-Ensure you run them against a dedicated [Kind](https://kind.sigs.k8s.io/) cluster (not your “real” dev/prod cluster).
-
-## After Making Changes
-
-**After editing `*_types.go` or markers:**
-```
-make manifests  # Regenerate CRDs/RBAC from markers
-make generate   # Regenerate DeepCopy methods
+cmd/main.go                    manager entry; flags, FIPS check (--require-fips)
+api/v1alpha1/                  EtcdCluster, Dataplane types (+ sts_types.go, groupversion_info.go)
+internal/controller/           EtcdCluster + Dataplane reconcilers, update/scale/classify/canary,
+                               placement, PKI, endpoint, in-place intent, status merge
+internal/webhook/v1alpha1/     admission validation
+internal/fleet/                fleet identity derivation (ADR-0049)
+internal/endpointalloc/        operator-assigned endpoint port allocation
+internal/awsnlb/               ELBv2 NLB pool client      internal/awssts/  EKS/EC2 via STS role
+internal/awsiam/               IAM template render/policy helpers
+internal/version/ internal/fips/   etcd version parsing; FIPS enforcement
+config/{crd,rbac,manager,webhook,default,samples,...}/   kustomize bases
+config/aws/iam/                IAM trust/policy templates + testdata (see invariants)
+hack/                          boilerplate.go.txt, claude-guard*.sh
 ```
 
-**After editing `*.go` files:**
-```
-make lint-fix   # Auto-fix code style
-make test       # Run unit tests
-```
+**Module contract:** `go.mod` has `replace <member-operator module> => ../member-operator`
+and `vendor/` is committed. `go test`/`go build` read `vendor/` unless `-mod=mod`, so a
+sibling API edit is invisible until you run `go mod vendor` and commit the result.
 
-## CLI Commands Cheat Sheet
+## Generated / Frozen Paths (Never Hand-Edit)
 
-### Create API (your own types)
-```bash
-kubebuilder create api --group <group> --version <version> --kind <Kind>
-```
+`api/**/zz_generated.deepcopy.go`, `config/crd/bases/*.yaml`, `config/rbac/role.yaml`,
+`PROJECT`, `vendor/**`. Regenerate with `make manifests generate` / `go mod vendor`.
+`hack/claude-guard.sh` blocks direct agent edits of these (exit 2). Never remove
+`// +kubebuilder:scaffold:*` markers. Do not move files; scaffold with `kubebuilder` CLI.
 
-### Deploy Image Plugin (scaffold to deploy/manage ANY container image)
+## Non-Obvious Invariants (Things Agents Get Wrong)
 
-Generate a controller that deploys and manages a container image (nginx, redis, memcached, your app, etc.):
+- **Spec = decisions, status = observations.** Reconcilers never write or default into
+  `EtcdCluster.spec` or `Dataplane.spec`. Operator-chosen placement, port allocation and
+  rollout state live in `status` or durable annotations. In-place intent
+  (`inplace_intent.go`) is persisted *before* any destructive pod/member action so a
+  mid-roll crash never strands a one-voter quorum (ADR-0050).
+- **Measured, two-dimension version model (ADR-0040, ADR-0042).** `in-place` vs join-first
+  `replace` keys on the canary-measured etcd `major.minor` across the trailing observed
+  floor of all live members — conservative wins until the last replacement finishes.
+  Never classify on image tag strings or the `delivered` version alone (`classify.go`).
+- **63-char member-name budget (#60) and fleet identity (ADR-0049).** Data-plane
+  namespaces and cloud tags derive deterministically from `(clusterID, namespace, name)`
+  (`internal/fleet`). CRD admission bounds `EtcdCluster`/`Dataplane` names so projected
+  names fit the 63-char DNS limit (`MaxMemberNameLength`); loosening it breaks projection.
+- **IAM reflection and cloud auth (ADR-0035, ADR-0046).** Any new AWS API call in
+  `internal/awsnlb` or `internal/awssts` must update `config/aws/iam/*.tpl` and `testdata/`
+  in lockstep; `iam_policy_test.go` in both packages reflects over client methods and
+  fails otherwise. Keep templates site-neutral (`<fleet>` placeholders, no account IDs or
+  regions). AWS/ROSA data-plane auth is STS role assumption, never long-lived kubeconfig tokens.
 
-```bash
-# Example: deploying memcached
-kubebuilder create api --group example.com --version v1alpha1 --kind Memcached \
-  --image=memcached:alpine \
-  --plugins=deploy-image.go.kubebuilder.io/v1-alpha
-```
+## Project API Conventions (binding, ADR-0020)
 
-Scaffolds good-practice code: reconciliation logic, status conditions, finalizers, RBAC. Use as a reference implementation.
+ADR-0020 and `../docs/api-review-checklist.md` are the authority. Every API change must pass
+`make api-lint` with zero findings.
 
-
-### Create Webhooks
-```bash
-# Validation + defaulting
-kubebuilder create webhook --group <group> --version <version> --kind <Kind> \
-  --defaulting --programmatic-validation
-
-# Conversion webhook (for multi-version APIs)
-kubebuilder create webhook --group <group> --version v1 --kind <Kind> \
-  --conversion --spoke v2
-```
-
-### Controller for Core Kubernetes Types
-```bash
-# Watch Pods
-kubebuilder create api --group core --version v1 --kind Pod \
-  --controller=true --resource=false
-
-# Watch Deployments
-kubebuilder create api --group apps --version v1 --kind Deployment \
-  --controller=true --resource=false
-```
-
-### Controller for External Types (e.g., from other operators)
-
-Watch resources from external APIs (cert-manager, Argo CD, Istio, etc.):
-
-```bash
-# Example: watching cert-manager Certificate resources
-kubebuilder create api \
-  --group cert-manager --version v1 --kind Certificate \
-  --controller=true --resource=false \
-  --external-api-path=github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1 \
-  --external-api-domain=io \
-  --external-api-module=github.com/cert-manager/cert-manager
-```
-
-**Note:** Use `--external-api-module=<module>@<version>` only if you need a specific version. Otherwise, omit `@<version>` to use what's in go.mod.
-
-### Webhook for External Types
-
-```bash
-# Example: validating external resources
-kubebuilder create webhook \
-  --group cert-manager --version v1 --kind Issuer \
-  --defaulting \
-  --external-api-path=github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1 \
-  --external-api-domain=io \
-  --external-api-module=github.com/cert-manager/cert-manager
-```
-
-## Testing & Development
-
-```bash
-make test              # Run unit tests (uses envtest: real K8s API + etcd)
-make run               # Run locally (uses current kubeconfig context)
-```
-
-Tests use **Ginkgo + Gomega** (BDD style). Check `suite_test.go` for setup.
-
-## Deployment Workflow
-
-```bash
-# 1. Regenerate manifests
-make manifests generate
-
-# 2. Build & deploy
-export IMG=<registry>/<project>:tag
-make docker-build docker-push IMG=$IMG  # Or: kind load docker-image $IMG --name <cluster>
-make deploy IMG=$IMG
-
-# 3. Test
-kubectl apply -k config/samples/
-
-# 4. Debug
-kubectl logs -n <project>-system deployment/<project>-controller-manager -c manager -f
-```
-
-### API Design
-
-**Key markers for** `api/<version>/*_types.go`:
-
-```go
-// +kubebuilder:object:root=true
-// +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced
-// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=".status.conditions[?(@.type=='Ready')].status"
-
-// On fields:
-// +kubebuilder:validation:Required
-// +kubebuilder:validation:Minimum=1
-// +kubebuilder:validation:MaxLength=100
-// +kubebuilder:validation:Pattern="^[a-z]+$"
-// +kubebuilder:default="value"
-```
-
-- **Use** `metav1.Condition` for status (not custom string fields)
-- **Use predefined types**: `metav1.Time` instead of `string` for dates
-- **Follow K8s API conventions**: Standard field names (`spec`, `status`, `metadata`)
-
-### Controller Design
-
-**RBAC markers in** `internal/controller/*_controller.go`:
-
-```go
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=mygroup.example.com,resources=mykinds/finalizers,verbs=update
-// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-```
-
-**Implementation rules:**
-- **Idempotent reconciliation**: Safe to run multiple times
-- **Re-fetch before updates**: `r.Get(ctx, req.NamespacedName, obj)` before `r.Update` to avoid conflicts
-- **Structured logging**: `log := log.FromContext(ctx); log.Info("msg", "key", val)`
-- **Owner references**: Enable automatic garbage collection (`SetControllerReference`)
-- **Watch secondary resources**: Use `.Owns()` or `.Watches()`, not just `RequeueAfter`
-- **Finalizers**: Clean up external resources (buckets, VMs, DNS entries)
-
-### Logging
-
-**Follow Kubernetes logging message style guidelines:**
-
-- Start from a capital letter
-- Do not end the message with a period
-- Active voice: subject present (`"Deployment could not create Pod"`) or omitted (`"Could not create Pod"`)
-- Past tense: `"Could not delete Pod"` not `"Cannot delete Pod"`
-- Specify object type: `"Deleted Pod"` not `"Deleted"`
-- Balanced key-value pairs
-
-```go
-log.Info("Starting reconciliation")
-log.Info("Created Deployment", "name", deploy.Name)
-log.Error(err, "Failed to create Pod", "name", name)
-```
-
-**Reference:** https://github.com/kubernetes/community/blob/master/contributors/devel/sig-instrumentation/logging.md#message-style-guidelines
-
-### Webhooks
-- **Create all types together**: `--defaulting --programmatic-validation --conversion`
-- **When`--force`is used**: Backup custom logic first, then restore after scaffolding
-- **For multi-version APIs**: Use hub-and-spoke pattern (`--conversion --spoke v2`)
-  - Hub version: Usually oldest stable version (v1)
-  - Spoke versions: Newer versions that convert to/from hub (v2, v3)
-  - Example: `--group crew --version v1 --kind Captain --conversion --spoke v2` (v1 is hub, v2 is spoke)
-
-### Learning from Examples
-
-The **deploy-image plugin** scaffolds a complete controller following good practices. Use it as a reference implementation:
-
-```bash
-kubebuilder create api --group example --version v1alpha1 --kind MyApp \
-  --image=<your-image> --plugins=deploy-image.go.kubebuilder.io/v1-alpha
-```
-
-Generated code includes: status conditions (`metav1.Condition`), finalizers, owner references, events, idempotent reconciliation.
-
-## Distribution Options
-
-### Option 1: YAML Bundle (Kustomize)
-
-```bash
-# Generate dist/install.yaml from Kustomize manifests
-make build-installer IMG=<registry>/<project>:tag
-```
-
-**Key points:**
-- The `dist/install.yaml` is generated from Kustomize manifests (CRDs, RBAC, Deployment)
-- Commit this file to your repository for easy distribution
-- Users only need `kubectl` to install (no additional tools required)
-
-**Example:** Users install with a single command:
-```bash
-kubectl apply -f https://raw.githubusercontent.com/<org>/<repo>/<tag>/dist/install.yaml
-```
-
-### Option 2: Helm Chart
-
-```bash
-kubebuilder edit --plugins=helm/v2-alpha                      # Generates dist/chart/ (default)
-kubebuilder edit --plugins=helm/v2-alpha --output-dir=charts  # Generates charts/chart/
-```
-
-**For development:**
-```bash
-make helm-deploy IMG=<registry>/<project>:<tag>          # Deploy manager via Helm
-make helm-deploy IMG=$IMG HELM_EXTRA_ARGS="--set ..."    # Deploy with custom values
-make helm-status                                         # Show release status
-make helm-uninstall                                      # Remove release
-make helm-history                                        # View release history
-make helm-rollback                                       # Rollback to previous version
-```
-
-**For end users/production:**
-```bash
-helm install my-release ./<output-dir>/chart/ --namespace <ns> --create-namespace
-```
-
-**Important:** If you add webhooks or modify manifests after initial chart generation:
-1. Backup any customizations in `<output-dir>/chart/values.yaml` and `<output-dir>/chart/manager/manager.yaml`
-2. Re-run: `kubebuilder edit --plugins=helm/v2-alpha --force` (use same `--output-dir` if customized)
-3. Manually restore your custom values from the backup
-
-### Publish Container Image
-
-```bash
-export IMG=<registry>/<project>:<version>
-make docker-build docker-push IMG=$IMG
-```
-
-## References
-
-### Essential Reading
-- **Kubebuilder Book**: https://book.kubebuilder.io (comprehensive guide)
-- **controller-runtime FAQ**: https://github.com/kubernetes-sigs/controller-runtime/blob/main/FAQ.md (common patterns and questions)
-- **Good Practices**: https://book.kubebuilder.io/reference/good-practices.html (why reconciliation is idempotent, status conditions, etc.)
-- **Logging Conventions**: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-instrumentation/logging.md#message-style-guidelines (message style, verbosity levels)
-
-### API Design & Implementation
-- **API Conventions**: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md
-- **Operator Pattern**: https://kubernetes.io/docs/concepts/extend-kubernetes/operator/
-- **Markers Reference**: https://book.kubebuilder.io/reference/markers.html
-
-### Tools & Libraries
-- **controller-runtime**: https://github.com/kubernetes-sigs/controller-runtime
-- **controller-tools**: https://github.com/kubernetes-sigs/controller-tools
-- **Kubebuilder Repo**: https://github.com/kubernetes-sigs/kubebuilder
-
-## Project API Conventions (binding)
-
-All API changes follow the OpenShift API conventions — ADR-0020 in the
-parent design repository is the authority, and
-`docs/api-review-checklist.md` there is the distilled checklist.
-
-- Every API change must pass `make api-lint` (kube-api-linter with the
-  openshift/api rule set) — zero findings.
-- No booleans, int32/int64 only, no `Phase`/`Ref`/`Timestamp` field
-  names, bounded strings/arrays, `+listType` on every array, conditions
-  first in status, documented constraints and enum values, "when
-  omitted" behavior on optional fields, CEL `XValidation` for
-  documented field relationships.
+- No booleans; `int32`/`int64` only; no `Phase`/`Ref`/`Timestamp` field names.
+- Bound every string and array (`MaxLength`, `MaxItems`); `+listType` on every array.
+- `+kubebuilder:validation:MinProperties=1` on struct types.
+- Validate formats with CEL `+kubebuilder:validation:XValidation` using `self.matches(...)`,
+  not `Pattern`; CEL also encodes every documented field relationship.
+- `conditions` first in status; `metav1.Condition` only.
+- Document constraints and enum values; optional fields state "when omitted" behavior.
 - Developer notes (ADR references) go below `// + ---` in godoc.
-- After changing the member API in `operator/`, re-vendor here
-  (`go mod vendor`) and regenerate manifests.
+- Wrap external `ObjectMeta` types in local `{Name, Spec}` structs.
+- After changing the member API in `member-operator/`, `go mod vendor` here, then regenerate.
 
-## Work tracking (binding)
+## Work Tracking & Commits (binding)
 
-Plans, priorities, TODOs and open questions are **never** written into this
-repository's documents or code comments. They live as GitLab work items on
-the `scuppett/etcd-multicluster-operator` project, which is the single place work
-is prioritized and coordinated.
-
-- Documents (`README.md`, `AGENTS.md`) and ADRs in the parent repository
-  describe **current state and history only**. A known limitation may be
-  stated; the plan to fix it belongs to a work item, cited by number.
-- Do not add `TODO`, `FIXME`, "deferred", "future work" or "next milestone"
-  notes. If work is discovered mid-change, open or update a work item and
-  reference it.
+Plans, priorities, task lists and open questions live exclusively as issue-tracker work items on
+the `etcd-multicluster-operator` superproject. Docs, ADRs and code comments describe current
+state and history only; a known limitation may be stated with its work item cited by number.
+No task-marker comments or roadmap notes in code or docs. Commits carry no AI attribution footers.
+Logging: capitalized, no trailing period, past tense, typed object (`"Created Deployment"`).
