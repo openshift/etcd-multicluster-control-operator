@@ -430,9 +430,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "AwaitingScheduling",
-			"Waiting for every member pod to be scheduled and its Service to publish its NodePort, so its node address can be adopted")
-		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		return r.handleAwaitingScheduling(ctx, &quorum, placements), nil
 	}
 
 	// Build status: members, endpoints, client secret, pod phases, and
@@ -503,6 +501,23 @@ type healthPhase struct {
 	snap    *healthSnapshot
 	handled bool
 	result  ctrl.Result
+}
+
+// handleAwaitingScheduling records AwaitingScheduling when projectMembers
+// has unscheduled or unreachable planes. On an already-bootstrapped quorum
+// (AppliedImage != "") it still runs observeAndProbeHealth so #21's
+// QuorumLost floor and survivor telemetry surface instead of parking blind.
+func (r *EtcdClusterReconciler) handleAwaitingScheduling(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) ctrl.Result {
+
+	setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "AwaitingScheduling",
+		"Waiting for every member pod to be scheduled and its Service to publish its NodePort, so its node address can be adopted")
+	if q.Status.AppliedImage != "" {
+		if health := r.observeAndProbeHealth(ctx, q, placements); health.handled {
+			return health.result
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeuePKI}
 }
 
 // observeAndProbeHealth builds the status (members, endpoints, client
