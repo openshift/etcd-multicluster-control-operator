@@ -190,6 +190,45 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		}
 	}
 
+	// Dead-predecessor exception of a same-plane replacement (#24,
+	// ADR-0052): a successor whose predecessor no longer answers cannot
+	// join while the dead member still votes — the same unhealthy-cluster
+	// refusal the dead-retiree exception above removes — so the
+	// predecessor leaves first, and the join proceeds against the
+	// restored (smaller) healthy quorum. The predecessor stays in
+	// status.placement.current until the flip (driveSuccessor) hands its
+	// place to the successor, so it leaves the ENGINE's expected set here
+	// only: dropped from this pass's placements, never re-added at its
+	// dead address. At most one replacement is ever in flight, so at most
+	// one predecessor qualifies; a re-list between removals keeps the
+	// loop's view honest all the same.
+	for {
+		ml, err := cli.MemberList(ctx)
+		if err != nil {
+			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+		}
+		idx := -1
+		for i := range placements {
+			p := placements[i]
+			if p.SuccessorOf == "" || p.Retiring || p.Unreachable {
+				continue
+			}
+			m := memberByName(ml.Members, p.SuccessorOf)
+			if m == nil || memberReachable(ctx, cli, m) {
+				continue // already gone, or still serving: join-first as ever
+			}
+			if err := r.shrinkMember(ctx, q, cli, m, placements); err != nil {
+				return err
+			}
+			idx = i
+			break
+		}
+		if idx < 0 {
+			break
+		}
+		placements = slices.Delete(placements, idx, idx+1)
+	}
+
 	// Grow (resume interrupted learners first, then new members).
 	for i := range placements {
 		p := &placements[i]

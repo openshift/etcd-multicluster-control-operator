@@ -40,8 +40,38 @@ type healthSnapshot struct {
 	MemberCount int
 	Learners    int
 	Unstarted   int
-	Versions    map[string]string // endpoint -> server version
-	Errors      map[string]string // endpoint -> probe error
+
+	// Answering counts the endpoints whose local Status() answered — the
+	// survivors of #21: a member that cannot answer is counted in Errors
+	// instead. QuorumLost is decided against it.
+	Answering int
+
+	// QuorumLost is the #21 verdict: a majority of the quorum can no
+	// longer answer together. It is computed from the per-endpoint
+	// answers alone (see quorumLostOf), so it holds even when the
+	// linearizable MemberList died with the quorum.
+	QuorumLost bool
+
+	// MemberListErr carries a failed MemberList (#21, Defect B): a lost
+	// quorum takes the linearizable RPC down with it, and the snapshot
+	// keeps probing per-endpoint status instead of aborting.
+	MemberListErr error
+
+	Versions map[string]string     // endpoint -> server version
+	Errors   map[string]string     // endpoint -> probe error
+	Details  map[string]*statusEpi // endpoint -> local Status() answer
+}
+
+// statusEpi is one answering endpoint's local Status() answer — the
+// survivor telemetry of #21 the quorum-loss runbook picks the recovery
+// source from: the raft term and index the member reached and the store
+// revision its data holds.
+type statusEpi struct {
+	Version   string
+	Leader    uint64
+	RaftTerm  uint64
+	RaftIndex uint64
+	Revision  int64
 }
 
 // etcdCallCtx bounds a single etcd RPC: membership changes can leave
@@ -147,29 +177,86 @@ func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv
 		return nil, err
 	}
 	defer func() { _ = cli.Close() }()
-	return snapshotOf(ctx, cli, expectedMembers, endpoints)
+	return snapshotOf(ctx, cli, expectedMembers, endpoints), nil
 }
 
+// probeEndpointsFor is the endpoint set #21 probes: every endpoint this
+// pass observed (the settled members whose planes are readable), plus the
+// last-known client endpoint of each member whose plane was not (the
+// previous pass's member statuses) — a two-of-three outage still probes
+// the survivor for its telemetry and reports each dead member by name.
+// Duplicates are collapsed; an endpoint that already left the placement
+// (a finished replacement's predecessor) enters only through the
+// previous statuses while it is still remembered.
+func probeEndpointsFor(observed []string, previous []etcdclusterv1alpha1.MemberStatus) []string {
+	eps := make([]string, 0, len(observed)+len(previous))
+	seen := make(map[string]bool, len(observed)+len(previous))
+	for _, ep := range observed {
+		if ep != "" && !seen[ep] {
+			seen[ep] = true
+			eps = append(eps, ep)
+		}
+	}
+	for _, ms := range previous {
+		if ms.ClientEndpoint != "" && !seen[ms.ClientEndpoint] {
+			seen[ms.ClientEndpoint] = true
+			eps = append(eps, ms.ClientEndpoint)
+		}
+	}
+	return eps
+}
+
+// applySnapshotTelemetry writes the probe's verdicts into the member
+// statuses under construction (#21): the health string, and — for each
+// answering endpoint — the survivor telemetry (raft term, raft index,
+// store revision) the runbook reads to pick the recovery source. A
+// member that did not answer keeps all three absent.
+func applySnapshotTelemetry(status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot) {
+	for i := range status.MemberStatuses {
+		ms := &status.MemberStatuses[i]
+		ms.Health = snap.healthFor(ms.ClientEndpoint)
+		ep, ok := snap.Details[ms.ClientEndpoint]
+		if !ok {
+			continue
+		}
+		ms.RaftTerm = ptrOf(int64(ep.RaftTerm))
+		ms.RaftIndex = ptrOf(int64(ep.RaftIndex))
+		ms.Revision = ptrOf(ep.Revision)
+	}
+}
+
+// ptrOf is the pointer-of helper the survivor telemetry fields need
+// (optional int64s in the API).
+func ptrOf(v int64) *int64 { return &v }
+
 // snapshotOf gathers the quorum snapshot through an explicit probe:
-// membership plus every endpoint's status and server version. Split from
-// probeHealth so the update engine can probe through its own client (and
-// tests through a fake).
-func snapshotOf(ctx context.Context, cli quorumProbe, expectedMembers int, endpoints []string) (*healthSnapshot, error) {
-	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}}
+// membership plus every endpoint's local status and server version.
+// Split from probeHealth so the update engine can probe through its own
+// client (and tests through a fake).
+//
+// A failed MemberList does not end the snapshot (#21, Defect B): the
+// linearizable RPC dies with the quorum, but each member's local Status()
+// still answers with its raft term, raft index and store revision — the
+// survivor telemetry the runbook picks the recovery source from — so
+// every endpoint is always probed, MemberListErr records the failed
+// listing, and QuorumLost is decided from the per-endpoint answers alone.
+func snapshotOf(ctx context.Context, cli quorumProbe, expectedMembers int, endpoints []string) *healthSnapshot {
+	snap := &healthSnapshot{Versions: map[string]string{}, Errors: map[string]string{}, Details: map[string]*statusEpi{}}
 
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("listing members: %w", err)
-	}
-	snap.MemberCount = len(ml.Members)
-	for _, m := range ml.Members {
-		if m.IsLearner {
-			snap.Learners++
-		}
-		if m.Name == "" {
-			snap.Unstarted++
+		snap.MemberListErr = fmt.Errorf("listing members: %w", err)
+	} else {
+		snap.MemberCount = len(ml.Members)
+		for _, m := range ml.Members {
+			if m.IsLearner {
+				snap.Learners++
+			}
+			if m.Name == "" {
+				snap.Unstarted++
+			}
 		}
 	}
 
@@ -182,15 +269,50 @@ func snapshotOf(ctx context.Context, cli quorumProbe, expectedMembers int, endpo
 			continue
 		}
 		snap.Versions[ep] = st.Version
+		detail := &statusEpi{Version: st.Version, Leader: st.Leader, RaftTerm: st.RaftTerm, RaftIndex: st.RaftIndex}
+		if st.Header != nil {
+			detail.Revision = st.Header.Revision
+		}
+		snap.Details[ep] = detail
+		snap.Answering++
 		if st.Leader != 0 {
 			snap.HasLeader = true
 		}
 	}
 
-	snap.Healthy = snap.MemberCount == expectedMembers &&
+	snap.QuorumLost = quorumLostOf(expectedMembers, snap)
+	snap.Healthy = snap.MemberListErr == nil &&
+		snap.MemberCount == expectedMembers &&
 		snap.Learners == 0 && snap.Unstarted == 0 &&
 		len(snap.Errors) == 0 && snap.HasLeader
-	return snap, nil
+	return snap
+}
+
+// quorumLostOf decides #21's verdict from the per-endpoint answers, in
+// the order the runbook states it: quorum is lost when the membership
+// could not be listed or no leader is visible, AND fewer than a majority
+// answer — or answers exist but none of them sees a leader. A lone voter
+// (expectedMembers <= 1) is lost exactly when it cannot answer at all:
+// its own answer IS the quorum, leader or not. The expected count is the
+// count the caller's health gate expects (spec.members plus a same-plane
+// replacement's in-flight successor), so a mid-replacement overlap is
+// judged against the quorum it is converging on, never the smaller set
+// it is leaving.
+func quorumLostOf(expectedMembers int, snap *healthSnapshot) bool {
+	if expectedMembers <= 1 {
+		return snap.Answering == 0
+	}
+	if snap.MemberListErr == nil && snap.HasLeader {
+		return false // a listed membership with a visible leader holds a majority
+	}
+	majority := expectedMembers/2 + 1
+	if snap.Answering < majority {
+		return true
+	}
+	// A majority answers but no answering endpoint sees a leader: the
+	// quorum cannot commit (leader election has not concluded, or the
+	// leader is among the dead).
+	return !snap.HasLeader
 }
 
 // healthOf returns the health string for the member whose client endpoint

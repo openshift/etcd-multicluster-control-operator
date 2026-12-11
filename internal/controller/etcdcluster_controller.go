@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -130,6 +131,12 @@ type EtcdClusterReconciler struct {
 	// one bounded attempt per window instead of a tight loop of
 	// "etcdserver: unhealthy cluster" errors. Zero value works.
 	membershipBackoff membershipBackoff
+
+	// failures is the in-memory state of the automatic failure response
+	// (#24, ADR-0052): when each currently-failing member was first seen
+	// failing, the debounce measure of OD-1. Nil-safe: a nil tracker
+	// holds every response in its debounce, never acting.
+	failures *failureTracker
 
 	// AutoReplaceMode is the operator's --auto-replace-mode (#24, OD-1):
 	// the fleet default resolved per quorum as spec.autoreplace's fallback.
@@ -282,6 +289,29 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
+	// Recovery pause (#21, ADR-0052): while the runbook's per-object
+	// annotation is set, the pass touches nothing — no plane, no PKI, no
+	// endpoint, no membership — so a human recovery can act on the
+	// survivor's data while nothing undoes their work (a --force-new-cluster
+	// restart under a live operator would be wiped by the next reconcile).
+	// Only THIS object is paused: the shared plane's member operator — and
+	// every other quorum on that plane — keeps running, which is the whole
+	// point of the annotation (scaling the plane's operator down would
+	// disrupt them all). Deletion is still honored above, and removing the
+	// annotation resumes reconciliation.
+	if quorum.Annotations[memberv1alpha1.AnnotationPaused] == "true" {
+		if c := meta.FindStatusCondition(quorum.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c == nil || c.Status != metav1.ConditionTrue {
+			r.record(&quorum, "Normal", "ReconcilePaused", "Reconciliation paused via annotation for operator recovery")
+		}
+		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionTrue, "Paused",
+			"Reconciliation paused via annotation for operator recovery; deletion is still honored, and removing the annotation resumes it")
+		return ctrl.Result{}, nil
+	}
+	if c := meta.FindStatusCondition(quorum.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c != nil && c.Status != metav1.ConditionFalse {
+		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionFalse, "Active",
+			"Reconciliation resumed: the pause annotation is no longer set")
+	}
+
 	if proceed, res, err := r.gate(ctx, &quorum); !proceed {
 		return res, err
 	}
@@ -417,31 +447,97 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// replacement overlap is the mechanic working, not a violation.
 	r.verifyPlacement(&quorum, &status, policy, anchors, observed, placements)
 
+	// The quorum-loss floor's precondition (#21): a cluster that never
+	// bootstrapped is still bootstrapping, never lost. Bootstrapped means
+	// an applied image is recorded (the first healthy pass wrote it) or
+	// any member already carries a bootstrap member list.
+	bootstrapped := quorum.Status.AppliedImage != "" || anyPlacementBootstrapped(placements)
+
 	if !allReady {
-		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
 			"Projected members are not all running the desired image yet")
-		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		if !bootstrapped {
+			quorum.Status = status
+			return ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
+		// A BOOTSTRAPPED quorum keeps probing below even with dead or
+		// unreachable members: if 2 of 3 planes die, this is the only path
+		// on which QuorumLost can ever fire (#21) — returning here would
+		// hide the outage the runbook needs to see, and the failure
+		// response (#24) with it.
+	} else {
+		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionTrue, "MembersReady",
+			"All projected members are running the desired image")
 	}
-	setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionTrue, "MembersReady",
-		"All projected members are running the desired image")
 
 	// Health gate: probe every member with the quorum client certificate.
-	// The expected count carries a same-plane replacement's overlap (#42).
-	snap, err := r.probeHealth(ctx, &quorum, expectedMemberCount(&quorum, placements), status.Endpoints)
+	// The endpoint set is this pass's observations plus the last-known
+	// client endpoints of members whose planes could not be read (#21),
+	// and the expected count carries a same-plane replacement's overlap
+	// (#42).
+	snap, err := r.probeHealth(ctx, &quorum, expectedMemberCount(&quorum, placements),
+		probeEndpointsFor(status.Endpoints, quorum.Status.MemberStatuses))
 	if err != nil {
 		log.Error(err, "Failed to probe quorum health")
+		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
 		return ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
-	for i := range status.MemberStatuses {
-		status.MemberStatuses[i].Health = snap.healthFor(status.MemberStatuses[i].ClientEndpoint)
+	// The probe's verdicts — health and, for each answering endpoint, the
+	// survivor telemetry of #21 (raft term, raft index, store revision) —
+	// go into the member statuses on every probing pass, degraded ones
+	// included: the runbook picks the recovery source from them.
+	applySnapshotTelemetry(&status, snap)
+	if bootstrapped {
+		r.reportQuorumLost(ctx, &quorum, &status, snap, placements)
+	}
+	// The automatic failure response (#24): classify the dead members and
+	// respond per the effective mode, behind the quorum-loss floor.
+	r.reconcileAutoReplacement(ctx, &quorum, placements, &status, snap)
+
+	if snap.QuorumLost && bootstrapped {
+		// Recovery is a gated, runbooked human procedure (#21): the pass
+		// reports the floor and waits — never shrinks, never rolls, never
+		// replaces under a lost quorum.
+		quorum.Status = status
+		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "QuorumLost",
+			quorumLostMessage(&status, snap, placements))
+		return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	if !allReady {
+		// A live replacement record still drives on a degraded pass (#24):
+		// the dead side of the overlap is why members are not all ready,
+		// and the record must converge (remove-first, join, flip, retire)
+		// or the quorum holds a successor it never settles.
+		if successorInFlight(placements) {
+			if _, err := r.driveInFlightSuccessor(ctx, &quorum, placements, &status); err != nil {
+				log.Error(err, "Failed to drive the in-flight replacement")
+			}
+			mirrorCondition(&quorum, &status, conditionUpdating)
+		}
+		quorum.Status = status
+		if !snap.Healthy {
+			// The probe ran: the quorum's own verdict is known and must
+			// not go stale while a member is down.
+			setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
+				fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
+					snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
+		}
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 	if !snap.Healthy {
 		// Drift is reported (the Members carry PodTemplateStale), but an
 		// unhealthy quorum is never restarted out of (#48): a restart can
 		// only worsen it — report the hold and wait.
 		r.reportHeldDrift(ctx, &quorum, placements, &status)
+		// A live replacement record drives here too (#24): the snapshot is
+		// not healthy precisely because the overlap is mid-flight.
+		if successorInFlight(placements) {
+			if _, err := r.driveInFlightSuccessor(ctx, &quorum, placements, &status); err != nil {
+				log.Error(err, "Failed to drive the in-flight replacement")
+			}
+			mirrorCondition(&quorum, &status, conditionUpdating)
+		}
 		quorum.Status = status
 		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
 			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
@@ -574,6 +670,89 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
 		"membership matches the target placement")
 	return false, ctrl.Result{}, nil
+}
+
+// anyPlacementBootstrapped reports whether any placement already carries
+// a bootstrap member list (#21's floor): a member that has started at
+// least once proves the quorum achieved membership — losing it is an
+// outage, never "still bootstrapping".
+func anyPlacementBootstrapped(placements []memberPlacement) bool {
+	for _, p := range placements {
+		if p.Bootstrapped {
+			return true
+		}
+	}
+	return false
+}
+
+// reportQuorumLost sets the ConditionQuorumLost verdict (#21) and emits
+// the QuorumLost Warning exactly once per incident, on the transition.
+// The message is the runbook's starting point: every answering survivor
+// with its survivor telemetry, and every member that cannot be reached.
+// The verdict is written on the live object (setCondition) and mirrored
+// into the status under construction, so the caller's wholesale status
+// assignment cannot drop it.
+func (r *EtcdClusterReconciler) reportQuorumLost(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus,
+	snap *healthSnapshot, placements []memberPlacement) {
+
+	if !snap.QuorumLost {
+		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionFalse, "QuorumIntact",
+			"The quorum holds a serving majority with a leader")
+		mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
+		return
+	}
+	msg := quorumLostMessage(status, snap, placements)
+	r.recordOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
+		"Warning", msg)
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost", msg)
+	mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
+}
+
+// quorumLostMessage composes the #21 report: each answering survivor as
+// "<member>@<dataplane> term=<T> index=<I> rev=<R>" from the telemetry
+// the probe filled into the member statuses, then each member that
+// cannot be reached at all — a plane that could not be read, or an
+// endpoint that stayed silent.
+func quorumLostMessage(status *etcdclusterv1alpha1.EtcdClusterStatus,
+	snap *healthSnapshot, placements []memberPlacement) string {
+
+	alive := make([]string, 0, len(status.MemberStatuses))
+	dead := make([]string, 0, len(status.MemberStatuses))
+	answer := func(ep string) *statusEpi { return snap.Details[ep] }
+	for i := range status.MemberStatuses {
+		ms := &status.MemberStatuses[i]
+		if d := answer(ms.ClientEndpoint); d != nil {
+			alive = append(alive, fmt.Sprintf("%s@%s term=%d index=%d rev=%d (etcd %s)",
+				ms.Name, ms.DataPlane, d.RaftTerm, d.RaftIndex, d.Revision, d.Version))
+			continue
+		}
+		dead = append(dead, fmt.Sprintf("%s@%s (endpoint %s unreachable)",
+			ms.Name, ms.DataPlane, ms.ClientEndpoint))
+	}
+	for _, p := range placements {
+		if !p.Unreachable {
+			continue
+		}
+		dead = append(dead, fmt.Sprintf("%s@%s (data plane unreachable; last known address %s)",
+			p.Member, p.DataPlane, memberPeerURL(p)))
+	}
+	return fmt.Sprintf("quorum lost: no majority of %d members answers with a leader; survivors: [%s]; unreachable: [%s]; follow the quorum-loss recovery runbook",
+		len(status.MemberStatuses)+countUnplacedUnreachable(placements, status),
+		strings.Join(alive, ", "), strings.Join(dead, ", "))
+}
+
+// countUnplacedUnreachable counts the unreachable placements no member
+// status carries — they belong in the report's member count too.
+func countUnplacedUnreachable(placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) int {
+	n := 0
+	for _, p := range placements {
+		if !p.Unreachable || memberStatusOf(status, p.Member) != nil {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // beforeResolution runs what must precede placement resolution: every data
@@ -1052,6 +1231,9 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.drift == nil {
 		r.drift = newDriftTracker()
+	}
+	if r.failures == nil {
+		r.failures = newFailureTracker()
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
