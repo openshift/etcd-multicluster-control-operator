@@ -544,11 +544,12 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 	// replacement overlap is the mechanic working, not a violation.
 	r.verifyPlacement(q, &status, policy, anchors, observed, placements)
 
-	// The quorum-loss floor's precondition (#21): a cluster that never
-	// bootstrapped is still bootstrapping, never lost. Bootstrapped means
-	// an applied image is recorded (the first healthy pass wrote it) or
-	// any member already carries a bootstrap member list.
-	bootstrapped := q.Status.AppliedImage != "" || anyPlacementBootstrapped(placements)
+	// The quorum-loss floor's precondition (#21): a cluster that has not
+	// yet completed its first healthy pass (AppliedImage == "") is still
+	// bootstrapping, never lost. Checking Member.Spec.BootstrapMembers is
+	// too early: control projects the bootstrap list before etcd opens its
+	// client listener, which would emit a false QuorumLost during creation.
+	bootstrapped := q.Status.AppliedImage != ""
 
 	if !allReady {
 		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
@@ -715,19 +716,6 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
 		"membership matches the target placement")
 	return false, ctrl.Result{}, nil
-}
-
-// anyPlacementBootstrapped reports whether any placement already carries
-// a bootstrap member list (#21's floor): a member that has started at
-// least once proves the quorum achieved membership — losing it is an
-// outage, never "still bootstrapping".
-func anyPlacementBootstrapped(placements []memberPlacement) bool {
-	for _, p := range placements {
-		if p.Bootstrapped {
-			return true
-		}
-	}
-	return false
 }
 
 // reportQuorumLost sets the ConditionQuorumLost verdict (#21) and emits
