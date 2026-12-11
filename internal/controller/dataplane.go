@@ -19,12 +19,16 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,6 +106,15 @@ type memberPlacement struct {
 	// together are the whole in-flight life of a replacement record; a
 	// spent record (see replacedPredecessor) sets neither.
 	Replaced string
+
+	// Unreachable marks a memberPlacement whose data plane could not be
+	// resolved this pass (Defect A, #21/#24 groundwork): the placement is
+	// synthesized from the quorum's recorded history so the pass does not
+	// abort before the membership engine can remove a dead voter and
+	// health probes can run. The phases that dial the plane — projection,
+	// the pass's endpoint set — skip it; its recorded address is only what
+	// KnownMembers remembers, never a guess.
+	Unreachable bool
 
 	// Exists reports that the Member CR is present on the plane. Bootstrapped
 	// that its spec already carries the bootstrap member list (founding
@@ -357,6 +370,23 @@ func memberPeerURL(p memberPlacement) string {
 	return fmt.Sprintf("https://%s:%d", p.NodeIP, p.PeerNodePort)
 }
 
+// splitPeerURL parses an advertised member peer URL back into its node IP
+// and peer NodePort. The remembered history stores peer URLs as the only
+// identity an unstarted learner has (ADR-0019); the degraded placement of
+// an unreachable plane (Defect A) re-hydrates its member's address from
+// one. ok is false for anything not of the https://host:port shape.
+func splitPeerURL(raw string) (addr string, port int32, ok bool) {
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(raw, "https://"))
+	if err != nil {
+		return "", 0, false
+	}
+	n, err := strconv.ParseInt(portText, 10, 32)
+	if err != nil || n < 1 {
+		return "", 0, false
+	}
+	return host, int32(n), true
+}
+
 // memberTargetPeerURL is the peer URL the member has, or is about to
 // re-advertise to: it differs from memberPeerURL while a move is pending.
 func memberTargetPeerURL(p memberPlacement) string {
@@ -443,10 +473,18 @@ func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 }
 
 // remoteScheme is the API surface control needs on data planes: core
-// (nodes, secrets, namespaces) and Member.
+// (nodes, secrets, namespaces, pods), apps (the member-operator
+// deployment probe, #59), discovery (the member-operator webhook's
+// EndpointSlices, #59) and Member.
 func remoteScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	if err := corev1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := appsv1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := discoveryv1.AddToScheme(s); err != nil {
 		panic(err)
 	}
 	if err := memberv1alpha1.AddToScheme(s); err != nil {
@@ -682,11 +720,16 @@ func currentMember(ctx context.Context, remote client.Client, quorum, member str
 }
 
 // planeState is what placement needs to know about one data plane.
+// unreachable marks a plane current carries a member on but this pass
+// could not resolve (Defect A): its placement is degraded, not fatal.
 type planeState struct {
 	entry   etcdclusterv1alpha1.PlacementMember
 	dp      *etcdclusterv1alpha1.Dataplane
 	current *memberv1alpha1.Member
 	remote  client.Client
+
+	unreachable    bool
+	unreachableErr error
 }
 
 // placementOf reads a live Member into a placement: the adopted node and
@@ -716,6 +759,14 @@ func placementOf(entry etcdclusterv1alpha1.PlacementMember, m *memberv1alpha1.Me
 // quorum converges on (ND8/ND11: during a replacement the successor and
 // its predecessor legitimately share a plane).
 //
+// An unreachable plane an EXISTING member runs on is tolerated as a
+// degraded placement (Defect A, #21/#24 groundwork): synthesized from the
+// quorum's recorded history and marked Unreachable, so dead-voter removal
+// and the health probes still execute while the dialing phases skip the
+// plane. Only a plane the quorum has not reached yet (a fresh target
+// admission), or a pass where no named plane resolves at all, still fails
+// — reported to the caller as the placement failure it is.
+//
 // Under failureDomain clusterZone it decides each NEW member's zone (#8):
 // a zone of its plane that no other member of the cluster holds,
 // alphabetically — the zone target already carries from selection, or a
@@ -742,17 +793,9 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		targetMembers[t.Member] = true
 	}
 
-	planes := make([]planeState, 0, len(entries))
-	for _, e := range entries {
-		dp, remote, err := r.dataplaneAndClient(ctx, e.Name)
-		if err != nil {
-			return nil, err
-		}
-		current, err := currentMember(ctx, remote, r.fleetNamespace(ctx, q), e.Member)
-		if err != nil {
-			return nil, fmt.Errorf("reading Member on %s: %w", e.Name, err)
-		}
-		planes = append(planes, planeState{entry: e, dp: dp, current: current, remote: remote})
+	planes, err := r.resolvePlaneStates(ctx, q, entries, currentPlanes)
+	if err != nil {
+		return nil, err
 	}
 
 	// Zones the cluster's existing members hold: a new member must avoid
@@ -771,6 +814,12 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 
 	placements := make([]memberPlacement, 0, len(planes))
 	for _, ps := range planes {
+		if ps.unreachable {
+			p := degradedPlacement(q, ps.entry)
+			p.Retiring = !targetMembers[ps.entry.Member]
+			placements = append(placements, p)
+			continue
+		}
 		if ps.current != nil {
 			p := placementOf(ps.entry, ps.current)
 			p.Retiring = !targetMembers[ps.entry.Member]
@@ -834,6 +883,83 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		}
 	}
 	return placements, nil
+}
+
+// degradedPlacement synthesizes the placement of a member whose data
+// plane could not be resolved this pass (Defect A): what the quorum's
+// recorded history knows — the remembered peer URL re-hydrated into its
+// adopted address — and nothing more, marked Unreachable so the dialing
+// phases skip the plane while the membership engine can still see and
+// remove the member's raft entry. A member with no remembered address
+// keeps an empty one: never guessed.
+func degradedPlacement(q *etcdclusterv1alpha1.EtcdCluster, entry etcdclusterv1alpha1.PlacementMember) memberPlacement {
+	p := memberPlacement{
+		Quorum: q.Name, Member: entry.Member, DataPlane: entry.Name,
+		Zone: entry.Zone, Unreachable: true,
+	}
+	for i := range q.Status.KnownMembers {
+		km := &q.Status.KnownMembers[i]
+		if km.MemberName != entry.Member {
+			continue
+		}
+		if km.DataPlane != "" && km.DataPlane != entry.Name {
+			continue
+		}
+		if ip, port, ok := splitPeerURL(km.PeerURL); ok {
+			p.NodeIP = ip
+			p.PeerNodePort = port
+		}
+		break
+	}
+	return p
+}
+
+// resolvePlaneStates builds one planeState per placement entry, tolerating
+// unreachable planes an EXISTING member runs on (Defect A): they resolve
+// degraded — marked unreachable, their placements synthesized later from
+// the quorum's recorded history — so the pass reaches the membership
+// engine instead of aborting before a dead voter can leave. A plane the
+// quorum has never reached (a fresh target admission) must resolve, and a
+// pass where no named plane resolves at all is still the
+// DataPlaneUnreachable failure it always was: a pass with no plane to
+// read must not carry on with guesses.
+func (r *EtcdClusterReconciler) resolvePlaneStates(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	entries []etcdclusterv1alpha1.PlacementMember, currentPlanes map[string]bool) ([]planeState, error) {
+
+	planes := make([]planeState, 0, len(entries))
+	resolved := 0
+	var failure error
+	for _, e := range entries {
+		var current *memberv1alpha1.Member
+		err := error(nil)
+		dp, remote, derr := r.dataplaneAndClient(ctx, e.Name)
+		switch {
+		case derr != nil:
+			err = derr
+		default:
+			var cerr error
+			current, cerr = currentMember(ctx, remote, r.fleetNamespace(ctx, q), e.Member)
+			if cerr != nil {
+				err = fmt.Errorf("reading Member on %s: %w", e.Name, cerr)
+			}
+		}
+		if err == nil {
+			planes = append(planes, planeState{entry: e, dp: dp, current: current, remote: remote})
+			resolved++
+			continue
+		}
+		if !currentPlanes[e.Name] {
+			return nil, fmt.Errorf("resolving the data plane %s: %w", e.Name, err)
+		}
+		if failure == nil {
+			failure = fmt.Errorf("resolving the data plane %s: %w", e.Name, err)
+		}
+		planes = append(planes, planeState{entry: e, unreachable: true, unreachableErr: err})
+	}
+	if len(entries) > 0 && resolved == 0 {
+		return nil, failure
+	}
+	return planes, nil
 }
 
 // replacedPredecessor derives the post-flip state of a settled member's

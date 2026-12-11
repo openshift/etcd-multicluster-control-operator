@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -311,19 +312,21 @@ func (r *EtcdClusterReconciler) cleanupPKI(ctx context.Context, q *etcdclusterv1
 		})
 	}
 	for _, obj := range append(issuers, certs...) {
-		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil && !meta.IsNoMatchError(err) {
 			return fmt.Errorf("deleting %s %s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 		}
 	}
 
 	// Wait out cert-manager's finalizer so it cannot re-issue the Secrets.
+	// A cluster without the cert-manager CRDs (removed, or a test plane)
+	// has nothing of these kinds to wait out.
 	deadline := time.Now().Add(90 * time.Second)
 	for _, obj := range certs {
 		key := client.ObjectKeyFromObject(obj)
 		var probe certmanagerv1.Certificate
 		for {
 			err := r.Get(ctx, key, &probe)
-			if apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 				break
 			}
 			if err != nil {

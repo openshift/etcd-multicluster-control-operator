@@ -285,6 +285,15 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		if aborted {
 			return ctrl.Result{RequeueAfter: requeuePKI}, nil
 		}
+		// A pass with nothing to roll completes Updating: the normal roll
+		// writes its own completion, but a replacement driven by the
+		// failure response (#24) runs the drive without the roll's last
+		// step, and its spent record would else leave Updating stuck at
+		// True/Replacing. Idempotent for the roll's own completion pass.
+		if c := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating); c != nil && c.Status == metav1.ConditionTrue {
+			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
+				"The replacement in flight has settled; no update is in flight")
+		}
 		// The invariant this asserts: the applied state equals the
 		// declaration (the values written here are the equal ones).
 		recordApplied(q, status)
@@ -441,8 +450,28 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 	// Phase 2 — drive the one replacement that may be in flight: its
 	// record is live pre-flip (SuccessorOf) or post-flip (Replaced), as
 	// the placement resolver derived it — a spent record is neither (the
-	// resolver's replacedPredecessor). At most one is ever created, so the
-	// first found is the roll's whole obligation this pass.
+	// resolver's replacedPredecessor). At most one is ever created, so
+	// the first found is the roll's whole obligation this pass.
+	drove, err := r.driveFirstSuccessor(ctx, q, cli, ml, placements, status)
+	if drove {
+		return false, err
+	}
+
+	// Phase 3 — start the next replacement, one member per pass, leader
+	// last, or refuse when the member's plane is a gap nothing can take.
+	return r.startNextReplacement(ctx, q, cli, dps.Items, placements)
+}
+
+// driveFirstSuccessor finds the one live replacement record (pre-flip
+// SuccessorOf or post-flip Replaced) and advances it one step through
+// driveSuccessor against ml. drove reports that a record was found — the
+// roll and the failure response (#24) share this driver, because each
+// replacement in the fleet has exactly one record at a time and exactly
+// one owner of its next step.
+func (r *EtcdClusterReconciler) driveFirstSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, ml *clientv3.MemberListResponse, placements []memberPlacement,
+	status *etcdclusterv1alpha1.EtcdClusterStatus) (drove bool, err error) {
+
 	for _, p := range placements {
 		if p.Retiring {
 			continue
@@ -456,7 +485,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		}
 		remote, err := r.dataplaneClient(ctx, p.DataPlane)
 		if err != nil {
-			return false, err
+			return true, err
 		}
 		// The predecessor runs on the successor's plane (ND8) or, for a
 		// single-voter quorum's cross-plane replacement, on its own
@@ -466,7 +495,7 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		if plane := planeOfMember(q, predecessor); plane != "" && plane != p.DataPlane {
 			pr, err := r.dataplaneClient(ctx, plane)
 			if err != nil {
-				return false, err
+				return true, err
 			}
 			predRemote = pr
 		}
@@ -476,14 +505,44 @@ func (r *EtcdClusterReconciler) rollReplaceOn(ctx context.Context, q *etcdcluste
 		case apierrors.IsNotFound(err):
 			continue // the predecessor is gone: the successor is settled
 		case err != nil:
-			return false, fmt.Errorf("reading predecessor Member %s: %w", predecessor, err)
+			return true, fmt.Errorf("reading predecessor Member %s: %w", predecessor, err)
 		}
-		return r.driveSuccessor(ctx, q, cli, remote, predRemote, ml, p, &pred, status)
+		// A record in flight never completes a roll in the pass that
+		// drives it: the successor settles on a later pass.
+		return true, r.driveSuccessor(ctx, q, cli, remote, predRemote, ml, p, &pred, status)
 	}
+	return false, nil
+}
 
-	// Phase 3 — start the next replacement, one member per pass, leader
-	// last, or refuse when the member's plane is a gap nothing can take.
-	return r.startNextReplacement(ctx, q, cli, dps.Items, placements)
+// driveInFlightSuccessor advances a live replacement record when the
+// pass cannot reach the update phase (#24, ADR-0052): an
+// auto-replacement's leaving side — a dead predecessor — is exactly why
+// members are not all ready or the snapshot not healthy, and the record
+// must still drive to completion (pre-flip: gate the successor against
+// the overlap and flip current to name it; post-flip: wait out the
+// predecessor's raft exit and clean its Member) or the quorum would hold
+// a live successor and a dead member forever. driveSuccessor's own gates
+// protect every step; an error is reported by the caller's next pass,
+// never fatal. A pass with no live record is a no-op.
+func (r *EtcdClusterReconciler) driveInFlightSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) error {
+
+	if !successorInFlight(placements) {
+		return nil
+	}
+	cli, err := r.updateProbeFor(ctx, q, placementEndpoints(placements))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+	cctx, cancel := etcdCallCtx(ctx)
+	ml, err := cli.MemberList(cctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("listing members: %w", err)
+	}
+	_, err = r.driveFirstSuccessor(ctx, q, cli, ml, placements, status)
+	return err
 }
 
 // startNextReplacement walks the settled placements in roll order —
@@ -650,7 +709,9 @@ func (r *EtcdClusterReconciler) refuseSpareDataplane(ctx context.Context, q *etc
 	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, reasonSpareDataplaneRequired, msg)
 }
 
-// driveSuccessor advances the one in-flight replacement. Pre-flip (the
+// driveSuccessor advances the one in-flight replacement, one step per
+// pass — never a completion: the caller's later pass re-derives the
+// record and takes the next step. Pre-flip (the
 // successor is not in current yet) it gates the successor against the
 // overlap membership — the settled members plus the successor, the
 // predecessor still voting — and flips current to name the successor,
@@ -660,12 +721,12 @@ func (r *EtcdClusterReconciler) refuseSpareDataplane(ctx context.Context, q *etc
 // predecessor's Member so its finalizer cleans the data.
 func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote, predRemote client.Client, ml *clientv3.MemberListResponse, p memberPlacement,
-	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus) (bool, error) {
+	pred *memberv1alpha1.Member, status *etcdclusterv1alpha1.EtcdClusterStatus) error {
 
 	target := q.Spec.Image
 	var qm memberv1alpha1.Member
 	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
-		return false, fmt.Errorf("reading Member %s: %w", p.Member, err)
+		return fmt.Errorf("reading Member %s: %w", p.Member, err)
 	}
 
 	if p.SuccessorOf != "" {
@@ -682,10 +743,10 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			if leaderName(ctx, cli) == pred.Name && !r.moveLeadershipOff(ctx, q, cli, pred.Name, "replacement", func(err error) {
 				r.replacing(ctx, q, "moving the leadership off %s before its replacement: %v", pred.Name, err)
 			}) {
-				return false, nil
+				return nil
 			}
 			r.replacing(ctx, q, "waiting for successor %s to join and be promoted", p.Member)
-			return false, nil
+			return nil
 		}
 		if !memberAtTarget(&qm, target) {
 			// The target moved under the roll (a re-classified move):
@@ -693,24 +754,33 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 			// the engine removes it from raft once it is no longer placed —
 			// and the roll restarts toward the new target.
 			if err := remote.Delete(ctx, &qm); err != nil && !apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("aborting successor Member %s: %w", p.Member, err)
+				return fmt.Errorf("aborting successor Member %s: %w", p.Member, err)
 			}
 			r.record(q, "Warning", "SuccessorAborted", fmt.Sprintf(
 				"Successor %s was created for image %s but the target is now %s; restarting the replacement",
 				p.Member, qm.Spec.Image, target))
 			r.replacing(ctx, q, "aborting successor %s created for a superseded target", p.Member)
-			return false, nil
+			return nil
 		}
 		// The overlap baseline: the settled members (the predecessor
 		// included — it votes until the flip) plus the successor, exactly.
 		names := append(currentMemberNames(q), p.Member)
+		// A predecessor that left raft AHEAD of the flip (#24, ADR-0052:
+		// the dead predecessor of a same-plane auto-replacement is removed
+		// first, so the successor's join is not refused by an unhealthy
+		// cluster) is no longer part of the overlap the names assert —
+		// expecting it would wedge the flip on a membership that already
+		// moved on.
+		if memberByName(ml.Members, pred.Name) == nil {
+			names = removeString(names, pred.Name)
+		}
 		if !raftNamesMatch(ml.Members, names) {
 			r.replacing(ctx, q, "waiting for the membership to settle around successor %s", p.Member)
-			return false, nil
+			return nil
 		}
 		baseline := idsOfNames(ml.Members, names)
 		if err := r.gateMember(ctx, q, cli, remote, p, baseline, target); err != nil {
-			return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
+			return fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 		}
 
 		// The flip: current names the successor — on its own plane for a
@@ -726,36 +796,36 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 		}
 		flipPlacementCurrent(q, predPlane, p.DataPlane, p.Member)
 		if err := r.persistStatus(ctx, q); err != nil {
-			return false, fmt.Errorf("flipping status.placement.current to %s: %w", p.Member, err)
+			return fmt.Errorf("flipping status.placement.current to %s: %w", p.Member, err)
 		}
 		status.Placement.Current = append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Current...)
 		r.record(q, "Normal", "MemberReplaced", fmt.Sprintf(
 			"Member %s replaced by %s on %s; retiring the predecessor from raft", pred.Name, p.Member, p.DataPlane))
 		r.replacing(ctx, q, "member %s replaced by %s on %s", pred.Name, p.Member, p.DataPlane)
-		return false, nil
+		return nil
 	}
 
 	// Post-flip: the successor is current; the predecessor must be out of
 	// raft before its data is cleaned.
 	if memberByName(ml.Members, pred.Name) != nil {
 		r.replacing(ctx, q, "waiting for predecessor %s to leave the raft member list", pred.Name)
-		return false, nil
+		return nil
 	}
 	names := currentMemberNames(q)
 	if !raftNamesMatch(ml.Members, names) {
 		r.replacing(ctx, q, "waiting for the membership to settle at %d members", len(names))
-		return false, nil
+		return nil
 	}
 	baseline := idsOfNames(ml.Members, names)
 	if err := r.gateMember(ctx, q, cli, remote, p, baseline, target); err != nil {
-		return false, fmt.Errorf("health gate failed for %s: %w", p.Member, err)
+		return fmt.Errorf("health gate failed for %s: %w", p.Member, err)
 	}
 
 	// The predecessor is out of raft and the successor gated: delete the
 	// predecessor's Member so its finalizer cleans the data (hostPath
 	// wipe / claim delete — a replacement never retains it).
 	if err := predRemote.Delete(ctx, pred); err != nil && !apierrors.IsNotFound(err) {
-		return false, fmt.Errorf("deleting predecessor Member %s: %w", pred.Name, err)
+		return fmt.Errorf("deleting predecessor Member %s: %w", pred.Name, err)
 	}
 	// The in-flight record is spent: clear it, or a LATER roll that
 	// re-creates the name it points at (the -a/-b alternation makes that
@@ -766,13 +836,13 @@ func (r *EtcdClusterReconciler) driveSuccessor(ctx context.Context, q *etcdclust
 		base := qm.DeepCopy()
 		delete(qm.Annotations, successorOfAnnotation)
 		if err := remote.Patch(ctx, &qm, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("clearing the spent successor-of record of %s: %w", p.Member, err)
+			return fmt.Errorf("clearing the spent successor-of record of %s: %w", p.Member, err)
 		}
 	}
 	r.record(q, "Normal", "MemberRetired", fmt.Sprintf(
 		"Predecessor %s deleted after its replacement by %s; its finalizer cleans the data", pred.Name, p.Member))
 	r.replacing(ctx, q, "predecessor %s retired, succeeded by %s", pred.Name, p.Member)
-	return false, nil
+	return nil
 }
 
 // createSuccessor starts the next replacement: mint the successor's name
@@ -1681,9 +1751,9 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 	if err != nil {
 		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
 	}
-	snap, err := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
-	if err != nil {
-		return false, fmt.Sprintf("the quorum is not probeable: %v", err)
+	snap := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
+	if snap.MemberListErr != nil {
+		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr)
 	}
 	why := gateUnmet(&qm, memberByName(ml.Members, p.Member), snap, memberIDsOf(ml.Members), baseline,
 		targetImage, expectedVersion)

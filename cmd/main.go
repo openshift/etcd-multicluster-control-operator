@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -90,6 +91,9 @@ func main() {
 	var awsNLBMaxPool int
 	var maxConcurrentReconciles, dataplaneBurst int
 	var dataplaneQPS float64
+	var gapDebounce, zonePendingThreshold time.Duration
+	var autoReplaceMode string
+	var autoReplaceHostPathDebounce, autoReplacePVCDebounce time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -154,6 +158,24 @@ func main() {
 			"and the STS profile. The client-go default is 5.")
 	flag.IntVar(&dataplaneBurst, "dataplane-burst", controller.DefaultPlaneBurst,
 		"Request burst of each data-plane Kubernetes client. The client-go default is 10.")
+	flag.DurationVar(&gapDebounce, "dataplane-gap-debounce", controller.DefaultGapDebounce,
+		"How long a Dataplane that was Ready keeps its Ready condition while an operational "+
+			"probe fails (#59): the Available condition is immediate, but a plane losing Ready is a "+
+			"placement gap, and a transient blip must never churn a settled quorum.")
+	flag.DurationVar(&zonePendingThreshold, "dataplane-zone-pending-threshold", controller.DefaultZonePendingThreshold,
+		"How long a member pod on a data plane may stay Pending with PodScheduled=False before its "+
+			"availability zone reports Impaired and new placements skip it (#59).")
+	flag.StringVar(&autoReplaceMode, "auto-replace-mode", etcdclusterv1alpha1.AutoReplaceEnabled,
+		"Fleet default for how the operator responds to a sustained single-member failure (#24): "+
+			"Enabled replaces the member automatically, SuggestOnly only reports a recommendation, "+
+			"Disabled turns the response off. An EtcdCluster's spec.autoReplace overrides it per quorum.")
+	flag.DurationVar(&autoReplaceHostPathDebounce, "auto-replace-hostpath-debounce",
+		controller.DefaultAutoReplaceHostPathDebounce,
+		"How long a failed hostPath member (its node gone or NotReady, #24) must stay failed before a "+
+			"same-plane replacement may act.")
+	flag.DurationVar(&autoReplacePVCDebounce, "auto-replace-pvc-debounce", controller.DefaultAutoReplacePVCDebounce,
+		"How long a failed PVC-backed member must stay failed — including its re-advertise and volume "+
+			"reattach window (#24) — before an escalation may act.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -186,6 +208,11 @@ func main() {
 	planeLimits, err := throughputOptions(maxConcurrentReconciles, dataplaneQPS, dataplaneBurst)
 	if err != nil {
 		setupLog.Error(err, "Invalid throughput flags")
+		os.Exit(1)
+	}
+	if err := availabilityOptions(gapDebounce, zonePendingThreshold,
+		autoReplaceHostPathDebounce, autoReplacePVCDebounce, autoReplaceMode); err != nil {
+		setupLog.Error(err, "Invalid availability flags")
 		os.Exit(1)
 	}
 	var nlbClient awsnlb.Client
@@ -313,27 +340,32 @@ func main() {
 	setupLog.Info("Control-plane cluster identity", "clusterID", clusterID)
 
 	if err := (&controller.EtcdClusterReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		AWSNLB:                  awsnlbCfg,
-		NLBClient:               nlbClient,
-		PortRange:               portRange,
-		MaxNLBPool:              awsNLBMaxPool,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-		PlaneLimits:             planeLimits,
-		AWSRegion:               awsRegion,
-		AWSSTSRoleARN:           awsSTSRoleARN,
-		ClusterID:               clusterID,
+		Client:                      mgr.GetClient(),
+		Scheme:                      mgr.GetScheme(),
+		AWSNLB:                      awsnlbCfg,
+		NLBClient:                   nlbClient,
+		PortRange:                   portRange,
+		MaxNLBPool:                  awsNLBMaxPool,
+		MaxConcurrentReconciles:     maxConcurrentReconciles,
+		PlaneLimits:                 planeLimits,
+		AWSRegion:                   awsRegion,
+		AWSSTSRoleARN:               awsSTSRoleARN,
+		ClusterID:                   clusterID,
+		AutoReplaceMode:             autoReplaceMode,
+		AutoReplaceHostPathDebounce: autoReplaceHostPathDebounce,
+		AutoReplacePVCDebounce:      autoReplacePVCDebounce,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
 	}
 	if err := (&controller.DataplaneReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		AWSRegion:     awsRegion,
-		AWSSTSRoleARN: awsSTSRoleARN,
-		PlaneLimits:   planeLimits,
+		Client:               mgr.GetClient(),
+		Scheme:               mgr.GetScheme(),
+		AWSRegion:            awsRegion,
+		AWSSTSRoleARN:        awsSTSRoleARN,
+		PlaneLimits:          planeLimits,
+		GapDebounce:          gapDebounce,
+		ZonePendingThreshold: zonePendingThreshold,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "dataplane")
 		os.Exit(1)
@@ -443,6 +475,40 @@ func throughputOptions(maxConcurrent int, qps float64, burst int) (controller.Pl
 		return controller.PlaneLimits{}, fmt.Errorf("--dataplane-burst %d must be at least 1", burst)
 	}
 	return controller.PlaneLimits{QPS: float32(qps), Burst: burst}, nil
+}
+
+// availabilityOptions validates the availability-probing and auto-replace
+// flags (#59, #24, ADR-0052): a non-positive duration would mean a plane
+// flips Ready=False on its first blip (churning settled quorums) or a
+// member is replaced before its failure is sustained, and an unknown
+// auto-replace mode would silently fall back to the fleet default — the
+// operator refuses all three at startup.
+func availabilityOptions(gapDebounce, zonePendingThreshold, hostPathDebounce, pvcDebounce time.Duration,
+	autoReplaceMode string) error {
+
+	for _, flagValue := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{name: "--dataplane-gap-debounce", d: gapDebounce},
+		{name: "--dataplane-zone-pending-threshold", d: zonePendingThreshold},
+		{name: "--auto-replace-hostpath-debounce", d: hostPathDebounce},
+		{name: "--auto-replace-pvc-debounce", d: pvcDebounce},
+	} {
+		if flagValue.d <= 0 {
+			return fmt.Errorf("%s %s must be a positive duration", flagValue.name, flagValue.d)
+		}
+	}
+	switch autoReplaceMode {
+	case etcdclusterv1alpha1.AutoReplaceEnabled,
+		etcdclusterv1alpha1.AutoReplaceSuggestOnly,
+		etcdclusterv1alpha1.AutoReplaceDisabled:
+	default:
+		return fmt.Errorf("--auto-replace-mode %q must be %s, %s or %s",
+			autoReplaceMode, etcdclusterv1alpha1.AutoReplaceEnabled,
+			etcdclusterv1alpha1.AutoReplaceSuggestOnly, etcdclusterv1alpha1.AutoReplaceDisabled)
+	}
+	return nil
 }
 
 func cacheOptions(namespace string) cache.Options {

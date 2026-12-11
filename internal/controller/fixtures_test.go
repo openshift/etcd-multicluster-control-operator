@@ -48,6 +48,15 @@ const (
 	// reconciler: they run outside envtest, so no kube-system UID exists to
 	// read, and every fleet-global name is derived from it (#54).
 	testClusterID = "test-cluster"
+	// testHealthHealthy and testHealthUnreachable are the fake snapshots'
+	// health and endpoint-error strings, shared with the suites that assert
+	// them (goconst counts them together with the update engine's own
+	// fixtures).
+	testHealthHealthy     = "Healthy"
+	testHealthUnreachable = "unreachable"
+	// testDataplaneReadyReason is the Dataplane Ready condition's reason
+	// in the #24 plane fixtures.
+	testDataplaneReadyReason = "Ready"
 )
 
 // managementClusterID is the envtest management cluster's kube-system

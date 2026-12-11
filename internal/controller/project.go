@@ -147,14 +147,31 @@ func (r *EtcdClusterReconciler) projectMembers(ctx context.Context, q *etcdclust
 		}
 	}
 
+	anyUnreachable := false
 	for _, p := range placements {
 		if p.Retiring {
-			continue // its projection is deleted with its member, not re-ensured
+			// Its projection is deleted with its member, not re-ensured.
+			// An unreachable retiring member is skipped the same way: its
+			// cleanup runs in cleanupRetiredPlanes once the plane answers
+			// again (Defect A) — its raft entry left through the
+			// membership engine regardless.
+			continue
+		}
+		if p.Unreachable {
+			// Defect A: the member's plane cannot be resolved, so its
+			// projection cannot be ensured. Continue projecting reachable
+			// planes and mark not-ready with no error — an unreachable plane
+			// is not a projection failure, and health reporting owns it.
+			anyUnreachable = true
+			continue
 		}
 		dp := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
 		if err := r.projectMember(ctx, q, dp, p, initialCluster, state, false, targetGroupARN); err != nil {
 			return false, err
 		}
+	}
+	if anyUnreachable {
+		return false, nil
 	}
 	for _, p := range placements {
 		if !p.Retiring && !p.adopted() {

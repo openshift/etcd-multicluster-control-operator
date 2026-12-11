@@ -21,6 +21,10 @@ spec:
       jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
       type: string
+    - description: Whether the plane passes every operational health probe
+      jsonPath: .status.conditions[?(@.type=='Available')].status
+      name: Available
+      type: string
     - description: etcd members the data plane hosts, from every hub
       jsonPath: .status.members
       name: Members
@@ -387,10 +391,12 @@ spec:
               conditions:
                 description: |-
                   conditions represent the observed state of the data plane. Ready
-                  reports whether its kubeconfig resolves and its API answers.
-                  Evacuating and EvacuationBlocked report progress while the
-                  Dataplane is being deleted. The list must contain at least one and
-                  at most 8 entries.
+                  reports whether the plane stays reachable, debounced through
+                  --dataplane-gap-debounce (#59, ADR-0052); Available reports the
+                  immediate verdict of every operational probe and gates NEW
+                  placements. Evacuating and EvacuationBlocked report progress while
+                  the Dataplane is being deleted. The list must contain at least one
+                  and at most 16 entries.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -445,7 +451,7 @@ spec:
                   - status
                   - type
                   type: object
-                maxItems: 8
+                maxItems: 16
                 minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
@@ -479,6 +485,21 @@ spec:
                     in. The item is a local type, never an external one, so the CRD schema
                     stays closed.
                   properties:
+                    availability:
+                      description: |-
+                        availability is the zone's scheduling health, observed from the
+                        plane's own member pods (#59, ADR-0052): Available when the zone
+                        schedules member pods, Impaired when a member pod has been stuck
+                        Pending with PodScheduled=False (unschedulable, or pending beyond
+                        the operator's --dataplane-zone-pending-threshold). New placements
+                        skip an Impaired zone. Absent while the plane cannot be read or its
+                        probes fail. Must be Available or Impaired when set.
+                      enum:
+                      - Available
+                      - Impaired
+                      maxLength: 32
+                      minLength: 1
+                      type: string
                     id:
                       description: |-
                         id is the physical zone identity (for example use2-az1), stable

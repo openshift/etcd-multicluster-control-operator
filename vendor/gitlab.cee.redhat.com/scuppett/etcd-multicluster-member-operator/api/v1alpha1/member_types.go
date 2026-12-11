@@ -62,6 +62,26 @@ func DefaultDataDir(clusterName, memberName string) string {
 // side would silently turn the keep into a wipe of retained data.
 const AnnotationReplacedFrom = "etcd-multicluster.managed.openshift.io/replaced-from"
 
+// AnnotationPaused is the quorum-loss recovery runbook's per-object pause
+// (#21, ADR-0052 in the design repository): set to "true" on a Member it
+// halts the data-plane operator's reconciliation of that one object — no
+// pod, Service, PVC or bootstrap ConfigMap is created, deleted or
+// mutated — so a human recovery can act on the survivor's data while
+// nothing undoes their work. Pausing one object never touches the
+// operator itself or any other quorum sharing the data plane. Removing
+// the annotation resumes reconciliation, and deletion is never blocked:
+// the deletion finalizer runs ahead of the pause check, so a paused
+// Member still goes away cleanly. Like AnnotationReplacedFrom it is a
+// contract between the two operators (control annotates EtcdClusters
+// with its own copy), so the key is defined once, here.
+const AnnotationPaused = "etcd-multicluster.managed.openshift.io/paused"
+
+// ConditionPaused is the Member condition reported while reconciliation
+// is halted by the pause annotation (#21, ADR-0052 in the design
+// repository): True while the annotation says "true", and absent once it
+// is removed.
+const ConditionPaused = "Paused"
+
 // MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
