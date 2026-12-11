@@ -20,9 +20,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -51,6 +54,51 @@ const (
 	// zoneTimeout bounds one zone hydration: a cold lookup is an
 	// assume-role, DescribeCluster and DescribeSubnets in sequence.
 	zoneTimeout = 20 * time.Second
+)
+
+// The operational availability probes of #59 (ADR-0052) and their knobs.
+const (
+	// requeueProbeFast polls a debounced failure so a sustained outage is
+	// declared promptly after the debounce elapses, not on the steady
+	// 30s poll.
+	requeueProbeFast = 10 * time.Second
+
+	// DefaultGapDebounce is the default of --dataplane-gap-debounce: how
+	// long a plane that was Ready keeps Ready while probes fail, so a
+	// transient blip never churns a settled quorum.
+	DefaultGapDebounce = 90 * time.Second
+
+	// DefaultZonePendingThreshold is the default of
+	// --dataplane-zone-pending-threshold: how long a member pod stuck
+	// Pending marks its zone Impaired.
+	DefaultZonePendingThreshold = 3 * time.Minute
+
+	// memberOperatorName and the fleet-standard object names of the
+	// data-plane member operator the probes read (#59). The RBAC grants
+	// for these reads live in the data planes' control role.
+	memberOperatorName           = "etcd-multicluster-member-operator"
+	memberOperatorNamespace      = memberOperatorName
+	memberOperatorDeployment     = memberOperatorName + "-controller-manager"
+	memberOperatorWebhookService = memberOperatorName + "-webhook-service"
+
+	// endpointSliceServiceLabel names the Service an EndpointSlice belongs
+	// to; the webhook probe selects the member operator's webhook slices by
+	// it.
+	endpointSliceServiceLabel = "kubernetes.io/service-name"
+
+	// memberManagedByLabel is the label the member operator stamps on the
+	// member pods; the zone-health probe lists by it.
+	memberManagedByLabel = "app.kubernetes.io/managed-by"
+	// memberNameLabel names the Member a member pod belongs to; the
+	// zone-health probe falls back to the Member's spec.zone through it.
+	memberNameLabel = "etcd-multicluster.managed.openshift.io/member"
+
+	// Failure reasons of the Available and Ready conditions (#59).
+	reasonAPIServerUnreachable = "APIServerUnreachable"
+	reasonMemberOperatorDown   = "MemberOperatorUnavailable"
+	reasonWebhookDown          = "WebhookUnavailable"
+	reasonOperational          = "Operational"
+	reasonDegradedTransient    = "DegradedTransient"
 )
 
 // DataplaneReconciler keeps a Dataplane's status current and, once the
@@ -85,6 +133,94 @@ type DataplaneReconciler struct {
 	// PlaneLimits is the operator's --dataplane-qps/--dataplane-burst, applied
 	// to the clients this reconciler builds to probe its planes (#36).
 	PlaneLimits PlaneLimits
+
+	// GapDebounce is the operator's --dataplane-gap-debounce (#59,
+	// ADR-0052): how long a plane that was Ready keeps its Ready condition
+	// while an operational probe fails, so a transient blip never churns a
+	// settled quorum through planeGapped. Zero keeps the default.
+	GapDebounce time.Duration
+
+	// ZonePendingThreshold is the operator's
+	// --dataplane-zone-pending-threshold (#59, OD-4): how long a member pod
+	// stuck Pending with PodScheduled=False marks its zone Impaired. Zero
+	// keeps the default.
+	ZonePendingThreshold time.Duration
+
+	// failureSince records, per Dataplane, when the current run of probe
+	// failures started (#59): the anchor of that plane's gap debounce.
+	failureMu    sync.Mutex
+	failureSince map[string]time.Time
+
+	// now is the clock seam the debounce and zone-threshold tests inject;
+	// nil uses time.Now.
+	now func() time.Time
+}
+
+// clock resolves the time seam.
+func (r *DataplaneReconciler) clock() time.Time {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// gapDebounce resolves the effective gap debounce (--dataplane-gap-debounce,
+// #59); zero keeps the default.
+func (r *DataplaneReconciler) gapDebounce() time.Duration {
+	if r.GapDebounce > 0 {
+		return r.GapDebounce
+	}
+	return DefaultGapDebounce
+}
+
+// zonePendingThreshold resolves the effective zone pending threshold
+// (--dataplane-zone-pending-threshold, #59); zero keeps the default.
+func (r *DataplaneReconciler) zonePendingThreshold() time.Duration {
+	if r.ZonePendingThreshold > 0 {
+		return r.ZonePendingThreshold
+	}
+	return DefaultZonePendingThreshold
+}
+
+// rememberFailure returns when this Dataplane's current run of probe
+// failures started, recording now on the first failure of the run (#59).
+func (r *DataplaneReconciler) rememberFailure(name string) time.Time {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	since := r.clockLocked()
+	if r.failureSince == nil {
+		r.failureSince = map[string]time.Time{}
+	}
+	if _, ok := r.failureSince[name]; !ok {
+		r.failureSince[name] = since
+	}
+	return r.failureSince[name]
+}
+
+// forgetFailure clears the debounce anchor once the plane recovers or its
+// gap has been declared (#59): the map never outgrows the fleet.
+func (r *DataplaneReconciler) forgetFailure(name string) {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	delete(r.failureSince, name)
+}
+
+// clockLocked is clock for callers already holding failureMu; the injected
+// seam is read without relocking.
+func (r *DataplaneReconciler) clockLocked() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// planeProbeFailure is one operational probe's failure report (#59): the
+// condition reason it surfaces as and the message that names it.
+type planeProbeFailure struct {
+	reason  string
+	message string
 }
 
 // +kubebuilder:rbac:groups=etcd-multicluster.managed.openshift.io,resources=dataplanes,verbs=get;list;watch;update;patch
@@ -121,39 +257,253 @@ func (r *DataplaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return r.evacuate(ctx, &dp, clusters.Items, clustersPlacedOn(clusters.Items, dp.Name))
 }
 
-// reconcileActive records whether the Dataplane's API answers, how many
-// members it hosts, and — per reconciled zone — how many it hosts there
-// (#53, ADR-0048).
+// reconcileActive records the Dataplane's operational availability (#59,
+// ADR-0052): how many members it hosts, whether its data-plane member
+// operator and its webhook are up, and — per reconciled zone — how many
+// members it hosts there (#53, ADR-0048) and whether the zone schedules
+// member pods.
+//
+// Available is the immediate verdict of every probe and gates NEW
+// placements; Ready is the same truth debounced through
+// --dataplane-gap-debounce, because a plane losing Ready is a placement
+// GAP — target planes move, members retire — and a transient blip must
+// never churn a settled quorum. A plane that was never Ready reports a
+// failure immediately; a plane that was Ready keeps Ready=True
+// (DegradedTransient) until the debounce elapses, then flips.
 func (r *DataplaneReconciler) reconcileActive(ctx context.Context, dp *etcdclusterv1alpha1.Dataplane) (ctrl.Result, error) {
 
 	before := dp.Status.DeepCopy()
 	r.hydrateZones(ctx, dp)
+
+	var failure *planeProbeFailure
 	total, byZone, err := r.countMembers(ctx, dp)
 	if err != nil {
+		failure = &planeProbeFailure{reason: reasonAPIServerUnreachable, message: err.Error()}
 		dp.Status.Members = nil
 		for i := range dp.Status.Zones {
 			dp.Status.Zones[i].Members = nil
+			dp.Status.Zones[i].Availability = ""
 		}
-		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
-			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
-			Reason: "Unreachable", Message: err.Error(), ObservedGeneration: dp.Generation,
-		})
 	} else {
+		// The member counts were read from the plane itself, so they stand
+		// whatever the operational probes say about new placements.
 		dp.Status.Members = &total
 		for i := range dp.Status.Zones {
 			count := byZone[dp.Status.Zones[i].Name]
 			dp.Status.Zones[i].Members = &count
 		}
+		remote, rerr := r.dataplane.dpClient(ctx, r.freshReader(), dp)
+		// countMembers read through the same cache a moment ago, so a
+		// failure here is the same unreachable plane.
+		if rerr != nil {
+			failure = &planeProbeFailure{reason: reasonAPIServerUnreachable, message: rerr.Error()}
+		} else {
+			failure = r.probeOperationalHealth(ctx, dp, remote)
+		}
+		if failure == nil {
+			r.probeZoneHealth(ctx, dp, remote)
+		} else {
+			// No probe verdict, no zone verdict: an impaired-zone report
+			// is only meaningful on a plane whose probes pass.
+			for i := range dp.Status.Zones {
+				dp.Status.Zones[i].Availability = ""
+			}
+		}
+	}
+
+	requeue := requeueSteady
+	meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+		Type: etcdclusterv1alpha1.ConditionDataplaneAvailable, Status: boolToCondition(failure == nil),
+		Reason:  failureReasonOr(failure, reasonOperational),
+		Message: availableMessage(dp, failure), ObservedGeneration: dp.Generation,
+	})
+	if failure == nil {
+		r.forgetFailure(dp.Name)
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
-			Reason: "Reachable", Message: "kubeconfig resolves and the data plane API answers",
+			Reason: "Reachable", Message: "the data plane passes every operational probe",
 			ObservedGeneration: dp.Generation,
 		})
+	} else if !dataplaneReady(dp) {
+		// The plane was never Ready (or its gap is already declared): the
+		// failure is reported at once, no debounce to run.
+		r.forgetFailure(dp.Name)
+		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
+			Reason: failure.reason, Message: failure.message, ObservedGeneration: dp.Generation,
+		})
+	} else {
+		since := r.rememberFailure(dp.Name)
+		elapsed := r.clock().Sub(since)
+		if remaining := r.gapDebounce() - elapsed; remaining > 0 {
+			// The debounce window holds Ready so a settled quorum keeps
+			// serving where it is; the fast requeue declares a sustained
+			// outage promptly after the window elapses.
+			meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+				Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
+				Reason: reasonDegradedTransient,
+				Message: fmt.Sprintf("%s; probe failures for %s, holding Ready until the %s gap debounce elapses (%s remaining)",
+					failure.message, elapsed.Round(time.Second), r.gapDebounce(), remaining.Round(time.Second)),
+				ObservedGeneration: dp.Generation,
+			})
+			requeue = requeueProbeFast
+		} else {
+			r.forgetFailure(dp.Name)
+			meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+				Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionFalse,
+				Reason: failure.reason, Message: failure.message, ObservedGeneration: dp.Generation,
+			})
+		}
 	}
 	if err := r.updateStatus(ctx, dp, before); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// boolToCondition renders a boolean verdict as a condition status
+// (booleans are forbidden in the API; the condition carries them,
+// ADR-0020).
+func boolToCondition(ok bool) metav1.ConditionStatus {
+	if ok {
+		return metav1.ConditionTrue
+	}
+	return metav1.ConditionFalse
+}
+
+// failureReasonOr picks the failure's reason or the pass reason.
+func failureReasonOr(failure *planeProbeFailure, pass string) string {
+	if failure != nil {
+		return failure.reason
+	}
+	return pass
+}
+
+// availableMessage composes the Available condition's message.
+func availableMessage(dp *etcdclusterv1alpha1.Dataplane, failure *planeProbeFailure) string {
+	if failure != nil {
+		return failure.message
+	}
+	return fmt.Sprintf("the data plane API answers, the member operator deployment is up and its webhook has a ready endpoint on %s", dp.Name)
+}
+
+// probeOperationalHealth runs the operational probes of #59 (ADR-0052)
+// against a reachable plane client: the data-plane member operator's
+// deployment must be up (--dataplane-gap-debounce's MemberOperatorUnavailable
+// probe) and its admission webhook must expose a ready endpoint
+// (WebhookUnavailable) — without both, this operator cannot create or
+// admit a new member on the plane, so it is not eligible for new
+// placements. nil means every probe passed.
+func (r *DataplaneReconciler) probeOperationalHealth(ctx context.Context,
+	dp *etcdclusterv1alpha1.Dataplane, remote client.Client) *planeProbeFailure {
+
+	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	var deploy appsv1.Deployment
+	err := remote.Get(cctx, client.ObjectKey{
+		Namespace: memberOperatorNamespace, Name: memberOperatorDeployment}, &deploy)
+	switch {
+	case apierrors.IsNotFound(err):
+		return &planeProbeFailure{reason: reasonMemberOperatorDown, message: fmt.Sprintf(
+			"deployment %s/%s not found on %s", memberOperatorNamespace, memberOperatorDeployment, dp.Name)}
+	case err != nil:
+		return &planeProbeFailure{reason: reasonMemberOperatorDown, message: fmt.Sprintf(
+			"reading deployment %s/%s on %s: %v", memberOperatorNamespace, memberOperatorDeployment, dp.Name, err)}
+	case deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == 0:
+		return &planeProbeFailure{reason: reasonMemberOperatorDown, message: fmt.Sprintf(
+			"deployment %s/%s on %s is scaled to 0", memberOperatorNamespace, memberOperatorDeployment, dp.Name)}
+	case deploy.Status.ReadyReplicas < 1:
+		return &planeProbeFailure{reason: reasonMemberOperatorDown, message: fmt.Sprintf(
+			"deployment %s/%s on %s has no ready replicas", memberOperatorNamespace, memberOperatorDeployment, dp.Name)}
+	}
+
+	var slices discoveryv1.EndpointSliceList
+	if err := remote.List(cctx, &slices, client.InNamespace(memberOperatorNamespace),
+		client.MatchingLabels{endpointSliceServiceLabel: memberOperatorWebhookService}); err != nil {
+		return &planeProbeFailure{reason: reasonWebhookDown, message: fmt.Sprintf(
+			"listing EndpointSlices of service %s/%s on %s: %v",
+			memberOperatorNamespace, memberOperatorWebhookService, dp.Name, err)}
+	}
+	for i := range slices.Items {
+		for _, ep := range slices.Items[i].Endpoints {
+			if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
+				return nil
+			}
+		}
+	}
+	return &planeProbeFailure{reason: reasonWebhookDown, message: fmt.Sprintf(
+		"service %s/%s on %s has no ready endpoint", memberOperatorNamespace, memberOperatorWebhookService, dp.Name)}
+}
+
+// probeZoneHealth observes each reconciled zone's scheduling health (#59,
+// OD-4) from the plane's own member pods: a pod the member operator
+// manages, stuck Pending with PodScheduled=False — unschedulable, or
+// pending longer than --dataplane-zone-pending-threshold — marks its zone
+// Impaired; every other reconciled zone reads Available. The zone is the
+// pod's topology.kubernetes.io/zone node selector, falling back to its
+// Member's immutable spec.zone. Pure Kubernetes primitives — no cloud CRD
+// coupling — so it works uniformly on EKS Auto Mode, ROSA and kind. A pod
+// list that cannot be read clears the report: an unobserved zone is never
+// guessed impaired, and never guessed Available either.
+func (r *DataplaneReconciler) probeZoneHealth(ctx context.Context,
+	dp *etcdclusterv1alpha1.Dataplane, remote client.Client) {
+
+	if len(dp.Status.Zones) == 0 {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var pods corev1.PodList
+	if err := remote.List(cctx, &pods, client.MatchingLabels{memberManagedByLabel: memberOperatorName}); err != nil {
+		logf.FromContext(ctx).Error(err, "Zone health probe failed; zone availability not reported", "dataplane", dp.Name)
+		for i := range dp.Status.Zones {
+			dp.Status.Zones[i].Availability = ""
+		}
+		return
+	}
+	impaired := map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase != corev1.PodPending || !podUnschedulable(pod, r.zonePendingThreshold(), r.clock()) {
+			continue
+		}
+		if zone := pod.Spec.NodeSelector[corev1.LabelTopologyZone]; zone != "" {
+			impaired[zone] = true
+			continue
+		}
+		// A pod projected before its zone was pinned: the zone comes from
+		// the Member's immutable spec.zone.
+		var m memberv1alpha1.Member
+		if name := pod.Labels[memberNameLabel]; name != "" {
+			if err := remote.Get(cctx, client.ObjectKey{Namespace: pod.Namespace, Name: name}, &m); err == nil && m.Spec.Zone != "" {
+				impaired[m.Spec.Zone] = true
+			}
+		}
+	}
+	for i := range dp.Status.Zones {
+		if impaired[dp.Status.Zones[i].Name] {
+			dp.Status.Zones[i].Availability = etcdclusterv1alpha1.ZoneAvailabilityImpaired
+		} else {
+			dp.Status.Zones[i].Availability = etcdclusterv1alpha1.ZoneAvailabilityAvailable
+		}
+	}
+}
+
+// podUnschedulable reports whether a Pending pod is stuck: its
+// PodScheduled condition is False and either the scheduler already
+// refused it (Unschedulable) or it has been waiting beyond the threshold
+// (#59, OD-4).
+func podUnschedulable(pod *corev1.Pod, threshold time.Duration, now time.Time) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type != corev1.PodScheduled || cond.Status != corev1.ConditionFalse {
+			continue
+		}
+		return cond.Reason == corev1.PodReasonUnschedulable ||
+			!cond.LastTransitionTime.IsZero() && now.Sub(cond.LastTransitionTime.Time) >= threshold
+	}
+	return false
 }
 
 // hydrateZones records the availability zones an STS-profile plane can

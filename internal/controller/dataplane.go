@@ -24,7 +24,9 @@ import (
 	"strings"
 	"sync"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -443,10 +445,18 @@ func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 }
 
 // remoteScheme is the API surface control needs on data planes: core
-// (nodes, secrets, namespaces) and Member.
+// (nodes, secrets, namespaces, pods), apps (the member-operator
+// deployment probe, #59), discovery (the member-operator webhook's
+// EndpointSlices, #59) and Member.
 func remoteScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	if err := corev1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := appsv1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := discoveryv1.AddToScheme(s); err != nil {
 		panic(err)
 	}
 	if err := memberv1alpha1.AddToScheme(s); err != nil {

@@ -215,8 +215,8 @@ func buildFleetLoad(dps []etcdclusterv1alpha1.Dataplane, clusters []etcdclusterv
 	}
 	for i := range dps {
 		d := &dps[i]
-		if !d.DeletionTimestamp.IsZero() || !dataplaneReady(d) {
-			continue // an unreachable plane keeps no load: it places nothing new
+		if !d.DeletionTimestamp.IsZero() || !dataplaneAvailable(d) {
+			continue // an unavailable plane keeps no load: it places nothing new
 		}
 		// The plane's own count is the truth every hub agrees on; the
 		// unprojected admissions are what the 30s poll has not seen yet;
@@ -279,12 +279,14 @@ func candidateOrder(a, b slotCandidate) int {
 }
 
 // rejectedPlane records why one plane cannot host the quorum's next
-// member: the zones it offered when the policy found none free, or a
-// free-text reason (a member name that cannot be minted on it).
+// member: the zones it offered when the policy found none free, the zones
+// dropped because the plane reports them Impaired (#59), or a free-text
+// reason (a member name that cannot be minted on it).
 type rejectedPlane struct {
-	plane  string
-	zones  []string // nil when the plane reports no zones at all
-	reason string   // set for rejections that are not about zones
+	plane    string
+	zones    []string // free zones offered but all occupied; nil when the plane reports none
+	impaired []string // zones dropped because the plane reports them Impaired (#59)
+	reason   string   // set for rejections that are not about zones
 }
 
 // placementSelector is the one load-aware candidate evaluator behind
@@ -385,17 +387,21 @@ func (s *placementSelector) pop() (placementChoice, bool) {
 }
 
 // buildQueue enumerates every (plane, zone) slot the quorum's next member
-// can take: planes that are Ready, not deleting, not the retiring one
-// and not already hosting a member of the quorum. Under clusterZone a
-// plane without reconciled zones is rejected, and so is every zone a
-// surviving member holds (strict); under cluster a zoneless plane stays
-// eligible and an occupied zone only soft-loses its tie, so a fleet with
-// fewer zones than members still places.
+// can take: planes whose Available condition is True (#59: immediate
+// operational verdict — a plane whose data-plane operator or webhook is
+// down cannot host a new member), not deleting, not the retiring one and
+// not already hosting a member of the quorum. A zone the plane reports
+// Impaired (#59: a member pod stuck Pending beyond the threshold) is
+// never offered, whichever the policy. Under clusterZone a plane without
+// reconciled zones is rejected, and so is every zone a surviving member
+// holds (strict); under cluster a zoneless plane stays eligible and an
+// occupied zone only soft-loses its tie, so a fleet with fewer zones
+// than members still places.
 func (s *placementSelector) buildQueue() []slotCandidate {
 	var queue []slotCandidate
 	for i := range s.dps {
 		d := &s.dps[i]
-		if d.Name == s.retiring || s.held[d.Name] || !d.DeletionTimestamp.IsZero() || !dataplaneReady(d) {
+		if d.Name == s.retiring || s.held[d.Name] || !d.DeletionTimestamp.IsZero() || !dataplaneAvailable(d) {
 			continue
 		}
 		s.anyEligible = true
@@ -410,8 +416,21 @@ func (s *placementSelector) buildQueue() []slotCandidate {
 			queue = append(queue, slotCandidate{plane: d.Name, planeLoad: s.load.plane[d.Name]})
 			continue
 		}
-		offered := zoneNames(d.Status.Zones)
-		for _, z := range offered {
+		var usable, impaired []string
+		for _, z := range zoneNames(d.Status.Zones) {
+			if zoneImpaired(d, z) {
+				impaired = append(impaired, z)
+				continue // an Impaired zone schedules nothing new (#59)
+			}
+			usable = append(usable, z)
+		}
+		if len(usable) == 0 {
+			// Every reconciled zone is Impaired: the whole plane is a
+			// zone-shaped refusal, whatever the policy (#59).
+			s.reject(rejectedPlane{plane: d.Name, impaired: impaired})
+			continue
+		}
+		for _, z := range usable {
 			if s.clusterZone && s.occupied[z] {
 				continue // a zone a surviving member holds is never reused
 			}
@@ -426,11 +445,39 @@ func (s *placementSelector) buildQueue() []slotCandidate {
 				fleetZoneLoad: s.load.zone[z],
 			})
 		}
-		if s.clusterZone && !s.anyZoneFree(offered) {
-			s.reject(rejectedPlane{plane: d.Name, zones: offered})
+		if s.clusterZone && !s.anyZoneFree(usable) {
+			s.reject(rejectedPlane{plane: d.Name, zones: usable, impaired: impaired})
 		}
 	}
 	return queue
+}
+
+// zoneImpaired reports whether the plane's zone entry carries the
+// Impaired availability verdict of #59 (its value is absent while the
+// plane could not be probed — never guessed either way).
+func zoneImpaired(d *etcdclusterv1alpha1.Dataplane, zone string) bool {
+	for i := range d.Status.Zones {
+		if d.Status.Zones[i].Name == zone {
+			return d.Status.Zones[i].Availability == etcdclusterv1alpha1.ZoneAvailabilityImpaired
+		}
+	}
+	return false
+}
+
+// dataplaneAvailable reports whether the plane is eligible for NEW
+// placements (#59, ADR-0052): Available=True when the condition has been
+// populated — a reconciler probing the member operator, its webhook and
+// the API writes it every pass — or, for a pre-upgrade object no such
+// reconciler has reported on yet, Ready=True: availability tracking falls
+// back to reachability during the rollout so existing fleets keep
+// placing. This is deliberately NOT what planeGapped reads: a gapped
+// plane loses its members, and only the debounced Ready condition may
+// declare a gap.
+func dataplaneAvailable(d *etcdclusterv1alpha1.Dataplane) bool {
+	if cond := meta.FindStatusCondition(d.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneAvailable); cond != nil {
+		return cond.Status == metav1.ConditionTrue
+	}
+	return dataplaneReady(d)
 }
 
 // anyZoneFree reports whether the plane offers a zone the quorum does
@@ -461,7 +508,7 @@ func (s *placementSelector) admit(c slotCandidate) {
 
 func (s *placementSelector) reject(r rejectedPlane) {
 	if r.reason == "" {
-		s.zoneBlocked = true // a zone-shaped rejection: no reconciled zones, or none free
+		s.zoneBlocked = true // a zone-shaped rejection: no reconciled zones, none free, or all impaired (#59)
 	}
 	s.rejected[r.plane] = r
 }
@@ -489,8 +536,12 @@ func (s *placementSelector) choiceDetail() string {
 		switch {
 		case r.reason != "":
 			entries = append(entries, r.reason)
-		case r.zones == nil:
+		case r.zones == nil && len(r.impaired) == 0:
 			entries = append(entries, fmt.Sprintf("%s (no reconciled zones)", r.plane))
+		case len(r.impaired) > 0 && len(r.zones) == 0:
+			entries = append(entries, fmt.Sprintf("%s (impaired zones: %s)", r.plane, strings.Join(r.impaired, ",")))
+		case len(r.impaired) > 0:
+			entries = append(entries, fmt.Sprintf("%s (%s; impaired zones: %s)", r.plane, strings.Join(r.zones, ","), strings.Join(r.impaired, ",")))
 		default:
 			entries = append(entries, fmt.Sprintf("%s (%s)", r.plane, strings.Join(r.zones, ",")))
 		}
@@ -511,6 +562,11 @@ func (s *placementSelector) foundingReasons() []string {
 	for _, r := range rejections {
 		if r.reason != "" {
 			reasons = append(reasons, r.reason)
+			continue
+		}
+		if len(r.impaired) > 0 && len(r.zones) == 0 {
+			reasons = append(reasons, fmt.Sprintf("no availability zone available for a member on %s: the plane reports every zone impaired ([%s])",
+				r.plane, strings.Join(r.impaired, " ")))
 			continue
 		}
 		reasons = append(reasons, (&noZoneAvailableError{

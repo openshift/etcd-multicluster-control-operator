@@ -20,11 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +40,32 @@ import (
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
 	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
 )
+
+// operationalPlaneObjects returns the fleet-standard objects the #59
+// operational probes read on a healthy data plane: the member-operator
+// deployment with one ready replica and its webhook service's ready
+// EndpointSlice. Fake plane fixtures seed them so a reachable plane
+// passes the probes; the assertions without them are the probe-failure
+// specs below.
+func operationalPlaneObjects() []client.Object {
+	one := int32(1)
+	ready := true
+	return []client.Object{
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: memberOperatorNamespace, Name: memberOperatorDeployment},
+			Spec:       appsv1.DeploymentSpec{Replicas: &one},
+			Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+		},
+		&discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: memberOperatorNamespace, Name: memberOperatorWebhookService + "-abc",
+				Labels: map[string]string{endpointSliceServiceLabel: memberOperatorWebhookService},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+		},
+	}
+}
 
 // fakeZoneResolver stands in for awssts.ResolveZones.
 type fakeZoneResolver struct {
@@ -144,6 +173,91 @@ var _ = Describe("Dataplane replacement selection", func() {
 			dpWith(fixtureDP4, metav1.ConditionTrue, false),
 		}
 		Expect(pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP4))
+	})
+
+	// dpAvailable stamps a Dataplane with an Available condition (#59):
+	// the operational verdict a probing reconciler writes every pass.
+	dpAvailable := func(dp etcdclusterv1alpha1.Dataplane, status metav1.ConditionStatus) etcdclusterv1alpha1.Dataplane {
+		dp.Status.Conditions = append(dp.Status.Conditions, metav1.Condition{
+			Type: etcdclusterv1alpha1.ConditionDataplaneAvailable, Status: status,
+		})
+		return dp
+	}
+
+	// zoneImpair sets the Impaired availability verdict on one zone (#59).
+	zoneImpair := func(dp etcdclusterv1alpha1.Dataplane, zone string) etcdclusterv1alpha1.Dataplane {
+		for i := range dp.Status.Zones {
+			if dp.Status.Zones[i].Name == zone {
+				(dp.Status.Zones[i]).Availability = etcdclusterv1alpha1.ZoneAvailabilityImpaired
+			}
+		}
+		return dp
+	}
+
+	It("skips a plane whose Available condition is False even while its Ready stays True (#59)", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true),
+			// dp2 is mid-debounce: Ready=True (transient blip) but
+			// Available=False — not eligible for new placements.
+			dpAvailable(dpWith(fixtureDP2, metav1.ConditionTrue, false), metav1.ConditionFalse),
+			dpWith(fixtureDP3, metav1.ConditionTrue, false),
+		}
+		Expect(pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP3))
+	})
+
+	It("treats a plane with no Available condition by its Ready condition (#59 rollout)", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true),
+			// dp2 predates the Available condition: reachability stands in.
+			dpWith(fixtureDP2, metav1.ConditionTrue, false),
+		}
+		Expect(pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1).name).To(Equal(fixtureDP2))
+	})
+
+	It("admits an Available plane's healthy zone, skipping its Impaired one (#59)", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true),
+			zoneImpair(withZones(dpAvailable(dpWith("dp5", metav1.ConditionTrue, false),
+				metav1.ConditionTrue), zoneAName, "us-east-2d"), zoneAName),
+		}
+		got := pickReplacement(dps, nil, clusterOn(fixtureDP1), fixtureDP1)
+		Expect(got.name).To(Equal("dp5"))
+		Expect(got.zone).To(Equal("us-east-2d"), "the Impaired zone is never offered")
+	})
+
+	It("blocks as NoZoneCompatibleSpare when every zone of every spare is Impaired (#59)", func() {
+		dps := []etcdclusterv1alpha1.Dataplane{
+			dpWith(fixtureDP1, metav1.ConditionTrue, true),
+			zoneImpair(withZones(dpAvailable(dpWith(fixtureDP4, metav1.ConditionTrue, false),
+				metav1.ConditionTrue), zoneAName, zoneBName), zoneAName),
+			zoneImpair(withZones(dpAvailable(dpWith("dp5", metav1.ConditionTrue, false),
+				metav1.ConditionTrue), zoneBName, zoneCName), zoneBName),
+			zoneImpair(withZones(dpAvailable(dpWith("dp6", metav1.ConditionTrue, false),
+				metav1.ConditionTrue), zoneCName), zoneCName),
+		}
+		zoned := zonedClusterOn(byPlane(fixtureDP1, zoneAName, fixtureDP2, zoneBName, fixtureDP3, zoneCName),
+			fixtureDP1, fixtureDP2, fixtureDP3)
+		got := pickReplacement(dps, nil, zoned, fixtureDP1)
+		Expect(got.name).To(BeEmpty())
+		Expect(got.reason).To(Equal(reasonNoZoneCompatibleSpare))
+		Expect(got.detail).To(And(
+			ContainSubstring("impaired zones"),
+			ContainSubstring("dp4"),
+		), "the refusal names the impaired zones per plane")
+	})
+
+	It("blocks a founding selection whose only zoned planes are Impaired (#59)", func() {
+		q := clusterOn() // fresh quorum, no placement
+		q.Spec.Members = 1
+		q.Spec.FailureDomain = etcdclusterv1alpha1.FailureDomainClusterZone
+		dps := []etcdclusterv1alpha1.Dataplane{
+			zoneImpair(withZones(dpAvailable(dpWith(fixtureDP1, metav1.ConditionTrue, false),
+				metav1.ConditionTrue), zoneAName), zoneAName),
+		}
+		_, note, err := selectTarget(q, dps, nil)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("impaired"))
+		Expect(note).To(BeEmpty())
 	})
 
 	Context("under cluster", func() {
@@ -314,8 +428,15 @@ var _ = Describe("Dataplane controller", func() {
 		var dp etcdclusterv1alpha1.Dataplane
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &dp)).To(Succeed())
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+			// Ready AND Available (#59): what a probing reconciler reports
+			// for an operationally healthy plane, so the placement
+			// selector admits it as a spare.
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
 			Reason: "Reachable", Message: "test",
+		})
+		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
+			Type: etcdclusterv1alpha1.ConditionDataplaneAvailable, Status: metav1.ConditionTrue,
+			Reason: reasonOperational, Message: "test probes pass",
 		})
 		Expect(k8sClient.Status().Update(ctx, &dp)).To(Succeed())
 	}
@@ -520,9 +641,14 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(dp.Status.Members).To(BeNil(), "an unreachable plane cannot be counted; no guessed number")
 		ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
 		Expect(ready).NotTo(BeNil())
-		// No kubeconfig Secret exists in envtest: unreachable, and said so.
+		// No kubeconfig Secret exists in envtest: unreachable, and said so;
+		// a brand-new plane reports the failure at once (#59).
 		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
-		Expect(ready.Reason).To(Equal("Unreachable"))
+		Expect(ready.Reason).To(Equal(reasonAPIServerUnreachable))
+		available := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available).NotTo(BeNil())
+		Expect(available.Status).To(Equal(metav1.ConditionFalse))
+		Expect(available.Reason).To(Equal(reasonAPIServerUnreachable), "Available carries the immediate verdict")
 	})
 
 	It("counts every Member the plane hosts, whichever hub owns it, past the old 64-entry list (#36)", func() {
@@ -543,6 +669,7 @@ var _ = Describe("Dataplane controller", func() {
 		objs = append(objs, &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{
 			Namespace: "other-hub-quorum", Name: "foreign-dp1-a",
 		}})
+		objs = append(objs, operationalPlaneObjects()...)
 		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
 		cache.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + fixtureEvacDP1}).build
 		r = &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
@@ -561,6 +688,9 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(*dp.Status.Members).To(Equal(int32(71)), "70 of this hub's members plus the other hub's one")
 		ready := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneReady)
 		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+		available := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available).NotTo(BeNil())
+		Expect(available.Status).To(Equal(metav1.ConditionTrue), "a plane passing every probe is Available")
 
 		By("an emptied plane reports zero, not an absent count")
 		Expect(plane.DeleteAllOf(ctx, &memberv1alpha1.Member{}, client.InNamespace("other-hub-quorum"))).To(Succeed())
@@ -585,7 +715,8 @@ var _ = Describe("Dataplane controller", func() {
 			{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
 			{ID: zoneCID, Name: zoneCName, Subnets: []string{subnetC}},
 		}}).resolve
-		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
+		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).
+			WithObjects(append(append([]client.Object{}, objs...), operationalPlaneObjects()...)...).Build()
 		remote := client.Client(plane)
 		if countNodeLists != nil {
 			remote = interceptor.NewClient(plane, interceptor.Funcs{
@@ -705,7 +836,7 @@ var _ = Describe("Dataplane controller", func() {
 			planeMember("perf-001", "perf-001-"+name+"-a", "", "worker-x"),
 			planeMember("perf-002", "perf-002-"+name+"-a", "", "worker-y"),
 			planeMember("other-hub-quorum", "foreign-"+name+"-a", "", "worker-z"),
-		).Build()
+		).WithObjects(operationalPlaneObjects()...).Build()
 		remote := interceptor.NewClient(plane, interceptor.Funcs{
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if _, ok := list.(*corev1.NodeList); ok {
@@ -1021,7 +1152,8 @@ var _ = Describe("Dataplane controller", func() {
 		foreign := &memberv1alpha1.Member{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "other-hub-quorum", Name: "foreign-dp1-a"},
 		}
-		remote["eqo-"+fixtureEvacDP1] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(foreign).Build()
+		remote["eqo-"+fixtureEvacDP1] = fake.NewClientBuilder().WithScheme(remoteScheme()).
+			WithObjects(append([]client.Object{foreign}, operationalPlaneObjects()...)...).Build()
 		dp := &etcdclusterv1alpha1.Dataplane{
 			ObjectMeta: metav1.ObjectMeta{Name: fixtureEvacDP1},
 			Spec: etcdclusterv1alpha1.DataplaneSpec{
@@ -1072,5 +1204,326 @@ var _ = Describe("Dataplane controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		evacuating := meta.FindStatusCondition(dp.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneEvacuating)
 		Expect(evacuating.Message).To(ContainSubstring("being deleted"))
+	})
+})
+
+// probePlane stands up an STS Dataplane whose plane client answers on a
+// fake, so the #59 operational probes run against objects the spec
+// controls: hosts lists what the plane starts with, and the returned
+// function swaps the live object set.
+var _ = Describe("Dataplane operational availability probes (#59)", func() {
+	const probeDPName = "probe-dp1"
+
+	newProbeDP := func() {
+		Expect(k8sClient.Create(ctx, &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: probeDPName},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + probeDPName, RoleARN: testRoleARN},
+			},
+		})).To(Succeed())
+	}
+
+	planeWith := func(objs ...client.Object) *dataplaneCache {
+		cache := newDataplaneCache(testAWSRegion, "")
+		plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
+		cache.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + probeDPName}).build
+		return cache
+	}
+
+	fetchDP := func() (*etcdclusterv1alpha1.Dataplane, error) {
+		var dp etcdclusterv1alpha1.Dataplane
+		err := k8sClient.Get(ctx, client.ObjectKey{Name: probeDPName}, &dp)
+		return &dp, err
+	}
+
+	cond := func(name string) *metav1.Condition {
+		dp, err := fetchDP()
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		return meta.FindStatusCondition(dp.Status.Conditions, name)
+	}
+
+	operate := func(r *DataplaneReconciler) {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: probeDPName}})
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	}
+
+	AfterEach(func() {
+		dp, err := fetchDP()
+		if err == nil {
+			dp.Finalizers = nil
+			Expect(client.IgnoreNotFound(k8sClient.Update(ctx, dp))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, dp))).To(Succeed())
+		}
+	})
+
+	It("reports Available=True/Operational when the API, the member operator and its webhook all answer", func() {
+		newProbeDP()
+		r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: planeWith(operationalPlaneObjects()...)}
+		operate(r)
+		available := cond(etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available).NotTo(BeNil())
+		Expect(available.Status).To(Equal(metav1.ConditionTrue))
+		Expect(available.Reason).To(Equal(reasonOperational))
+		ready := cond(etcdclusterv1alpha1.ConditionDataplaneReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+		Expect(ready.Reason).To(Equal("Reachable"))
+	})
+
+	It("flips Available=False/MemberOperatorUnavailable when the member operator deployment is gone", func() {
+		newProbeDP()
+		ready := true
+		slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: memberOperatorNamespace, Name: memberOperatorWebhookService + "-abc",
+				Labels: map[string]string{endpointSliceServiceLabel: memberOperatorWebhookService},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+		}
+		r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: planeWith(slice)}
+		operate(r)
+		available := cond(etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available.Status).To(Equal(metav1.ConditionFalse))
+		Expect(available.Reason).To(Equal(reasonMemberOperatorDown))
+		Expect(available.Message).To(ContainSubstring("not found"))
+		readyCond := cond(etcdclusterv1alpha1.ConditionDataplaneReady)
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse),
+			"a brand-new plane never was Ready: the failure is reported at once, no debounce")
+	})
+
+	It("flips Available=False/MemberOperatorUnavailable when the deployment is scaled to 0", func() {
+		newProbeDP()
+		zero := int32(0)
+		r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: planeWith(
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Namespace: memberOperatorNamespace, Name: memberOperatorDeployment},
+				Spec:       appsv1.DeploymentSpec{Replicas: &zero},
+			},
+		)}
+		operate(r)
+		available := cond(etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available.Status).To(Equal(metav1.ConditionFalse))
+		Expect(available.Reason).To(Equal(reasonMemberOperatorDown))
+		Expect(available.Message).To(ContainSubstring("scaled to 0"))
+	})
+
+	It("flips Available=False/WebhookUnavailable when the webhook service has no ready endpoint", func() {
+		newProbeDP()
+		one := int32(1)
+		notReady := false
+		r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: planeWith(
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Namespace: memberOperatorNamespace, Name: memberOperatorDeployment},
+				Spec:       appsv1.DeploymentSpec{Replicas: &one},
+				Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+			},
+			&discoveryv1.EndpointSlice{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: memberOperatorNamespace, Name: memberOperatorWebhookService + "-abc",
+					Labels: map[string]string{endpointSliceServiceLabel: memberOperatorWebhookService},
+				},
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Endpoints:   []discoveryv1.Endpoint{{Conditions: discoveryv1.EndpointConditions{Ready: &notReady}}},
+			},
+		)}
+		operate(r)
+		available := cond(etcdclusterv1alpha1.ConditionDataplaneAvailable)
+		Expect(available.Status).To(Equal(metav1.ConditionFalse))
+		Expect(available.Reason).To(Equal(reasonWebhookDown))
+		Expect(available.Message).To(ContainSubstring("no ready endpoint"))
+	})
+
+	Context("the gap debounce", func() {
+		It("holds Ready through a transient probe failure, then restores it when the plane recovers", func() {
+			newProbeDP()
+			healthy := planeWith(operationalPlaneObjects()...)
+			fakeNow := time.Now()
+			r := &DataplaneReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: healthy,
+				GapDebounce: time.Hour, now: func() time.Time { return fakeNow },
+			}
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
+
+			By("the member operator going down mid-life")
+			plane := fake.NewClientBuilder().WithScheme(remoteScheme()).Build()
+			// The endpoint participates in the plane client's cache key, so
+			// each swap resolves a fresh client against the new fake.
+			healthy.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + probeDPName + "-b"}).build
+			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: probeDPName}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(requeueProbeFast), "a debounced failure polls fast")
+			available := cond(etcdclusterv1alpha1.ConditionDataplaneAvailable)
+			Expect(available.Status).To(Equal(metav1.ConditionFalse), "Available is immediate")
+			Expect(available.Reason).To(Equal(reasonMemberOperatorDown))
+			ready := cond(etcdclusterv1alpha1.ConditionDataplaneReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue), "a single transient blip is no planeGapped")
+			Expect(ready.Reason).To(Equal(reasonDegradedTransient))
+
+			By("a second pass inside the window still holds Ready")
+			fakeNow = fakeNow.Add(10 * time.Minute)
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
+
+			By("the plane recovering before the debounce elapses")
+			healthy.buildSTS = (&fakeSTSBuilder{
+				client:   fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(operationalPlaneObjects()...).Build(),
+				endpoint: "https://eqo-" + probeDPName + "-c",
+			}).build
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Reason).To(Equal("Reachable"))
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneAvailable).Status).To(Equal(metav1.ConditionTrue))
+
+			By("a fresh failure after recovery starts a fresh debounce window")
+			plane2 := fake.NewClientBuilder().WithScheme(remoteScheme()).Build()
+			healthy.buildSTS = (&fakeSTSBuilder{client: plane2, endpoint: "https://eqo-" + probeDPName + "-d"}).build
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue),
+				"the recovered window restarts; Ready is not flipped on the first new failure")
+		})
+
+		It("flips Ready=False once the failure is sustained past the debounce", func() {
+			newProbeDP()
+			healthy := planeWith(operationalPlaneObjects()...)
+			fakeNow := time.Now()
+			r := &DataplaneReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: healthy,
+				GapDebounce: time.Minute, now: func() time.Time { return fakeNow },
+			}
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
+
+			By("the plane going silent")
+			healthy.buildSTS = (&fakeSTSBuilder{err: errors.New("plane went silent")}).build
+			operate(r)
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
+
+			By("sustainment past the debounce declares the gap")
+			fakeNow = fakeNow.Add(r.GapDebounce + time.Second)
+			operate(r)
+			ready := cond(etcdclusterv1alpha1.ConditionDataplaneReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(reasonAPIServerUnreachable))
+		})
+	})
+
+	Context("zone scheduling health (#59, OD-4)", func() {
+		const probePodName = "q-a"
+		zonedCache := func(extra ...client.Object) *dataplaneCache {
+			cache := newDataplaneCache(testAWSRegion, "")
+			cache.zonesSTS = (&fakeZoneResolver{zones: []awssts.Zone{
+				{ID: zoneAID, Name: zoneAName, Subnets: []string{subnetA1}},
+				{ID: zoneBID, Name: zoneBName, Subnets: []string{subnetB}},
+			}}).resolve
+			objs := append(append([]client.Object{}, operationalPlaneObjects()...), extra...)
+			plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objs...).Build()
+			cache.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + probeDPName}).build
+			return cache
+		}
+
+		memberPod := func(zone string, conditions ...corev1.PodCondition) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "quorum-ns", Name: probePodName,
+					Labels: map[string]string{
+						memberManagedByLabel: memberOperatorName,
+						memberNameLabel:      probePodName,
+					},
+				},
+				Spec:   corev1.PodSpec{NodeSelector: map[string]string{corev1.LabelTopologyZone: zone}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: conditions},
+			}
+		}
+
+		zoneAvailability := func() map[string]string {
+			dp, err := fetchDP()
+			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			out := map[string]string{}
+			for _, z := range dp.Status.Zones {
+				out[z.Name] = z.Availability
+			}
+			return out
+		}
+
+		It("marks a zone Impaired when its member pod is unschedulable, leaving the others Available", func() {
+			newProbeDP()
+			pod := memberPod(zoneAName, corev1.PodCondition{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable, LastTransitionTime: metav1.Now(),
+			})
+			r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: zonedCache(pod)}
+			operate(r)
+			Expect(zoneAvailability()).To(Equal(map[string]string{
+				zoneAName: etcdclusterv1alpha1.ZoneAvailabilityImpaired,
+				zoneBName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+			}))
+		})
+
+		It("marks a zone Impaired only after the pending threshold, and by the Member's spec.zone when the node selector carries none", func() {
+			newProbeDP()
+			fakeNow := time.Now()
+			threshold := 3 * time.Minute
+			// A pod pending on an arbitrary cluster node (no zone node
+			// selector): its zone comes from the Member's spec.zone.
+			m := &memberv1alpha1.Member{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "quorum-ns", Name: probePodName},
+				Spec:       memberv1alpha1.MemberSpec{Zone: zoneBName},
+			}
+			pending := memberPod("")
+			pending.Labels[memberNameLabel] = probePodName
+			pending.Spec.NodeSelector = nil
+			pending.Status.Conditions = []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+				Reason: "ClusterNodeDoesNotFit", LastTransitionTime: metav1.NewTime(fakeNow.Add(-threshold / 2)),
+			}}
+			r := &DataplaneReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: zonedCache(pending, m),
+				ZonePendingThreshold: threshold, now: func() time.Time { return fakeNow },
+			}
+			operate(r)
+			Expect(zoneAvailability()).To(Equal(map[string]string{
+				zoneAName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+				zoneBName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+			}), "a pod pending past half the threshold without an Unschedulable verdict is not yet impairment")
+
+			fakeNow = fakeNow.Add(threshold)
+			operate(r)
+			Expect(zoneAvailability()).To(Equal(map[string]string{
+				zoneAName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+				zoneBName: etcdclusterv1alpha1.ZoneAvailabilityImpaired,
+			}), "sustainment past the threshold, attributed through the Member's spec.zone")
+		})
+
+		It("reports every zone Available when member pods schedule or run", func() {
+			newProbeDP()
+			running := memberPod(zoneAName, corev1.PodCondition{
+				Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now(),
+			})
+			running.Status.Phase = corev1.PodRunning
+			r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: zonedCache(running)}
+			operate(r)
+			Expect(zoneAvailability()).To(Equal(map[string]string{
+				zoneAName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+				zoneBName: etcdclusterv1alpha1.ZoneAvailabilityAvailable,
+			}))
+		})
+
+		It("clears the zone verdicts when a probe failure leaves no plane verdict", func() {
+			newProbeDP()
+			pod := memberPod(zoneAName, corev1.PodCondition{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable, LastTransitionTime: metav1.Now(),
+			})
+			cache := zonedCache(pod)
+			r := &DataplaneReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache}
+			operate(r)
+			Expect(zoneAvailability()[zoneAName]).To(Equal(etcdclusterv1alpha1.ZoneAvailabilityImpaired))
+
+			cache.buildSTS = (&fakeSTSBuilder{err: errors.New("offline")}).build
+			operate(r)
+			Expect(zoneAvailability()).To(Equal(map[string]string{zoneAName: "", zoneBName: ""}),
+				"an unreachable plane carries no zone verdict to guess from")
+		})
 	})
 })
