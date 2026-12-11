@@ -7,7 +7,7 @@ domain: managed.openshift.io
 layout:
 - go.kubebuilder.io/v4
 projectName: control
-repo: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator
+repo: github.com/openshift/etcd-multicluster-control-operator
 resources:
 - api:
     crdVersion: v1
@@ -16,7 +16,7 @@ resources:
   domain: managed.openshift.io
   group: etcd-multicluster
   kind: EtcdCluster
-  path: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1
+  path: github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1
   version: v1alpha1
   webhooks:
     validation: true
@@ -27,7 +27,7 @@ resources:
   domain: managed.openshift.io
   group: etcd-multicluster
   kind: Dataplane
-  path: gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1
+  path: github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1
   version: v1alpha1
   webhooks:
     validation: true

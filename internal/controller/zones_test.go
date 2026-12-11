@@ -31,9 +31,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awssts"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/awssts"
+	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 func zoneList(names ...string) []etcdclusterv1alpha1.DataplaneZone {

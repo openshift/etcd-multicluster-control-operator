@@ -33,8 +33,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
-	memberv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1"
+	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
 var _ = Describe("EtcdCluster aws-nlb endpoint provider", func() {

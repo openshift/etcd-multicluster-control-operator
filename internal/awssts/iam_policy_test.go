@@ -23,7 +23,7 @@ import (
 	"reflect"
 	"testing"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsiam"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/awsiam"
 )
 
 // iamDir holds the repo's versioned IAM templates (#45): the roles this

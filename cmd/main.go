@@ -47,12 +47,12 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fips"
-	webhookv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
+	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/awsnlb"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/controller"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/endpointalloc"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/fips"
+	webhookv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 

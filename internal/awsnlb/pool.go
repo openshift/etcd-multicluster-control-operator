@@ -22,7 +22,7 @@ import (
 	"strconv"
 	"strings"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/endpointalloc"
 )
 
 const (

@@ -20,7 +20,7 @@ import (
 	"slices"
 	"testing"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/endpointalloc"
 )
 
 func TestPoolName(t *testing.T) {

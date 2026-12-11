@@ -19,7 +19,7 @@ package controller
 import (
 	"fmt"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/version"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/version"
 )
 
 // declared is the version-bearing intent of an EtcdCluster spec: the

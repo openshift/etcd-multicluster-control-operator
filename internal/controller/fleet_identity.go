@@ -21,8 +21,8 @@ import (
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
+	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/fleet"
 )
 
 // fleetIdentity is the quorum's fleet-global identity (#54, ADR-0049): a

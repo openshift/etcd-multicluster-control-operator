@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/fleet"
 )
 
 const (

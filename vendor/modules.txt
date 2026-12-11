@@ -349,6 +349,10 @@ github.com/onsi/gomega/matchers/support/goraph/edge
 github.com/onsi/gomega/matchers/support/goraph/node
 github.com/onsi/gomega/matchers/support/goraph/util
 github.com/onsi/gomega/types
+# github.com/openshift/etcd-multicluster-member-operator v0.0.0 => ../member-operator
+## explicit; go 1.26.0
+github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1
+github.com/openshift/etcd-multicluster-member-operator/pkg/etcdbinary
 # github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2
 ## explicit
 github.com/pmezard/go-difflib/difflib
@@ -382,10 +386,6 @@ github.com/spf13/pflag
 # github.com/x448/float16 v0.8.4
 ## explicit; go 1.11
 github.com/x448/float16
-# gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator v0.0.0 => ../member-operator
-## explicit; go 1.26.0
-gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/api/v1alpha1
-gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator/pkg/etcdbinary
 # go.etcd.io/etcd/api/v3 v3.7.0
 ## explicit; go 1.26
 go.etcd.io/etcd/api/v3/authpb
@@ -1341,4 +1341,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 # sigs.k8s.io/yaml v1.6.0
 ## explicit; go 1.22
 sigs.k8s.io/yaml
-# gitlab.cee.redhat.com/scuppett/etcd-multicluster-member-operator => ../member-operator
+# github.com/openshift/etcd-multicluster-member-operator => ../member-operator

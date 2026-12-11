@@ -26,7 +26,7 @@ package awsnlb
 import (
 	"strings"
 
-	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/fleet"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/fleet"
 )
 
 // Config describes the operator-owned NLB pool. Every field comes from
