@@ -4,21 +4,23 @@
 
 ## Work item
 
-Closes / relates to: etcd-multicluster-operator#<iid>
+Part of openshift/etcd-multicluster-operator#<number>
+
+<!-- Not "Closes": the superproject pull request closes the work item. -->
 
 ## Sibling and merge order
 
-- [ ] No `member-operator` API change in this MR
-- [ ] `member-operator` prerequisite MR: <link>, **merged**
+- [ ] No `member-operator` API change in this pull request
+- [ ] `member-operator` prerequisite pull request: <link>, **merged**
 - [ ] `go mod vendor` re-run against the merged sibling; `vendor/` committed
-- [ ] The superproject MR bumping submodule pointers to merged `main` SHAs follows this one
+- [ ] The superproject pull request bumping submodule pointers to merged `main` SHAs follows this one
 
 ## API / RBAC / IAM checklist
 
 - [ ] Types or markers changed: `make manifests generate` run, outputs committed, none hand-edited
 - [ ] API change follows ADR-0020 and `../docs/api-review-checklist.md`
 - [ ] RBAC markers updated for every new resource or verb the controller uses
-- [ ] New AWS API call: `config/aws/iam/*.tpl` and `testdata/` updated in this MR
+- [ ] New AWS API call: `config/aws/iam/*.tpl` and `testdata/` updated in this pull request
 - [ ] IAM templates stay site-neutral (placeholders only; no account IDs, regions or zone IDs)
 - [ ] Spec carries decisions only; operator choices land in status or durable annotations
 

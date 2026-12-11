@@ -41,5 +41,5 @@ quorum. The development harness provisions both; see the superproject
 The decisions behind this operator are the ADRs in the parent
 repository (`../docs/adr/`), and API changes must pass the conventions in
 `ADR-0020` and `../docs/api-review-checklist.md`. Priorities and planned
-work are tracked as GitLab work items on the
-`scuppett/etcd-multicluster-operator` project, not in this repository.
+work are tracked as GitHub issues on
+[`openshift/etcd-multicluster-operator`](https://github.com/openshift/etcd-multicluster-operator/issues), not in this repository.

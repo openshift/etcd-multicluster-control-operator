@@ -8,12 +8,12 @@ file is for the humans (and agent operators) who merge.
 ## The Critical Rule
 
 **Understand every line you submit.** This project is agent-first, not agent-only: an
-agent may write the change, but the person who opens the merge request can explain,
+agent may write the change, but the person who opens the pull request can explain,
 defend and debug each line of it. If you cannot, do not submit it.
 
 - Review agent output as you would a colleague's patch, including tests and generated
   files, and run the gates below yourself instead of trusting a transcript.
-- Commits and merge request descriptions carry **no AI attribution trailers**
+- Commits and pull request descriptions carry **no AI attribution trailers**
   (`Co-Authored-By:`, "Generated with ...").
 - Work is tracked in the superproject issue tracker, never in task-marker comments or
   planning notes in this repository (see `AGENTS.md`, "Work Tracking").
@@ -42,8 +42,8 @@ commit the result. API changes also follow `../docs/api-review-checklist.md`.
 `go test` and `go build` read `vendor/`, so a change to `member-operator/api` is not seen
 here until you run `go mod vendor`. A change that spans repositories merges in this order:
 
-1. **`member-operator` merges first.** Its merge request is the prerequisite; note its
-   number in this repository's merge request.
+1. **`member-operator` merges first.** Its pull request is the prerequisite; note its
+   number in this repository's pull request.
 2. **`control-operator` merges second.** Point the replace at the merged sibling checkout,
    run `go mod vendor`, regenerate, run the Tier-1 gates, and commit `vendor/` with the
    code change. Do not merge this while the sibling change is unmerged: `vendor/` would
@@ -65,7 +65,7 @@ commit, and `make test` is the check.
 
 ## Verification tiers
 
-Tier 1 is what this repository can prove alone, and every merge request reports it:
+Tier 1 is what this repository can prove alone, and every pull request reports it:
 
 | Gate | Command |
 |---|---|
@@ -78,9 +78,9 @@ the superproject and are defined in `../TESTING.md`. A change that touches recon
 behavior, placement, rollout or AWS paths states which higher tier it was exercised on, or
 that it was not.
 
-## Merge request checklist
+## Pull request checklist
 
-The merge request template (`.gitlab/merge_request_templates/Default.md`) restates this
+The pull request template (`.github/PULL_REQUEST_TEMPLATE.md`) restates this
 list. In short: link the superproject work item, state the `member-operator` prerequisite
 and `go mod vendor` status, confirm API/RBAC/IAM template changes, and paste the Tier-1
 results.
