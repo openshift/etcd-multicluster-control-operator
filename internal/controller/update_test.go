@@ -2173,7 +2173,7 @@ var _ = Describe("bootstrap list refresh under member status churn (#44)", func(
 			voter(3, "refresh-dp3-b", "https://10.0.0.3:31003"),
 		}}
 		r := &EtcdClusterReconciler{Recorder: record.NewFakeRecorder(10), ClusterID: managementClusterID()}
-		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: "default"}}
+		q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: quorum, Namespace: fixtureNamespace}}
 
 		Expect(r.refreshBootstrapList(ctx, q, probe, remote, memberPlacement{Member: member, DataPlane: "dp2"})).
 			To(Succeed())

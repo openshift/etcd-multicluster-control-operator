@@ -195,7 +195,7 @@ func TestHoldMembershipBackoffWritesOnce(t *testing.T) {
 	}
 	k8s := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&etcdclusterv1alpha1.EtcdCluster{}).Build()
-	q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}}
+	q := &etcdclusterv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: fixtureNamespace}}
 	if err := k8s.Create(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}

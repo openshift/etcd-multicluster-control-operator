@@ -168,11 +168,19 @@ func (r *EtcdClusterReconciler) quorumClientFor(ctx context.Context, q *etcdclus
 // probeHealth connects to every member endpoint with the quorum client
 // certificate and reports membership + per-endpoint health. Healthy means:
 // exactly the expected voters, no learners, no unstarted members, every
-// endpoint answering, and a leader present.
+// endpoint answering, and a leader present. The probe is
+// r.buildQuorumProbe when a test injects one, else the clientv3 client
+// from the quorum's client Secret.
 func (r *EtcdClusterReconciler) probeHealth(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	expectedMembers int, endpoints []string) (*healthSnapshot, error) {
 
-	cli, err := r.quorumClientFor(ctx, q, endpoints)
+	var cli quorumProbe
+	var err error
+	if r.buildQuorumProbe != nil {
+		cli, err = r.buildQuorumProbe(ctx, q)
+	} else {
+		cli, err = r.quorumClientFor(ctx, q, endpoints)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -219,15 +227,11 @@ func applySnapshotTelemetry(status *etcdclusterv1alpha1.EtcdClusterStatus, snap 
 		if !ok {
 			continue
 		}
-		ms.RaftTerm = ptrOf(int64(ep.RaftTerm))
-		ms.RaftIndex = ptrOf(int64(ep.RaftIndex))
-		ms.Revision = ptrOf(ep.Revision)
+		ms.RaftTerm = new(int64(ep.RaftTerm))
+		ms.RaftIndex = new(int64(ep.RaftIndex))
+		ms.Revision = new(ep.Revision)
 	}
 }
-
-// ptrOf is the pointer-of helper the survivor telemetry fields need
-// (optional int64s in the API).
-func ptrOf(v int64) *int64 { return &v }
 
 // snapshotOf gathers the quorum snapshot through an explicit probe:
 // membership plus every endpoint's local status and server version.

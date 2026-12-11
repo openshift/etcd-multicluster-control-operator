@@ -115,13 +115,25 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 	return drift
 }
 
+// membershipProbe builds the etcd client the membership engine mutates
+// through (ADR-0019): the update engine's injected fake when a test sets
+// one, else the quorum client pinned to this pass's endpoints.
+func (r *EtcdClusterReconciler) membershipProbe(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement) (quorumProbe, error) {
+
+	if r.buildMembershipProbe != nil {
+		return r.buildMembershipProbe(ctx, q, placements)
+	}
+	return r.quorumClient(ctx, q, placements)
+}
+
 // membershipDrift probes the live quorum and classifies drift. Errors
 // when the quorum is unreachable or not yet bootstrapped (callers skip
 // membership reconciliation then; the health gate surfaces real outages).
 func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) (membershipDrift, error) {
 
-	cli, err := r.quorumClient(ctx, q, placements)
+	cli, err := r.membershipProbe(ctx, q, placements)
 	if err != nil {
 		return membershipDrift{}, err
 	}
@@ -162,7 +174,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		return nil
 	}
 
-	cli, err := r.quorumClient(ctx, q, placements)
+	cli, err := r.membershipProbe(ctx, q, placements)
 	if err != nil {
 		return err
 	}
@@ -198,35 +210,35 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// restored (smaller) healthy quorum. The predecessor stays in
 	// status.placement.current until the flip (driveSuccessor) hands its
 	// place to the successor, so it leaves the ENGINE's expected set here
-	// only: dropped from this pass's placements, never re-added at its
-	// dead address. At most one replacement is ever in flight, so at most
-	// one predecessor qualifies; a re-list between removals keeps the
-	// loop's view honest all the same.
-	for {
-		ml, err := cli.MemberList(ctx)
-		if err != nil {
-			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+	// only — dropped from this pass's placements, and dropped AGAIN on
+	// every pass until the flip, so the grow loop is never tempted to
+	// re-add it at its dead address. At most one replacement is ever in
+	// flight, so the first live record is the whole obligation.
+	ml, err := cli.MemberList(ctx)
+	if err != nil {
+		return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+	}
+	deadPred := ""
+	for _, p := range placements {
+		if p.SuccessorOf == "" || p.Retiring || p.Unreachable {
+			continue
 		}
-		idx := -1
-		for i := range placements {
-			p := placements[i]
-			if p.SuccessorOf == "" || p.Retiring || p.Unreachable {
-				continue
-			}
-			m := memberByName(ml.Members, p.SuccessorOf)
-			if m == nil || memberReachable(ctx, cli, m) {
-				continue // already gone, or still serving: join-first as ever
-			}
-			if err := r.shrinkMember(ctx, q, cli, m, placements); err != nil {
+		pred := memberByName(ml.Members, p.SuccessorOf)
+		if pred != nil && memberReachable(ctx, cli, pred) {
+			continue // still serving: join-first, the overlap holds (ADR-0005)
+		}
+		if pred != nil {
+			if err := r.shrinkMember(ctx, q, cli, pred, placements); err != nil {
 				return err
 			}
-			idx = i
-			break
 		}
-		if idx < 0 {
-			break
+		deadPred = p.SuccessorOf
+		break
+	}
+	if deadPred != "" {
+		if idx := slices.IndexFunc(placements, func(p memberPlacement) bool { return p.Member == deadPred }); idx >= 0 {
+			placements = slices.Delete(placements, idx, idx+1)
 		}
-		placements = slices.Delete(placements, idx, idx+1)
 	}
 
 	// Grow (resume interrupted learners first, then new members).
@@ -487,8 +499,10 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 }
 
 // memberReachable reports whether a live member answers Status on any of
-// its client URLs (bounded by the per-call timeout).
-func memberReachable(ctx context.Context, cli *clientv3.Client, m *etcdserverpb.Member) bool {
+// its client URLs (bounded by the per-call timeout). It takes the
+// quorumProbe surface so the remove-first exceptions run against a test
+// fake the same way the learner flows do; *clientv3.Client satisfies it.
+func memberReachable(ctx context.Context, cli quorumProbe, m *etcdserverpb.Member) bool {
 	for _, ep := range m.ClientURLs {
 		cctx, cancel := etcdCallCtx(ctx)
 		_, err := cli.Status(cctx, ep)

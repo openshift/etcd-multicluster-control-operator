@@ -229,6 +229,13 @@ type EtcdClusterReconciler struct {
 	// builds the clientv3 client from the quorum's client Secret.
 	buildQuorumProbe func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error)
 
+	// buildMembershipProbe builds the membership engine's etcd probe
+	// (ADR-0019): the same client buildQuorumProbe would make, pinned to
+	// the pass's endpoints. Tests inject a fake so the engine's learner
+	// flows and remove-first exceptions run without a live quorum.
+	buildMembershipProbe func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+		placements []memberPlacement) (quorumProbe, error)
+
 	// ensureSuccessorPKI issues a replacement successor's serving
 	// certificate and reports whether it is ready to project. Tests
 	// inject a stub so the replacement roll runs without cert-manager;
@@ -432,118 +439,17 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// the observed placement (status.placement.current, one entry per
 	// member whose Member object exists; a retiring member leaves it once
 	// its projection is gone).
-	status := quorum.Status
-	status.ObservedGeneration = quorum.Generation
-	status.ClientSecretName = clientSecretName(quorum.Name)
-	status.MemberStatuses = nil
-	status.Endpoints = nil
-	status.Placement.Current = nil
-	policy := quorum.Spec.FailureDomainPolicy()
-	anchors := map[string]string{}
-	observed, allReady := r.observeMembers(ctx, &quorum, placements, policy, &status, anchors)
-
-	// Placement: the observed member placement against spec.failureDomain.
-	// A member being retired is excluded from the strict checks — the
-	// replacement overlap is the mechanic working, not a violation.
-	r.verifyPlacement(&quorum, &status, policy, anchors, observed, placements)
-
-	// The quorum-loss floor's precondition (#21): a cluster that never
-	// bootstrapped is still bootstrapping, never lost. Bootstrapped means
-	// an applied image is recorded (the first healthy pass wrote it) or
-	// any member already carries a bootstrap member list.
-	bootstrapped := quorum.Status.AppliedImage != "" || anyPlacementBootstrapped(placements)
-
-	if !allReady {
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
-			"Projected members are not all running the desired image yet")
-		if !bootstrapped {
-			quorum.Status = status
-			return ctrl.Result{RequeueAfter: requeuePKI}, nil
-		}
-		// A BOOTSTRAPPED quorum keeps probing below even with dead or
-		// unreachable members: if 2 of 3 planes die, this is the only path
-		// on which QuorumLost can ever fire (#21) — returning here would
-		// hide the outage the runbook needs to see, and the failure
-		// response (#24) with it.
-	} else {
-		setCondition(ctx, r, &quorum, conditionMembersReady, metav1.ConditionTrue, "MembersReady",
-			"All projected members are running the desired image")
+	//
+	// Observation, health gate, the #21 floor and the #24 response
+	// (observeAndProbeHealth): the pass either ends on one of its gates
+	// — a not-yet-bootstrapped quorum, an unprobeable quorum, a lost
+	// quorum, a degraded one, an unhealthy one — or hands the built
+	// status and the probe's verdicts to the update phase below.
+	health := r.observeAndProbeHealth(ctx, &quorum, placements)
+	if health.handled {
+		return health.result, nil
 	}
-
-	// Health gate: probe every member with the quorum client certificate.
-	// The endpoint set is this pass's observations plus the last-known
-	// client endpoints of members whose planes could not be read (#21),
-	// and the expected count carries a same-plane replacement's overlap
-	// (#42).
-	snap, err := r.probeHealth(ctx, &quorum, expectedMemberCount(&quorum, placements),
-		probeEndpointsFor(status.Endpoints, quorum.Status.MemberStatuses))
-	if err != nil {
-		log.Error(err, "Failed to probe quorum health")
-		quorum.Status = status
-		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
-	// The probe's verdicts — health and, for each answering endpoint, the
-	// survivor telemetry of #21 (raft term, raft index, store revision) —
-	// go into the member statuses on every probing pass, degraded ones
-	// included: the runbook picks the recovery source from them.
-	applySnapshotTelemetry(&status, snap)
-	if bootstrapped {
-		r.reportQuorumLost(ctx, &quorum, &status, snap, placements)
-	}
-	// The automatic failure response (#24): classify the dead members and
-	// respond per the effective mode, behind the quorum-loss floor.
-	r.reconcileAutoReplacement(ctx, &quorum, placements, &status, snap)
-
-	if snap.QuorumLost && bootstrapped {
-		// Recovery is a gated, runbooked human procedure (#21): the pass
-		// reports the floor and waits — never shrinks, never rolls, never
-		// replaces under a lost quorum.
-		quorum.Status = status
-		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "QuorumLost",
-			quorumLostMessage(&status, snap, placements))
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
-	if !allReady {
-		// A live replacement record still drives on a degraded pass (#24):
-		// the dead side of the overlap is why members are not all ready,
-		// and the record must converge (remove-first, join, flip, retire)
-		// or the quorum holds a successor it never settles.
-		if successorInFlight(placements) {
-			if _, err := r.driveInFlightSuccessor(ctx, &quorum, placements, &status); err != nil {
-				log.Error(err, "Failed to drive the in-flight replacement")
-			}
-			mirrorCondition(&quorum, &status, conditionUpdating)
-		}
-		quorum.Status = status
-		if !snap.Healthy {
-			// The probe ran: the quorum's own verdict is known and must
-			// not go stale while a member is down.
-			setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
-				fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
-					snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
-		}
-		return ctrl.Result{RequeueAfter: requeuePKI}, nil
-	}
-	if !snap.Healthy {
-		// Drift is reported (the Members carry PodTemplateStale), but an
-		// unhealthy quorum is never restarted out of (#48): a restart can
-		// only worsen it — report the hold and wait.
-		r.reportHeldDrift(ctx, &quorum, placements, &status)
-		// A live replacement record drives here too (#24): the snapshot is
-		// not healthy precisely because the overlap is mid-flight.
-		if successorInFlight(placements) {
-			if _, err := r.driveInFlightSuccessor(ctx, &quorum, placements, &status); err != nil {
-				log.Error(err, "Failed to drive the in-flight replacement")
-			}
-			mirrorCondition(&quorum, &status, conditionUpdating)
-		}
-		quorum.Status = status
-		setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
-			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
-				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
-		return ctrl.Result{RequeueAfter: requeueSteady}, nil
-	}
+	status, snap := health.status, health.snap
 	// Controlled update (#42): classify the distance from the applied
 	// state to the declaration and run the mechanic the classification
 	// selects. A fresh cluster (empty appliedImage) starts directly at
@@ -586,6 +492,145 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// healthPhase is the outcome of the pass's observation, health-gate,
+// quorum-loss-floor (#21) and failure-response (#24) phase: the status
+// under construction and the probe's verdicts when the pass continues
+// (handled=false), or the result to return when a gate ends it.
+type healthPhase struct {
+	status  etcdclusterv1alpha1.EtcdClusterStatus
+	snap    *healthSnapshot
+	handled bool
+	result  ctrl.Result
+}
+
+// observeAndProbeHealth builds the status (members, endpoints, client
+// secret, pod phases, the observed placement, the placement verdict),
+// probes every member endpoint with the quorum client certificate, and
+// runs the explicit quorum-loss floor of #21 and the automatic failure
+// response of #24 against the probe's answers.
+//
+// The gates, in order: a quorum still bootstrapping (no applied image,
+// no bootstrap list) is not degraded, it is young — the pass returns at
+// MembersStarting. A BOOTSTRAPPED quorum keeps probing even with dead
+// or unreachable members: if 2 of 3 planes die, members are not all
+// ready, and this is the only path on which QuorumLost can ever fire —
+// returning early would hide the outage the runbook needs to see. A
+// answering-majority-less snapshot ends the pass at QuorumHealthy=
+// False/QuorumLost, never shrinking, rolling or replacing under a lost
+// quorum (#21). A not-all-ready pass ends at MembersStarting and, when
+// the snapshot is known, states the quorum's own verdict; an unhealthy
+// one reports the held drift (#48) likewise. A live replacement record
+// still drives on both degraded gates (#24): the record must converge
+// (remove-first, join, flip, retire) or the quorum holds a successor it
+// never settles — driveInFlightSuccessor's gates protect every step.
+func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) healthPhase {
+
+	log := logf.FromContext(ctx)
+	status := q.Status
+	status.ObservedGeneration = q.Generation
+	status.ClientSecretName = clientSecretName(q.Name)
+	status.MemberStatuses = nil
+	status.Endpoints = nil
+	status.Placement.Current = nil
+	policy := q.Spec.FailureDomainPolicy()
+	anchors := map[string]string{}
+	observed, allReady := r.observeMembers(ctx, q, placements, policy, &status, anchors)
+
+	// Placement: the observed member placement against spec.failureDomain.
+	// A member being retired is excluded from the strict checks — the
+	// replacement overlap is the mechanic working, not a violation.
+	r.verifyPlacement(q, &status, policy, anchors, observed, placements)
+
+	// The quorum-loss floor's precondition (#21): a cluster that never
+	// bootstrapped is still bootstrapping, never lost. Bootstrapped means
+	// an applied image is recorded (the first healthy pass wrote it) or
+	// any member already carries a bootstrap member list.
+	bootstrapped := q.Status.AppliedImage != "" || anyPlacementBootstrapped(placements)
+
+	if !allReady {
+		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionFalse, "MembersStarting",
+			"Projected members are not all running the desired image yet")
+		if !bootstrapped {
+			q.Status = status
+			return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeuePKI}}
+		}
+	} else {
+		setCondition(ctx, r, q, conditionMembersReady, metav1.ConditionTrue, "MembersReady",
+			"All projected members are running the desired image")
+	}
+
+	// Health gate: probe every member with the quorum client certificate.
+	// The endpoint set is this pass's observations plus the last-known
+	// client endpoints of members whose planes could not be read (#21),
+	// and the expected count carries a same-plane replacement's overlap
+	// (#42).
+	snap, err := r.probeHealth(ctx, q, expectedMemberCount(q, placements),
+		probeEndpointsFor(status.Endpoints, q.Status.MemberStatuses))
+	if err != nil {
+		log.Error(err, "Failed to probe quorum health")
+		q.Status = status
+		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "ProbeError", err.Error())
+		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeueSteady}}
+	}
+	// The probe's verdicts — health and, for each answering endpoint, the
+	// survivor telemetry of #21 (raft term, raft index, store revision) —
+	// go into the member statuses on every probing pass, degraded ones
+	// included: the runbook picks the recovery source from them.
+	applySnapshotTelemetry(&status, snap)
+	if bootstrapped {
+		r.reportQuorumLost(ctx, q, &status, snap, placements)
+	}
+	// The automatic failure response (#24): classify the dead members and
+	// respond per the effective mode, behind the quorum-loss floor.
+	r.reconcileAutoReplacement(ctx, q, placements, &status, snap)
+
+	reportUnhealthy := func(requeue time.Duration) healthPhase {
+		q.Status = status
+		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
+			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
+				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
+		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeue}}
+	}
+	// A live replacement record drives on the degraded gates below (#24):
+	// an error is reported and retried by the next pass, never fatal.
+	drive := func() {
+		if !successorInFlight(placements) {
+			return
+		}
+		if err := r.driveInFlightSuccessor(ctx, q, placements, &status); err != nil {
+			log.Error(err, "Failed to drive the in-flight replacement")
+		}
+		mirrorCondition(q, &status, conditionUpdating)
+	}
+
+	if snap.QuorumLost && bootstrapped {
+		// Recovery is a gated, runbooked human procedure (#21): the pass
+		// reports the floor and waits.
+		q.Status = status
+		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "QuorumLost",
+			quorumLostMessage(&status, snap, placements))
+		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeueSteady}}
+	}
+	if !allReady {
+		drive()
+		if !snap.Healthy {
+			return reportUnhealthy(requeuePKI)
+		}
+		q.Status = status
+		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeuePKI}}
+	}
+	if !snap.Healthy {
+		// Drift is reported (the Members carry PodTemplateStale), but an
+		// unhealthy quorum is never restarted out of (#48): a restart can
+		// only worsen it — report the hold and wait.
+		r.reportHeldDrift(ctx, q, placements, &status)
+		drive()
+		return reportUnhealthy(requeueSteady)
+	}
+	return healthPhase{status: status, snap: snap}
 }
 
 // autoReplaceMode resolves one quorum's effective auto-replace policy
@@ -704,7 +749,7 @@ func (r *EtcdClusterReconciler) reportQuorumLost(ctx context.Context,
 	}
 	msg := quorumLostMessage(status, snap, placements)
 	r.recordOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
-		"Warning", msg)
+		"QuorumLost", "Warning", msg)
 	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost", msg)
 	mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
 }

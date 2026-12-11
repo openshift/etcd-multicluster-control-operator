@@ -160,7 +160,7 @@ type failingMember struct {
 // it cannot observe. The cause inspection is best-effort: a hostPath
 // member's pinned node is read on its plane, so a gone or not-Ready node
 // is named for what it is.
-func (r *EtcdClusterReconciler) classifyFailures(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+func (r *EtcdClusterReconciler) classifyFailures(ctx context.Context,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) []failingMember {
 
 	var failing []failingMember
@@ -212,21 +212,25 @@ func nodeSchedulableReady(node *corev1.Node) bool {
 
 // recordOnTransition emits an event only when the condition is not
 // already at the given status and reason — once per incident, not once
-// per pass.
+// per pass. The event's reason is named apart from the condition's: the
+// replacement recommendation reports a Suggested condition with a
+// ReplacementRecommended event (#24).
 func (r *EtcdClusterReconciler) recordOnTransition(q *etcdclusterv1alpha1.EtcdCluster,
-	t string, status metav1.ConditionStatus, reason, eventType, msg string) {
+	t string, status metav1.ConditionStatus, reason, eventReason, eventType, msg string) {
 
 	if c := meta.FindStatusCondition(q.Status.Conditions, t); c != nil && c.Status == status && c.Reason == reason {
 		return
 	}
-	r.record(q, eventType, reason, msg)
+	r.record(q, eventType, eventReason, msg)
 }
 
 // autoReplacementHeld reports whether another controlled change owns the
-// quorum's members (#24 safety gate 3): a membership change (Scaling), a
-// version roll (Updating), a drift roll (DriftRolling), a live
-// replacement record (pre-flip or post-flip), or a placement admission
-// still converging (target holds a plane current has not reached).
+// quorum's members (#24 safety gate 3): a membership change (Scaling),
+// a version roll (Updating while the applied state differs from the
+// declaration — a leftover True without a roll owns nothing), a drift
+// roll (DriftRolling), a live replacement record (pre-flip or
+// post-flip), or a placement admission still converging (target holds a
+// plane current has not reached).
 func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) bool {
 	if successorInFlight(placements) {
 		return true
@@ -234,10 +238,14 @@ func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []member
 	if len(q.Status.Placement.Target) != len(q.Status.Placement.Current) {
 		return true
 	}
-	for _, t := range []string{conditionScaling, conditionUpdating, conditionDriftRolling} {
+	for _, t := range []string{conditionScaling, conditionDriftRolling} {
 		if c := meta.FindStatusCondition(q.Status.Conditions, t); c != nil && c.Status == metav1.ConditionTrue {
 			return true
 		}
+	}
+	if c := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating); c != nil &&
+		c.Status == metav1.ConditionTrue && rollInProgress(q) {
+		return true
 	}
 	return false
 }
@@ -287,7 +295,7 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		return
 	}
 
-	failing := r.classifyFailures(ctx, q, placements, status)
+	failing := r.classifyFailures(ctx, placements, status)
 	if len(failing) == 0 {
 		r.failures.clearQuorum(q)
 		verdict(metav1.ConditionFalse, reasonAutoReplaceIdle, "no member failure is being responded to")
@@ -301,7 +309,7 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		msg := fmt.Sprintf("%d members are failing at once (%s): a correlated failure is the operator's to inspect (#21), never the automatic response's",
 			len(failing), strings.Join(names, ", "))
 		r.recordOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
-			metav1.ConditionFalse, reasonCorrelatedFailure, "Warning", msg)
+			metav1.ConditionFalse, reasonCorrelatedFailure, "CorrelatedFailure", "Warning", msg)
 		verdict(metav1.ConditionFalse, reasonCorrelatedFailure, msg)
 		return
 	}
@@ -327,7 +335,8 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		f.placement.Member, f.placement.DataPlane, firstSeen.UTC().Format(time.RFC3339), f.cause)
 	if mode == etcdclusterv1alpha1.AutoReplaceSuggestOnly {
 		r.recordOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
-			metav1.ConditionTrue, reasonAutoReplaceSuggested, "Warning", "ReplacementRecommended: "+report)
+			metav1.ConditionTrue, reasonAutoReplaceSuggested, "ReplacementRecommended", "Warning",
+			"ReplacementRecommended: "+report)
 		verdict(metav1.ConditionTrue, reasonAutoReplaceSuggested, report)
 		return
 	}
