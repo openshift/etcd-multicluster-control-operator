@@ -942,3 +942,217 @@ func placementsEqualSetWise(a, b []etcdclusterv1alpha1.PlacementMember) bool {
 	}
 	return true
 }
+
+// degradedPlaneSet stands up the Defect A fixture: an envtest quorum with
+// fake planes, any of which can go silent by leaving the remote map.
+var _ = Describe("placement resolution tolerates an unreachable plane (Defect A)", func() {
+	ctx := context.Background()
+
+	const (
+		dqQuorum   = "dq"
+		dqImage    = fixtureImage
+		dqPeerPort = int32(31000)
+	)
+
+	// dplane is the i-th data plane name.
+	dplane := func(i int) string { return fmt.Sprintf("ddp%d", i) }
+	dmember := func(i int) string { return memberName(dqQuorum, dplane(i)) + memberSuffixA }
+	dpeerURL := func(i int) string { return fmt.Sprintf("https://10.40.0.%d:%d", i+1, dqPeerPort) }
+
+	var (
+		r      *EtcdClusterReconciler
+		remote map[string]client.Client
+		q      *etcdclusterv1alpha1.EtcdCluster
+	)
+
+	registeredPlane := func(i int, reachable, withMember bool) {
+		dp := &etcdclusterv1alpha1.Dataplane{
+			ObjectMeta: metav1.ObjectMeta{Name: dplane(i)},
+			Spec: etcdclusterv1alpha1.DataplaneSpec{
+				STS: etcdclusterv1alpha1.STSAuth{ClusterName: "eqo-" + dplane(i), RoleARN: testRoleARN},
+			},
+		}
+		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
+		if !reachable || !withMember {
+			// A plane in the map's blind spot: the builder errors. A
+			// reachable plane may still carry no member (a fresh spare).
+			if reachable {
+				remote["eqo-"+dplane(i)] = fake.NewClientBuilder().WithScheme(remoteScheme()).Build()
+			}
+			return
+		}
+		m := &memberv1alpha1.Member{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: planeNS(fixtureNamespace, dqQuorum), Name: dmember(i),
+			},
+			Spec: memberv1alpha1.MemberSpec{
+				QuorumName: dqQuorum, MemberName: dmember(i), Image: dqImage,
+				Zone:           "",
+				Advertisement:  memberv1alpha1.MemberAdvertisement{Address: fmt.Sprintf("10.40.0.%d", i+1), NodeName: fmt.Sprintf("dn%d", i)},
+				InitialCluster: []memberv1alpha1.MemberPeer{{Name: dmember(i), PeerURL: dpeerURL(i)}},
+			},
+			Status: memberv1alpha1.MemberStatus{
+				NodeName: fmt.Sprintf("dn%d", i), NodeIP: fmt.Sprintf("10.40.0.%d", i+1),
+				PodIP: fmt.Sprintf("10.244.0.%d", i+1), ClientNodePort: 30001, PeerNodePort: dqPeerPort,
+			},
+		}
+		remote["eqo-"+dplane(i)] = fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(m).Build()
+	}
+
+	BeforeEach(func() {
+		remote = map[string]client.Client{}
+		cache := newDataplaneCache(testAWSRegion, "")
+		cache.buildSTS = func(_ context.Context, cfg awssts.Config) (client.Client, string, error) {
+			c, ok := remote[cfg.ClusterName]
+			if !ok {
+				return nil, "", errors.New("plane went silent")
+			}
+			return c, "https://" + cfg.ClusterName, nil
+		}
+		r = &EtcdClusterReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache,
+		}
+		q = &etcdclusterv1alpha1.EtcdCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: dqQuorum, Namespace: fixtureNamespace, UID: "dq-uid"},
+			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
+				Members: 3, Image: dqImage, DeliveredVersion: fixtureDeliveredVersion,
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "vip.dq.local"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, q)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		q.Status.Placement.Current = append(q.Status.Placement.Current,
+			etcdclusterv1alpha1.PlacementMember{Name: dplane(1), Member: dmember(1)},
+			etcdclusterv1alpha1.PlacementMember{Name: dplane(2), Member: dmember(2)},
+			etcdclusterv1alpha1.PlacementMember{Name: dplane(3), Member: dmember(3)},
+		)
+		q.Status.KnownMembers = []etcdclusterv1alpha1.KnownMember{
+			{MemberName: dmember(1), DataPlane: dplane(1), PeerURL: dpeerURL(1)},
+			{MemberName: dmember(2), DataPlane: dplane(2), PeerURL: dpeerURL(2)},
+			{MemberName: dmember(3), DataPlane: dplane(3), PeerURL: dpeerURL(3)},
+		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+	})
+
+	// projectionSecrets stands up the local Secret copies projection reads.
+	projectionSecrets := func(names ...string) {
+		ca := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: dqQuorum + "-ca-tls", Namespace: fixtureNamespace},
+			Data:       map[string][]byte{testCACertKey: []byte("ca")},
+		}
+		Expect(k8sClient.Create(ctx, ca)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ca) })
+		for _, n := range names {
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: n + "-tls", Namespace: fixtureNamespace},
+				Data:       map[string][]byte{testCertKey: []byte("crt"), testPrivateKeyFile: []byte("key")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+		}
+	}
+
+	settledQuorum := func() {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), q)).To(Succeed())
+		q.Status.Placement.Target = append([]etcdclusterv1alpha1.PlacementMember{}, q.Status.Placement.Current...)
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+	}
+
+	replacedDq2 := func() {
+		// The selector's replacement of the silent dp2: it left target and
+		// the spare joined, the gap-only move selectTarget makes.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), q)).To(Succeed())
+		q.Status.Placement.Target = []etcdclusterv1alpha1.PlacementMember{
+			{Name: dplane(1), Member: dmember(1)},
+			{Name: dplane(3), Member: dmember(3)},
+			{Name: dplane(4), Member: memberName(dqQuorum, dplane(4)) + memberSuffixA},
+		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+	}
+
+	It("degrades an unreachable retiring plane instead of failing the pass, and the membership engine still sees the dead voter for removal", func() {
+		registeredPlane(1, true, true)
+		registeredPlane(2, false, true) // the dead plane
+		registeredPlane(3, true, true)
+		registeredPlane(4, true, false) // the spare: reachable, no member yet
+		replacedDq2()
+
+		ps, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred(), "one unreachable retiring plane never aborts the pass")
+
+		byMember := map[string]memberPlacement{}
+		for _, p := range ps {
+			byMember[p.Member] = p
+		}
+		dead := byMember[dmember(2)]
+		Expect(dead.Unreachable).To(BeTrue(), "the dead placement is marked Unreachable")
+		Expect(dead.Retiring).To(BeTrue(), "target moved on: the dead member is a removal target")
+		deadIP, deadPort, ok := splitPeerURL(dpeerURL(2))
+		Expect(ok).To(BeTrue())
+		Expect(dead.NodeIP).To(Equal(deadIP), "its remembered address re-hydrated from KnownMembers")
+		Expect(dead.PeerNodePort).To(Equal(deadPort))
+		Expect(memberPeerURL(dead)).To(Equal(dpeerURL(2)), "the remembered peer URL survives for raft matching")
+		Expect(byMember[dmember(1)].Unreachable).To(BeFalse())
+		Expect(byMember[memberName(dqQuorum, dplane(4))+memberSuffixA].DataPlane).To(Equal(dplane(4)))
+
+		By("the live raft still lists the dead voter, and the drift classifies it for remove-first")
+		raft := []*etcdserverpb.Member{
+			{ID: 1, Name: dmember(1), PeerURLs: []string{dpeerURL(1)}},
+			{ID: 2, Name: dmember(2), PeerURLs: []string{dpeerURL(2)}},
+			{ID: 3, Name: dmember(3), PeerURLs: []string{dpeerURL(3)}},
+		}
+		drift := classifyMembership(raft, activePlacements(ps))
+		Expect(drift.toRemove).To(HaveLen(1), "the retiring member is the one removal target")
+		Expect(drift.toRemove[0].Name).To(Equal(dmember(2)), "the dead voter leaves through remove-first, not after the join")
+		Expect(driftAdds(drift.toAdd, memberName(dqQuorum, dplane(4))+memberSuffixA)).To(BeTrue(),
+			"the spare joins while the dead voter is still classifiable")
+
+		By("projectMembers skips the unreachable member instead of failing")
+		projectionSecrets(dmember(1), dmember(3), memberName(dqQuorum, dplane(4))+memberSuffixA)
+		ready, err := r.projectMembers(ctx, q, ps, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(BeFalse(), "an unreachable non-retiring member would hold; the retiring one is merely skipped")
+	})
+
+	It("keeps a partially resolved pass going with a settled member on an unreachable plane", func() {
+		registeredPlane(1, true, true)
+		registeredPlane(2, false, true) // still at target: settled, not retiring
+		registeredPlane(3, true, true)
+		settledQuorum()
+
+		ps, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		byMember := map[string]memberPlacement{}
+		for _, p := range ps {
+			byMember[p.Member] = p
+		}
+		dead := byMember[dmember(2)]
+		Expect(dead.Unreachable).To(BeTrue())
+		Expect(dead.Retiring).To(BeFalse(), "the plane is not declared a gap yet: the member stays at target")
+	})
+
+	It("fails when every plane of the placement is unreachable", func() {
+		registeredPlane(1, false, true)
+		registeredPlane(2, false, true)
+		registeredPlane(3, false, true)
+		settledQuorum()
+
+		_, err := r.resolvePlacements(ctx, q)
+		Expect(err).To(HaveOccurred(), "a full outage of the placement is still DataPlaneUnreachable")
+	})
+
+	It("fails when a brand-new target plane is unreachable", func() {
+		registeredPlane(1, true, true)
+		registeredPlane(2, true, true)
+		registeredPlane(3, true, true)
+		replacedDq2()
+		// dp4's Dataplane exists but its plane stays silent: nothing has
+		// been projected onto it yet, so it must resolve before use.
+		registeredPlane(4, false, true)
+
+		_, err := r.resolvePlacements(ctx, q)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(dplane(4)))
+	})
+})

@@ -68,10 +68,20 @@ func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdcluster
 // neither retiring nor an in-flight successor — read from the Member
 // objects this pass resolved. An unadopted member has no endpoint yet
 // (memberEndpoint would render https://:0), a retiree's is going away,
-// and an in-flight successor may still be a learner, which refuses the
-// linearizable reads the callers make.
+// an in-flight successor may still be a learner, which refuses the
+// linearizable reads the callers make, and an unreachable member's plane
+// (Defect A) will not answer one either — the member is still probed
+// through the raft member list's own client URLs for the survivor
+// telemetry of #21.
 func passEndpoints(placements []memberPlacement) []string {
-	return placementEndpoints(settledPlacements(placements))
+	settled := make([]memberPlacement, 0, len(placements))
+	for _, p := range placements {
+		if p.Unreachable {
+			continue
+		}
+		settled = append(settled, p)
+	}
+	return placementEndpoints(settledPlacements(settled))
 }
 
 // placementEndpoints is the client endpoint of every non-retiring
