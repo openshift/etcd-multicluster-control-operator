@@ -252,3 +252,28 @@ func findCondition(q *etcdclusterv1alpha1.EtcdCluster, t string) *metav1.Conditi
 	}
 	return nil
 }
+
+// TestAutoReplaceModeResolution pins OD-1's precedence for #24: the
+// per-quorum spec.autoReplace wins over the operator's
+// --auto-replace-mode, and an empty everything resolves Enabled.
+func TestAutoReplaceModeResolution(t *testing.T) {
+	q := &etcdclusterv1alpha1.EtcdCluster{Spec: etcdclusterv1alpha1.EtcdClusterSpec{AutoReplace: etcdclusterv1alpha1.AutoReplaceSuggestOnly}}
+	r := &EtcdClusterReconciler{AutoReplaceMode: etcdclusterv1alpha1.AutoReplaceDisabled}
+	if got := r.autoReplaceMode(q); got != etcdclusterv1alpha1.AutoReplaceSuggestOnly {
+		t.Errorf("spec.autoReplace = %q, want the spec to win", got)
+	}
+	q.Spec.AutoReplace = ""
+	if got := r.autoReplaceMode(q); got != etcdclusterv1alpha1.AutoReplaceDisabled {
+		t.Errorf("no spec override = %q, want the operator flag", got)
+	}
+	r.AutoReplaceMode = ""
+	if got := r.autoReplaceMode(q); got != etcdclusterv1alpha1.AutoReplaceEnabled {
+		t.Errorf("no spec and no flag = %q, want the Enabled default", got)
+	}
+	if got := (&EtcdClusterReconciler{}).hostPathDebounce(); got != DefaultAutoReplaceHostPathDebounce {
+		t.Errorf("hostPathDebounce() = %s, want the default", got)
+	}
+	if got := (&EtcdClusterReconciler{}).pvcDebounce(); got != DefaultAutoReplacePVCDebounce {
+		t.Errorf("pvcDebounce() = %s, want the default", got)
+	}
+}

@@ -19,7 +19,9 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
+	etcdclusterv1alpha1 "gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/api/v1alpha1"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/awsnlb"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/controller"
 	"gitlab.cee.redhat.com/scuppett/etcd-multicluster-control-operator/internal/endpointalloc"
@@ -147,6 +149,58 @@ func TestThroughputOptions(t *testing.T) {
 			}
 			if err != nil || got != c.want {
 				t.Fatalf("throughputOptions = %+v, %v; want %+v", got, err, c.want)
+			}
+		})
+	}
+}
+
+func TestAvailabilityOptions(t *testing.T) {
+	// The flag defaults: a 90s gap debounce, a 3m zone threshold, a 60s
+	// hostPath and a 5m PVC debounce, auto-replace Enabled.
+	defaults := func() (time.Duration, time.Duration, time.Duration, time.Duration, string) {
+		return controller.DefaultGapDebounce, controller.DefaultZonePendingThreshold,
+			controller.DefaultAutoReplaceHostPathDebounce, controller.DefaultAutoReplacePVCDebounce,
+			etcdclusterv1alpha1.AutoReplaceEnabled
+	}
+	t.Run("the defaults pass", func(t *testing.T) {
+		gap, zone, hostPath, pvc, mode := defaults()
+		if err := availabilityOptions(gap, zone, hostPath, pvc, mode); err != nil {
+			t.Fatalf("availabilityOptions(defaults) = %v, want nil", err)
+		}
+		if gap != 90*time.Second || zone != 3*time.Minute {
+			t.Fatalf("unexpected #59 defaults: gap=%s zone=%s", gap, zone)
+		}
+		if hostPath != 60*time.Second || pvc != 5*time.Minute {
+			t.Fatalf("unexpected #24 defaults: hostPath=%s pvc=%s", hostPath, pvc)
+		}
+	})
+	for _, mode := range []string{etcdclusterv1alpha1.AutoReplaceSuggestOnly, etcdclusterv1alpha1.AutoReplaceDisabled} {
+		t.Run("accepts mode "+mode, func(t *testing.T) {
+			if err := availabilityOptions(controller.DefaultGapDebounce, controller.DefaultZonePendingThreshold,
+				controller.DefaultAutoReplaceHostPathDebounce, controller.DefaultAutoReplacePVCDebounce, mode); err != nil {
+				t.Fatalf("availabilityOptions(mode=%s) = %v, want nil", mode, err)
+			}
+		})
+	}
+	// One non-positive duration per flag, and an unknown mode.
+	for _, c := range []struct {
+		flag string
+		mut  func(gap, zone, hostPath, pvc *time.Duration, mode *string)
+	}{
+		{flag: "--dataplane-gap-debounce", mut: func(gap, _, _, _ *time.Duration, _ *string) { *gap = 0 }},
+		{flag: "--dataplane-gap-debounce", mut: func(gap, _, _, _ *time.Duration, _ *string) { *gap = -time.Second }},
+		{flag: "--dataplane-zone-pending-threshold", mut: func(_, zone, _, _ *time.Duration, _ *string) { *zone = 0 }},
+		{flag: "--auto-replace-hostpath-debounce",
+			mut: func(_, _, hostPath, _ *time.Duration, _ *string) { *hostPath = -time.Minute }},
+		{flag: "--auto-replace-pvc-debounce", mut: func(_, _, _, pvc *time.Duration, _ *string) { *pvc = 0 }},
+		{flag: "--auto-replace-mode", mut: func(_, _, _, _ *time.Duration, mode *string) { *mode = "on" }},
+	} {
+		t.Run(c.flag+" rejects an invalid value", func(t *testing.T) {
+			gap, zone, hostPath, pvc, mode := defaults()
+			c.mut(&gap, &zone, &hostPath, &pvc, &mode)
+			err := availabilityOptions(gap, zone, hostPath, pvc, mode)
+			if err == nil || !strings.Contains(err.Error(), c.flag) {
+				t.Fatalf("availabilityOptions() = %v, want an error naming %s", err, c.flag)
 			}
 		})
 	}

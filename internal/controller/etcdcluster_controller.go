@@ -74,6 +74,15 @@ const (
 	// DefaultMaxConcurrentReconciles is the default of
 	// --max-concurrent-reconciles: EtcdClusters reconciled at once (#36).
 	DefaultMaxConcurrentReconciles = 8
+
+	// DefaultAutoReplaceHostPathDebounce and DefaultAutoReplacePVCDebounce
+	// are the defaults of --auto-replace-hostpath-debounce and
+	// --auto-replace-pvc-debounce (#24, OD-1): how long a single failed
+	// member must stay failed before the automatic replacement may act —
+	// short for a hostPath member whose node is gone (nothing to wait
+	// for), long for PVC-backed storage that a rescheduled pod reattaches.
+	DefaultAutoReplaceHostPathDebounce = 60 * time.Second
+	DefaultAutoReplacePVCDebounce      = 5 * time.Minute
 )
 
 // EtcdClusterReconciler reconciles an EtcdCluster object on the management
@@ -121,6 +130,23 @@ type EtcdClusterReconciler struct {
 	// one bounded attempt per window instead of a tight loop of
 	// "etcdserver: unhealthy cluster" errors. Zero value works.
 	membershipBackoff membershipBackoff
+
+	// AutoReplaceMode is the operator's --auto-replace-mode (#24, OD-1):
+	// the fleet default resolved per quorum as spec.autoreplace's fallback.
+	// Empty keeps Enabled.
+	AutoReplaceMode string
+
+	// AutoReplaceHostPathDebounce is the operator's
+	// --auto-replace-hostpath-debounce (#24, OD-1): how long a hostPath
+	// member must stay failed before a same-plane replacement may act.
+	// Zero keeps the default.
+	AutoReplaceHostPathDebounce time.Duration
+
+	// AutoReplacePVCDebounce is the operator's
+	// --auto-replace-pvc-debounce (#24, OD-1): how long a PVC-backed
+	// member must stay failed (re-advertise and volume reattach included)
+	// before an escalation may act. Zero keeps the default.
+	AutoReplacePVCDebounce time.Duration
 
 	// AWSRegion is the operator's --aws-region: the fallback region for
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
@@ -464,6 +490,37 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// autoReplaceMode resolves one quorum's effective auto-replace policy
+// (#24, OD-1): spec.autoReplace wins, else the operator's
+// --auto-replace-mode, else Enabled.
+func (r *EtcdClusterReconciler) autoReplaceMode(q *etcdclusterv1alpha1.EtcdCluster) string {
+	if q.Spec.AutoReplace != "" {
+		return q.Spec.AutoReplace
+	}
+	if r.AutoReplaceMode != "" {
+		return r.AutoReplaceMode
+	}
+	return etcdclusterv1alpha1.AutoReplaceEnabled
+}
+
+// hostPathDebounce resolves the effective hostPath failure debounce of
+// #24 (--auto-replace-hostpath-debounce); zero keeps the default.
+func (r *EtcdClusterReconciler) hostPathDebounce() time.Duration {
+	if r.AutoReplaceHostPathDebounce > 0 {
+		return r.AutoReplaceHostPathDebounce
+	}
+	return DefaultAutoReplaceHostPathDebounce
+}
+
+// pvcDebounce resolves the effective PVC failure debounce of #24
+// (--auto-replace-pvc-debounce); zero keeps the default.
+func (r *EtcdClusterReconciler) pvcDebounce() time.Duration {
+	if r.AutoReplacePVCDebounce > 0 {
+		return r.AutoReplacePVCDebounce
+	}
+	return DefaultAutoReplacePVCDebounce
 }
 
 // reconcileMembershipPhase aligns live membership with the target
