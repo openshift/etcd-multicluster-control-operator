@@ -798,7 +798,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 		return nil, err
 	}
 
-	// degradedPlacement synthesizes the placement of a member whose data
+	// Zones the cluster's existing members hold: a new member must avoid
 	// them. Existing members are never moved by this path.
 	clusterZone := q.Spec.FailureDomainPolicy() == etcdclusterv1alpha1.FailureDomainClusterZone
 	occupied := map[string]bool{}
