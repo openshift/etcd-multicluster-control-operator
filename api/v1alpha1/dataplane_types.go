@@ -38,6 +38,26 @@ const (
 	// #8). The finalizer stays in
 	// place: blocking beats losing a member.
 	ConditionDataplaneEvacuationBlocked = "EvacuationBlocked"
+
+	// ConditionDataplaneAvailable is True when the plane passes every
+	// operational probe and is therefore eligible for NEW placements
+	// (#59, ADR-0052): its API answers (countMembers), the data-plane
+	// member operator's deployment is up, and its webhook has a ready
+	// endpoint. It flips False immediately on the first failed probe,
+	// unlike Ready, which debounces so a transient blip never churns a
+	// settled quorum.
+	ConditionDataplaneAvailable = "Available"
+)
+
+// Zone availability values (#59, ADR-0052): observed on each
+// DataplaneZone from the plane's own member pods.
+const (
+	// ZoneAvailabilityAvailable is a zone that schedules member pods.
+	ZoneAvailabilityAvailable = "Available"
+	// ZoneAvailabilityImpaired is a zone where a member pod has been
+	// stuck Pending with PodScheduled=False beyond the operator's
+	// --dataplane-zone-pending-threshold: new placements skip it.
+	ZoneAvailabilityImpaired = "Impaired"
 )
 
 // DataplaneSpec defines the desired state of a member cluster data plane.
@@ -143,16 +163,18 @@ type KubeconfigSecretReference struct {
 // +kubebuilder:validation:MinProperties=1
 type DataplaneStatus struct {
 	// conditions represent the observed state of the data plane. Ready
-	// reports whether its kubeconfig resolves and its API answers.
-	// Evacuating and EvacuationBlocked report progress while the
-	// Dataplane is being deleted. The list must contain at least one and
-	// at most 8 entries.
+	// reports whether the plane stays reachable, debounced through
+	// --dataplane-gap-debounce (#59, ADR-0052); Available reports the
+	// immediate verdict of every operational probe and gates NEW
+	// placements. Evacuating and EvacuationBlocked report progress while
+	// the Dataplane is being deleted. The list must contain at least one
+	// and at most 16 entries.
 	//
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:MaxItems=16
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// members is the number of etcd members this data plane hosts, read
@@ -228,6 +250,20 @@ type DataplaneZone struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	Members *int32 `json:"members,omitempty"`
+
+	// availability is the zone's scheduling health, observed from the
+	// plane's own member pods (#59, ADR-0052): Available when the zone
+	// schedules member pods, Impaired when a member pod has been stuck
+	// Pending with PodScheduled=False (unschedulable, or pending beyond
+	// the operator's --dataplane-zone-pending-threshold). New placements
+	// skip an Impaired zone. Absent while the plane cannot be read or its
+	// probes fail. Must be Available or Impaired when set.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=Available;Impaired
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	Availability string `json:"availability,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -235,6 +271,7 @@ type DataplaneZone struct {
 // +kubebuilder:resource:scope=Cluster,shortName=dp
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 16",message="name must be at most 16 characters: a member is named <quorum>-<name>-a|b and must fit the 63-character DNS-label budget"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`,description="Whether the data plane's API answers"
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=='Available')].status`,description="Whether the plane passes every operational health probe"
 // +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=`.status.members`,description="etcd members the data plane hosts, from every hub"
 // +kubebuilder:printcolumn:name="Evacuating",type=string,JSONPath=`.status.conditions[?(@.type=='Evacuating')].status`,description="Whether members are being drained off the data plane"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`,description="Time since the data plane was registered"

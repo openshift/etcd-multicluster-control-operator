@@ -34,6 +34,41 @@ const ConditionEndpointReady = "EndpointReady"
 // ZoneCollision, ZoneUnknown, PlaneCollision or NoZoneAvailable.
 const ConditionPlacementVerified = "PlacementVerified"
 
+// ConditionQuorumLost is True when a BOOTSTRAPPED quorum no longer has a
+// majority of answering members (#21, ADR-0052): recovery is a gated,
+// runbooked human procedure (a per-object paused annotation plus a
+// release-blocking runbook), never an automatic action. False carries the
+// reason the quorum holds (QuorumIntact). A quorum that has never
+// bootstrapped reports nothing here: bootstrapping is not quorum loss.
+const ConditionQuorumLost = "QuorumLost"
+
+// ConditionAutoReplacement reports the automatic failure response's state
+// (#24, ADR-0052): False while no replacement is active (reasons Idle,
+// Disabled, PausedQuorumLost, SingleMemberProtected or CorrelatedFailure),
+// True while one is (Suggested under SuggestOnly, Replacing under Enabled).
+// It is never acted on while ConditionQuorumLost is True.
+const ConditionAutoReplacement = "AutoReplacement"
+
+// ConditionPaused is True while reconciliation of the object is halted by
+// the etcd-multicluster.managed.openshift.io/paused annotation (#21,
+// ADR-0052): a recovery operation in progress on the members themselves.
+// Deletion finalizers are still honored while paused.
+const ConditionPaused = "Paused"
+
+// Auto-replace modes (#24, ADR-0052, OD-1): the effective mode is
+// spec.autoReplace when set, else the operator's --auto-replace-mode.
+const (
+	// AutoReplaceEnabled replaces a sustained single-member failure
+	// automatically: same-plane on an Available plane (OD-2), cross-plane
+	// when the plane is gapped.
+	AutoReplaceEnabled = "Enabled"
+	// AutoReplaceSuggestOnly reports a recommended replacement and never
+	// mutates anything.
+	AutoReplaceSuggestOnly = "SuggestOnly"
+	// AutoReplaceDisabled turns the failure response off entirely.
+	AutoReplaceDisabled = "Disabled"
+)
+
 // Endpoint providers. External means the VIP is provisioned outside the
 // operator (harness HAProxy, IaC NLB); the operator picks its client port
 // and health-reports it. AWSNLB means the operator owns the fleet's pool of AWS
@@ -149,6 +184,26 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:Enum=cluster;clusterZone
 	// +default="cluster"
 	FailureDomain string `json:"failureDomain,omitempty"`
+
+	// autoReplace selects how the operator responds to a sustained single
+	// member failure (#24, ADR-0052, OD-1): Enabled replaces the member
+	// automatically after the storage-appropriate debounce (same-plane
+	// successor on an Available plane, cross-plane swap when the plane is
+	// gapped), SuggestOnly only reports a recommendation, Disabled turns
+	// the response off. When omitted, the operator's --auto-replace-mode
+	// is inherited. It must be Enabled, SuggestOnly or Disabled when set.
+	//
+	// + ---
+	//
+	// The response never acts while QuorumLost is True, on a 1-member
+	// quorum, or while more than one member fails at once; see ADR-0052
+	// in the design repository.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=Enabled;SuggestOnly;Disabled
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	AutoReplace string `json:"autoReplace,omitempty"`
 
 	// endpoint declares the single stable VIP that fronts the members.
 	// Consumers (kube-apiservers) use it and never the per-member URLs in
@@ -468,6 +523,32 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Zone string `json:"zone,omitempty"`
+
+	// raftTerm is the member's raft term as answered by a local Status
+	// probe of its client endpoint (#21, ADR-0052), the survivor telemetry
+	// the quorum-loss runbook picks the recovery source from. Absent when
+	// the endpoint does not answer. It must be at least 0.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RaftTerm *int64 `json:"raftTerm,omitempty"`
+
+	// raftIndex is the member's last applied raft index as answered by a
+	// local Status probe of its client endpoint (#21, ADR-0052). Absent
+	// when the endpoint does not answer. It must be at least 0.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RaftIndex *int64 `json:"raftIndex,omitempty"`
+
+	// revision is the member's last committed key-value store revision as
+	// answered by a local Status probe of its client endpoint (#21,
+	// ADR-0052): the freshness measure of the data the member holds.
+	// Absent when the endpoint does not answer. It must be at least 0.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	Revision *int64 `json:"revision,omitempty"`
 }
 
 // FleetStatus reports the quorum's fleet-global identity (#54, ADR-0049).

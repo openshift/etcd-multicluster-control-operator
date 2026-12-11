@@ -64,6 +64,26 @@ spec:
           spec:
             description: spec defines the desired state of EtcdCluster
             properties:
+              autoReplace:
+                description: |-
+                  autoReplace selects how the operator responds to a sustained single
+                  member failure (#24, ADR-0052, OD-1): Enabled replaces the member
+                  automatically after the storage-appropriate debounce (same-plane
+                  successor on an Available plane, cross-plane swap when the plane is
+                  gapped), SuggestOnly only reports a recommendation, Disabled turns
+                  the response off. When omitted, the operator's --auto-replace-mode
+                  is inherited. It must be Enabled, SuggestOnly or Disabled when set.
+
+                  The response never acts while QuorumLost is True, on a 1-member
+                  quorum, or while more than one member fails at once; see ADR-0052
+                  in the design repository.
+                enum:
+                - Enabled
+                - SuggestOnly
+                - Disabled
+                maxLength: 32
+                minLength: 1
+                type: string
               deliveredVersion:
                 description: |-
                   deliveredVersion is the version the operator is asked to deliver,
@@ -503,6 +523,32 @@ spec:
                       maxLength: 32
                       minLength: 1
                       type: string
+                    raftIndex:
+                      description: |-
+                        raftIndex is the member's last applied raft index as answered by a
+                        local Status probe of its client endpoint (#21, ADR-0052). Absent
+                        when the endpoint does not answer. It must be at least 0.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    raftTerm:
+                      description: |-
+                        raftTerm is the member's raft term as answered by a local Status
+                        probe of its client endpoint (#21, ADR-0052), the survivor telemetry
+                        the quorum-loss runbook picks the recovery source from. Absent when
+                        the endpoint does not answer. It must be at least 0.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    revision:
+                      description: |-
+                        revision is the member's last committed key-value store revision as
+                        answered by a local Status probe of its client endpoint (#21,
+                        ADR-0052): the freshness measure of the data the member holds.
+                        Absent when the endpoint does not answer. It must be at least 0.
+                      format: int64
+                      minimum: 0
+                      type: integer
                     serverVersion:
                       description: |-
                         serverVersion is the etcd version the member's pod runs, measured
