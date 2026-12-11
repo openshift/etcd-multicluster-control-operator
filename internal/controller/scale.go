@@ -177,7 +177,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	{
 		ml, err := cli.MemberList(ctx)
 		if err != nil {
-			return fmt.Errorf("listing members: %w", err)
+			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
 		for _, m := range drift.toRemove {
@@ -197,7 +197,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		ml, err := cli.MemberList(cctx)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("listing members: %w", err)
+			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
 		if id, inFlight := drift.toPromote[p.Member]; inFlight {
@@ -217,7 +217,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		ml, err := cli.MemberList(cctx)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("listing members: %w", err)
+			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
 		if len(drift.toRemove) == 0 {
@@ -291,6 +291,11 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 			if existing := findLearnerByPeerURL(ml.Members, memberPeerURL(*p)); existing != nil {
 				learnerID = existing.ID
 			} else {
+				if wrapped := wrapMembershipError(err); wrapped != err {
+					// An unhealthy-cluster refusal (#31): pace the retry
+					// through the backoff instead of erroring out.
+					return fmt.Errorf("%w: adding learner %s: %w", errMembershipBackoff, member, err)
+				}
 				return fmt.Errorf("adding learner %s: %w", member, err)
 			}
 		} else {
@@ -378,6 +383,11 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	_, err := cli.MemberRemove(rctx, m.ID)
 	rcancel()
 	if err != nil {
+		if isRetryableMembershipError(err) {
+			// An unhealthy-cluster refusal (#31): pace the retry through
+			// the backoff instead of erroring out.
+			return fmt.Errorf("%w: removing member %s: %w", errMembershipBackoff, name, err)
+		}
 		return fmt.Errorf("removing member %s: %w", name, err)
 	}
 	r.record(q, "Normal", "MemberRemoved", fmt.Sprintf("Member %s removed from the quorum", name))

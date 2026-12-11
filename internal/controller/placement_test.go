@@ -160,13 +160,13 @@ var _ = Describe("member name minting (ND11)", func() {
 		// sees — with nothing current or target on the plane, -a is minted
 		// again (ND11 flip-back; the join-time wipe clears the earlier
 		// incarnation's data).
-		q := clusterOn("dp1", "dp2", "dp3")
+		q := clusterOn(fixtureDP1, fixtureDP2, fixtureDP3)
 		q.Status.KnownMembers = []etcdclusterv1alpha1.KnownMember{
-			{MemberName: "q-dp4-a", DataPlane: "dp4", PeerURL: "https://10.0.0.1:30000"},
-			{MemberName: "q-dp4-b", DataPlane: "dp4", PeerURL: "https://10.0.0.2:30001"},
+			{MemberName: "q-dp4-a", DataPlane: fixtureDP4, PeerURL: "https://10.0.0.1:30000"},
+			{MemberName: "q-dp4-b", DataPlane: fixtureDP4, PeerURL: "https://10.0.0.2:30001"},
 		}
-		Expect(memberNamesOn(q, "dp4")).To(BeEmpty())
-		name, err := memberNameFor("q", "dp4", memberNamesOn(q, "dp4"))
+		Expect(memberNamesOn(q, fixtureDP4)).To(BeEmpty())
+		name, err := memberNameFor("q", fixtureDP4, memberNamesOn(q, fixtureDP4))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(name).To(Equal("q-dp4-a"))
 	})

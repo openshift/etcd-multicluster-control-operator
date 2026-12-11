@@ -115,6 +115,13 @@ type EtcdClusterReconciler struct {
 	// takes it.
 	placementMu sync.Mutex
 
+	// membershipBackoff paces the membership mutations an unhealthy
+	// cluster refuses (#31, ADR-0052): per-quorum exponential retry with
+	// Scaling held True/AwaitingHealthyQuorum, so a downed member costs
+	// one bounded attempt per window instead of a tight loop of
+	// "etcdserver: unhealthy cluster" errors. Zero value works.
+	membershipBackoff membershipBackoff
+
 	// AWSRegion is the operator's --aws-region: the fallback region for
 	// Dataplanes whose spec.sts.region is empty (#18, ADR-0035).
 	AWSRegion string
@@ -341,27 +348,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Membership reconciliation (ADR-0019): align live membership with
 	// spec before steady-state projection — a joining member's pod must
-	// not start before its learner entry exists. An unreachable quorum
-	// (fresh bootstrap or outage) skips this phase; the health gate
-	// surfaces real outages.
-	if drift, err := r.membershipDrift(ctx, &quorum, activePlacements(placements)); err != nil {
-		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
-	} else if drift.needsChange() {
-		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "Scaling",
-			fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
-				len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
-		if err := r.reconcileMembership(ctx, &quorum, activePlacements(placements)); err != nil {
-			if errors.Is(err, errAwaitingScheduling) {
-				setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
-					"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
-				return ctrl.Result{RequeueAfter: requeuePKI}, nil
-			}
-			log.Error(err, "Membership change failed")
-			setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "MembershipError", err.Error())
-			return ctrl.Result{}, err
-		}
-		setCondition(ctx, r, &quorum, conditionScaling, metav1.ConditionFalse, "Completed",
-			"membership matches the target placement")
+	// not start before its learner entry exists. An unhealthy-cluster
+	// refusal (#31) is paced by the per-quorum backoff inside the phase.
+	if handled, res, err := r.reconcileMembershipPhase(ctx, &quorum, placements); handled {
+		return res, err
 	}
 
 	// Projection: per-quorum namespace, copied PKI, and the Member
@@ -474,6 +464,59 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// reconcileMembershipPhase aligns live membership with the target
+// placement (ADR-0019): a joining member's pod must not start before its
+// learner entry exists. An unreachable quorum (fresh bootstrap or outage)
+// leaves the phase skipped — the health gate surfaces real outages.
+//
+// The mutations an unhealthy cluster refuses are paced by the per-quorum
+// exponential backoff of #31 (Defect C): before dialing, an outstanding
+// wait is held as Scaling=True/AwaitingHealthyQuorum (written once per
+// hold, never oscillated to False), and a refusal reschedules with the
+// next ladder delay instead of erroring into the retry storm a failed
+// membership write used to cause. handled=true carries the pass's result.
+func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (bool, ctrl.Result, error) {
+
+	log := logf.FromContext(ctx)
+	key := clusterKey(q)
+	drift, err := r.membershipDrift(ctx, q, activePlacements(placements))
+	if err != nil {
+		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
+		return false, ctrl.Result{}, nil
+	}
+	if !drift.needsChange() {
+		return false, ctrl.Result{}, nil
+	}
+	if wait := r.membershipBackoff.remaining(key); wait > 0 {
+		holdMembershipBackoff(ctx, r, q, wait)
+		return true, ctrl.Result{RequeueAfter: wait}, nil
+	}
+	setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "Scaling",
+		fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
+			len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
+	if err := r.reconcileMembership(ctx, q, activePlacements(placements)); err != nil {
+		if errors.Is(err, errAwaitingScheduling) {
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
+				"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
+			return true, ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
+		if errors.Is(err, errMembershipBackoff) {
+			delay := r.membershipBackoff.recordFailure(key)
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reasonAwaitingHealthyQuorum,
+				fmt.Sprintf("membership change refused by an unhealthy quorum (%v); retrying in %s", err, delay))
+			return true, ctrl.Result{RequeueAfter: delay}, nil
+		}
+		log.Error(err, "Membership change failed")
+		setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "MembershipError", err.Error())
+		return true, ctrl.Result{}, err
+	}
+	r.membershipBackoff.reset(key)
+	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
+		"membership matches the target placement")
+	return false, ctrl.Result{}, nil
 }
 
 // beforeResolution runs what must precede placement resolution: every data
@@ -813,6 +856,23 @@ func (r *EtcdClusterReconciler) record(q *etcdclusterv1alpha1.EtcdCluster, t, re
 	if r.Recorder != nil {
 		r.Recorder.Event(q, t, reason, msg)
 	}
+}
+
+// holdMembershipBackoff reports the #31 backoff wait as
+// Scaling=True/AwaitingHealthyQuorum, writing status only on the first
+// pass of the hold: every additional write would bump the resourceVersion
+// and re-enqueue the watch, the very oscillation the backoff exists to
+// stop.
+func holdMembershipBackoff(ctx context.Context, r *EtcdClusterReconciler,
+	q *etcdclusterv1alpha1.EtcdCluster, wait time.Duration) {
+
+	cond := meta.FindStatusCondition(q.Status.Conditions, conditionScaling)
+	if cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == reasonAwaitingHealthyQuorum {
+		return // already holding; no status write, no resourceVersion bump
+	}
+	setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reasonAwaitingHealthyQuorum,
+		fmt.Sprintf("waiting out the membership retry backoff (%s remaining) after an unhealthy-quorum refusal",
+			wait.Round(time.Second)))
 }
 
 // setCondition sets one condition on q and persists q's status, so the
