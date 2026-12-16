@@ -28,16 +28,16 @@ import (
 )
 
 const (
-	validImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
+	validImage = "kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4"
 	// fixtureDeliveredVersion is the delivered rung the accepted quorums
-	// carry: the OKD origin-etcd 5.1 tag behind the pinned digest.
-	fixtureDeliveredVersion = "5.1.0"
+	// carry: the OCP release (5.0.4) behind the pinned digest.
+	fixtureDeliveredVersion = "5.0.4"
 	// fixtureDeliveredPrior is the rung one line below
 	// fixtureDeliveredVersion; the ordering rows move between them.
 	fixtureDeliveredPrior = "5.0.0"
 	// fixtureImageRepinned is a second digest re-pin the image rows move
-	// to (the 4.22 origin-etcd pin).
-	fixtureImageRepinned = "quay.io/openshift/origin-etcd@sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722"
+	// to (the 4.22 composed-index rung, V1).
+	fixtureImageRepinned = "kind-registry:5000/etcd-payload@sha256:4a158b795e9630a1dc3fd80bb84ba93c2b05400f16a19b0a3f86f3b01bb039fc"
 	// fixtureVIPHost is the declared consumer VIP host.
 	fixtureVIPHost = "cluster1-vip.quorum.local"
 	// fixtureDP1..fixtureDP3 are data-plane names the pruning probe uses.
@@ -110,7 +110,7 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			// allowed: the image is the delivery, the delivered rung the
 			// declaration (ADR-0038).
 			oldObj.Spec.Image = fixtureImageRepinned
-			obj.Spec.Image = "quay.io/openshift/origin-etcd@sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6"
+			obj.Spec.Image = "kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4"
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
@@ -160,18 +160,18 @@ var _ = Describe("EtcdCluster Webhook", func() {
 			Entry("admits an advance with a new image", fixtureDeliveredPrior, fixtureDeliveredPrior, fixtureDeliveredVersion, "img@2", true),
 			Entry("admits holding the applied version", fixtureDeliveredPrior, fixtureDeliveredVersion, fixtureDeliveredVersion, "img@2", true),
 			Entry("rejects a move below the old spec", fixtureDeliveredVersion, "", fixtureDeliveredPrior, "img@2", false),
-			Entry("rejects a move below the applied version", fixtureDeliveredPrior, fixtureDeliveredVersion, "5.0.9", "img@2", false),
+			Entry("rejects a move below the applied version", fixtureDeliveredPrior, fixtureDeliveredVersion, "5.0.2", "img@2", false),
 			Entry("admits a pre-#42 object without a floor", "", "", "4.20.0", "img@2", true),
 		)
 
 		It("names was, applied and requested in the backwards message", func() {
 			oldObj.Spec.DeliveredVersion = fixtureDeliveredPrior
 			oldObj.Status.AppliedVersion = fixtureDeliveredVersion
-			obj.Spec.DeliveredVersion = "5.0.9"
+			obj.Spec.DeliveredVersion = "5.0.2"
 			obj.Spec.Image = "img@2"
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("was 5.0.0, applied 5.1.0, requested 5.0.9"))
+			Expect(err.Error()).To(ContainSubstring("was 5.0.0, applied 5.0.4, requested 5.0.2"))
 		})
 
 		It("rejects raising deliveredVersion without a new image (ND4)", func() {

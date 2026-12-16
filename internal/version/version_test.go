@@ -49,7 +49,7 @@ var _ = Describe("Parse", func() {
 		Entry("negative component", "3.6.-1"),
 		Entry("leading zero", "3.06.16"),
 		Entry("build suffix", "3.6.16-hotfix1"),
-		Entry("an image reference", "quay.io/openshift/origin-etcd@sha256:b525b63b"),
+		Entry("an image reference", "kind-registry:5000/etcd-payload@sha256:35ff01f4"),
 		Entry("an OCP-style tag", "5.1"),
 	)
 })

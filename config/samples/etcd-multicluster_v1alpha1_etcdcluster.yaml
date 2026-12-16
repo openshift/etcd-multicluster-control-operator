@@ -7,12 +7,15 @@ metadata:
   namespace: etcd-multicluster
 spec:
   members: 3
-  # Digest-pinned OKD origin-etcd = etcd 3.6.16 (tag 5.1); the
-  # tag->digest / tag->version map lives in harness/lib.sh (#16).
-  image: quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5
+  # Digest-pinned composed amd64+arm64 index of the official OCP payload
+  # etcd (5.0.4 = etcd 3.6.16): the committed cache's V2 rung (top) in the
+  # superproject scripts/lib.sh (ADR-0053). A static example, not a live
+  # resolution; scripts/operand-pin.sh resolve emits the pair for any
+  # release.
+  image: kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4
   # Delivered rung (X.Y.Z): patch moves roll in place, minor/major
   # replace members, and the value may never move backwards (#42).
-  deliveredVersion: "5.1.0"
+  deliveredVersion: "5.0.4"
   # The operator picks the client port on this host and publishes the
   # consumer URL in status.endpoint (#36); the spec never carries a port.
   endpoint:
