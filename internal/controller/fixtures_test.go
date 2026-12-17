@@ -18,14 +18,16 @@ import (
 )
 
 const (
-	// fixtureImage is the pinned origin-etcd digest the fixtures carry. Its
-	// value is irrelevant to reconcile assertions; its presence is not.
-	fixtureImage = "quay.io/openshift/origin-etcd@sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5"
-	// fixtureVersion is the etcd version asserted in fixtures and status.
+	// fixtureImage is the pinned composed-index digest (the V2 rung of the
+	// superproject's committed cache) the fixtures carry. Its value is
+	// irrelevant to reconcile assertions; its presence is not.
+	fixtureImage = "kind-registry:5000/etcd-payload@sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4"
+	// fixtureVersion is the etcd version asserted in fixtures and status:
+	// the measured version of the pinned digest.
 	fixtureVersion = "3.6.16"
 	// fixtureDeliveredVersion is the delivered rung the fixtures carry:
-	// the OKD origin-etcd 5.1 tag the pinned digest belongs to.
-	fixtureDeliveredVersion = "5.1.0"
+	// the OCP release (5.0.4, etcd 3.6.16) the pinned digest belongs to.
+	fixtureDeliveredVersion = "5.0.4"
 	// fixtureDP1..fixtureDP4 are the data planes the fixtures place quorums
 	// on, named so a list of them reads as placement rather than strings.
 	fixtureDP1 = "dp1"
