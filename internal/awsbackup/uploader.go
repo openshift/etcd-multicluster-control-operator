@@ -105,7 +105,9 @@ func newUploader(api s3API, presign s3PresignAPI) *Uploader {
 }
 
 // loadConfig resolves the AWS config for opts, applying the credentials
-// payload and the custom endpoint on top of the default chain.
+// payload on top of the default chain. The custom endpoint stays off the
+// config: it is S3-only and NewUploader already carries it on the S3
+// client's own options, where the presign client inherits it too.
 func loadConfig(ctx context.Context, opts Options) (aws.Config, error) {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(opts.Region))
 	if err != nil {
@@ -122,9 +124,6 @@ func loadConfig(ctx context.Context, opts Options) (aws.Config, error) {
 		}
 		cfg.Credentials = provider
 	}
-	if opts.Endpoint != "" {
-		cfg.BaseEndpoint = aws.String(opts.Endpoint)
-	}
 	return cfg, nil
 }
 
@@ -138,11 +137,11 @@ func credentialsProviderFor(cfg aws.Config, mode, roleARN string, staticCreds []
 		provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), roleARN)
 		return aws.NewCredentialsCache(provider), nil
 	case CredModeStaticFile:
-		id, secret, err := ParseStaticCredentials(staticCreds)
+		id, secret, sessionToken, err := ParseStaticCredentials(staticCreds)
 		if err != nil {
 			return nil, err
 		}
-		return credentials.NewStaticCredentialsProvider(id, secret, ""), nil
+		return credentials.NewStaticCredentialsProvider(id, secret, sessionToken), nil
 	default:
 		return nil, fmt.Errorf("unknown credential mode %q", mode)
 	}

@@ -113,10 +113,10 @@ func ParseCredentialsData(data []byte) (mode, roleARN string, staticCreds []byte
 }
 
 // ParseStaticCredentials parses a static AWS shared credentials file's
-// [default] section into its access key ID and secret access key. Only the
-// flat INI shape the AWS CLI writes is honored: key = value lines under
-// [default]; comments and blank lines are skipped.
-func ParseStaticCredentials(data []byte) (accessKeyID, secretAccessKey string, err error) {
+// [default] section into its access key ID, secret access key and optional
+// session token. Only the flat INI shape the AWS CLI writes is honored:
+// key = value lines under [default]; comments and blank lines are skipped.
+func ParseStaticCredentials(data []byte) (accessKeyID, secretAccessKey, sessionToken string, err error) {
 	section := ""
 	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -139,10 +139,12 @@ func ParseStaticCredentials(data []byte) (accessKeyID, secretAccessKey string, e
 			accessKeyID = strings.TrimSpace(value)
 		case "aws_secret_access_key":
 			secretAccessKey = strings.TrimSpace(value)
+		case "aws_session_token":
+			sessionToken = strings.TrimSpace(value)
 		}
 	}
 	if accessKeyID == "" || secretAccessKey == "" {
-		return "", "", errors.New("the static credentials file has no aws_access_key_id or aws_secret_access_key under [default]")
+		return "", "", "", errors.New("the static credentials file has no aws_access_key_id or aws_secret_access_key under [default]")
 	}
-	return accessKeyID, secretAccessKey, nil
+	return accessKeyID, secretAccessKey, sessionToken, nil
 }

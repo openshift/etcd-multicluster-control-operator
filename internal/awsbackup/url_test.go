@@ -147,15 +147,27 @@ func TestParseCredentialsData(t *testing.T) {
 }
 
 func TestParseStaticCredentials(t *testing.T) {
-	id, secret, err := ParseStaticCredentials([]byte(
+	id, secret, token, err := ParseStaticCredentials([]byte(
 		"; a comment\n[default]\naws_access_key_id=AKIAEXAMPLE\naws_secret_access_key = topsecret\n\n[other]\naws_access_key_id=IGNORED\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != "AKIAEXAMPLE" || secret != "topsecret" {
-		t.Errorf("ParseStaticCredentials = %q, %q; want AKIAEXAMPLE, topsecret", id, secret)
+	if id != "AKIAEXAMPLE" || secret != "topsecret" || token != "" {
+		t.Errorf("ParseStaticCredentials = %q, %q, %q; want AKIAEXAMPLE, topsecret, \"\"", id, secret, token)
 	}
-	if _, _, err := ParseStaticCredentials([]byte("[default]\nregion = us-west-2\n")); err == nil {
+
+	// An optional aws_session_token is parsed; other sections' keys are
+	// ignored.
+	id, secret, token, err = ParseStaticCredentials([]byte(
+		"[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = topsecret\naws_session_token = sessiontoken\n[other]\naws_session_token = IGNORED\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != "AKIAEXAMPLE" || secret != "topsecret" || token != "sessiontoken" {
+		t.Errorf("ParseStaticCredentials = %q, %q, %q; want AKIAEXAMPLE, topsecret, sessiontoken", id, secret, token)
+	}
+
+	if _, _, _, err := ParseStaticCredentials([]byte("[default]\nregion = us-west-2\n")); err == nil {
 		t.Error("ParseStaticCredentials should reject a file without access keys under [default]")
 	}
 }
