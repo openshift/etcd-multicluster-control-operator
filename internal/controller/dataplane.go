@@ -418,6 +418,10 @@ type dataplaneCache struct {
 	// a fake; nil uses the awssts package.
 	buildSTS stsClientBuilder
 
+	// buildKubeconfig builds a client for a kubeconfig-auth Dataplane from
+	// its parsed REST config. Tests inject a fake; nil uses client.New.
+	buildKubeconfig kubeconfigClientBuilder
+
 	// zonesSTS resolves an STS-auth Dataplane's availability zones (#8).
 	// Tests inject a fake; nil uses awssts.ResolveZones.
 	zonesSTS stsZoneResolver
@@ -436,6 +440,10 @@ type cachedClient struct {
 // endpoint. The endpoint participates in the cache key so a Dataplane
 // whose endpoint moved gets a fresh client.
 type stsClientBuilder func(ctx context.Context, cfg awssts.Config) (client.Client, string, error)
+
+// kubeconfigClientBuilder builds a kubeconfig-auth client from its parsed
+// REST config, which already carries the cache's rate limits.
+type kubeconfigClientBuilder func(cfg *rest.Config) (client.Client, error)
 
 // stsZoneResolver resolves an STS-auth plane's availability zones from
 // its registered subnets (DescribeCluster + ec2:DescribeSubnets).
@@ -546,9 +554,14 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 
 	// The Secret's UID and resourceVersion identify this exact content.
 	version := string(secret.UID) + "/" + secret.ResourceVersion
+
+	// Fast path: a cache hit must not pay for parsing and client construction.
+	// The lock covers only the map lookup; the build below runs without it so
+	// one plane's client construction cannot serialize every other plane.
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cached, ok := c.clients[dp.Name]; ok && cached.rv == version {
+	cached, ok := c.clients[dp.Name]
+	c.mu.Unlock()
+	if ok && cached.rv == version {
 		return cached.client, nil
 	}
 
@@ -556,9 +569,22 @@ func (c *dataplaneCache) dpClient(ctx context.Context, local client.Reader,
 	if err != nil {
 		return nil, fmt.Errorf("parsing kubeconfig for %s: %w", dp.Name, err)
 	}
-	remote, err := client.New(cfg, client.Options{Scheme: c.scheme})
+	build := c.buildKubeconfig
+	if build == nil {
+		build = c.kubeconfigClientFor
+	}
+	remote, err := build(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("building client for %s: %w", dp.Name, err)
+	}
+
+	// Compare and insert under the lock. A concurrent miss may have stored
+	// the same version while this client was being built; the loser's client
+	// is discarded, as in the STS path.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.clients[dp.Name]; ok && cached.rv == version {
+		return cached.client, nil
 	}
 	c.clients[dp.Name] = cachedClient{rv: version, client: remote}
 	return remote, nil
@@ -573,6 +599,12 @@ func (c *dataplaneCache) kubeconfigRESTConfig(raw []byte) (*rest.Config, error) 
 	}
 	c.limits.apply(cfg)
 	return cfg, nil
+}
+
+// kubeconfigClientFor is the production kubeconfig builder: the parsed REST
+// config and the remote API surface the control operator needs.
+func (c *dataplaneCache) kubeconfigClientFor(cfg *rest.Config) (client.Client, error) {
+	return client.New(cfg, client.Options{Scheme: c.scheme})
 }
 
 // stsClient builds (or reuses) the client for an STS-profile Dataplane.

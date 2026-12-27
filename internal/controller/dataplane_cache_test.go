@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -344,6 +345,58 @@ users:
 - name: admin
   user: {token: test}
 `
+
+// kubeconfigPlane returns a Secret and the Dataplane that references it.
+// The kubeconfig is only parsed; the tests never dial its server.
+func kubeconfigPlane(name string) (*corev1.Secret, *etcdclusterv1alpha1.Dataplane) {
+	const namespace = "test-ns"
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name + "-kubeconfig", Namespace: namespace,
+			UID: types.UID(name + "-uid"), ResourceVersion: "1",
+		},
+		Data: map[string][]byte{"kubeconfig": []byte(testKubeconfig)},
+	}
+	dp := &etcdclusterv1alpha1.Dataplane{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: etcdclusterv1alpha1.DataplaneSpec{
+			KubeconfigSecret: etcdclusterv1alpha1.KubeconfigSecretReference{
+				Name: secret.Name, Namespace: namespace,
+			},
+		},
+	}
+	return secret, dp
+}
+
+// TestDataplaneCacheKubeconfigCacheHitDoesNotRebuild pins the fast path: a
+// cached Secret identity returns the cached client without parsing the
+// kubeconfig or constructing another client.
+func TestDataplaneCacheKubeconfigCacheHitDoesNotRebuild(t *testing.T) {
+	secret, dp := kubeconfigPlane("kubeconfig-plane")
+	local := fake.NewClientBuilder().WithObjects(secret).Build()
+
+	cache := newDataplaneCache("", "")
+	builds := 0
+	cache.buildKubeconfig = func(*rest.Config) (client.Client, error) {
+		builds++
+		return fake.NewClientBuilder().Build(), nil
+	}
+
+	first, err := cache.dpClient(context.Background(), local, dp)
+	if err != nil {
+		t.Fatalf("first dpClient() error: %v", err)
+	}
+	second, err := cache.dpClient(context.Background(), local, dp)
+	if err != nil {
+		t.Fatalf("second dpClient() error: %v", err)
+	}
+	if builds != 1 {
+		t.Errorf("client builds = %d, want 1 (the cache hit must not rebuild)", builds)
+	}
+	if first != second {
+		t.Error("cache hit returned a different client")
+	}
+}
 
 // TestDataplaneCachePlaneLimits covers --dataplane-qps/--dataplane-burst on
 // both client builders: the STS path carries them on the awssts.Config, the
