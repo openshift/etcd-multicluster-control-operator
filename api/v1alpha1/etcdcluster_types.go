@@ -55,6 +55,32 @@ const ConditionAutoReplacement = "AutoReplacement"
 // Deletion finalizers are still honored while paused.
 const ConditionPaused = "Paused"
 
+// AnnotationBackupTrigger is the on-demand backup trigger of #6 (ADR-0034
+// amending ADR-0011): setting it to a new non-empty value requests an
+// immediate S3 snapshot outside the schedule. The operator records the
+// consumed value in status.backup.lastTrigger, so bumping the annotation
+// (any value the status does not carry yet) triggers exactly one snapshot.
+// No operation CR is introduced: the annotation is the whole request.
+const AnnotationBackupTrigger = "etcd-multicluster.managed.openshift.io/backup-trigger"
+
+// ConditionBackupRecent is True when spec.backup is configured and the
+// latest snapshot succeeded within the staleness window (twice
+// intervalSeconds, at least 15 minutes); False with reason BackupStale,
+// BackupFailed or BackupPending while a snapshot is overdue, failing or
+// still running (#6). It is absent while spec.backup is not configured.
+const ConditionBackupRecent = "BackupRecent"
+
+// ConditionSnapshotRestored is True once the creation-time spec.restore
+// snapshot has been restored onto the founding member and the member
+// reports healthy with a leader; False with reason Restoring while the
+// restore is still in progress, or RestoreFailed when it failed (#6). It
+// is absent while spec.restore is not configured.
+const ConditionSnapshotRestored = "SnapshotRestored"
+
+// BackupStorageTypeS3 names Amazon S3 (or an S3-compatible store via its
+// endpoint override) as the backup snapshot store (#6, ADR-0055).
+const BackupStorageTypeS3 = "S3"
+
 // Auto-replace modes (#24, ADR-0052, OD-1): the effective mode is
 // spec.autoReplace when set, else the operator's --auto-replace-mode.
 const (
@@ -211,6 +237,35 @@ type EtcdClusterSpec struct {
 	//
 	// +required
 	Endpoint EndpointSpec `json:"endpoint,omitzero"`
+
+	// backup configures periodic etcd snapshots of this quorum, uploaded to
+	// S3 by Jobs the operator runs on THIS cluster — the management cluster —
+	// so the data planes stay free of cloud IAM (#6, ADR-0055 amending
+	// ADR-0011). Snapshotting runs only against a healthy quorum with a
+	// leader; the latest result and its S3 URL are reported in
+	// status.backup and the BackupRecent condition. When omitted, no backup
+	// is taken and the BackupRecent condition stays absent.
+	//
+	// + ---
+	//
+	// On-demand snapshots are requested by bumping the
+	// etcd-multicluster.managed.openshift.io/backup-trigger annotation, not
+	// by an operation CR (ADR-0034).
+	//
+	// +optional
+	Backup BackupSpec `json:"backup,omitzero"`
+
+	// restore names the etcd v3 snapshot this quorum is created from,
+	// instead of bootstrapping an empty cluster: the founding member alone
+	// is placed, downloads the snapshot and restores it; once it reports
+	// healthy with a leader the restore is marked done and the quorum grows
+	// to spec.members through learner joins (#6, ADR-0055). The field is
+	// immutable after creation: a snapshot is a creation-time input, and the
+	// quorum it seeds must never be re-seeded. When omitted, the quorum
+	// bootstraps empty.
+	//
+	// +optional
+	Restore RestoreSpec `json:"restore,omitzero"`
 }
 
 // EndpointSpec declares the single stable client endpoint (VIP) that
@@ -246,6 +301,236 @@ type EndpointSpec struct {
 	// +kubebuilder:validation:Enum=external;aws-nlb
 	// +default="external"
 	Provider string `json:"provider,omitempty"`
+}
+
+// BackupSpec is the declarative backup configuration of one quorum (#6,
+// ADR-0055): where snapshots are stored, how often they run and how many
+// are kept. Snapshots are taken from the management cluster by Jobs the
+// operator owns, never from the data planes.
+//
+// +kubebuilder:validation:MinProperties=1
+type BackupSpec struct {
+	// storage is where snapshots are uploaded. When backup is configured,
+	// storage is required.
+	//
+	// +required
+	Storage BackupStorageSpec `json:"storage,omitzero"`
+
+	// intervalSeconds is how often a snapshot of the quorum is taken, in
+	// seconds. When omitted, the default is 3600 (one hour), which is part
+	// of the API contract. It must be at least 60 and at most 604800 (7
+	// days).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=604800
+	// +default=3600
+	IntervalSeconds int32 `json:"intervalSeconds,omitempty"`
+
+	// retentionCount is how many of the quorum's snapshots are kept in the
+	// bucket before the oldest are pruned; each snapshot of the quorum
+	// uploads under its own key, so pruning never touches another quorum's
+	// snapshots. When omitted, the default is 24, which is part of the API
+	// contract. It must be at least 1 and at most 100.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +default=24
+	RetentionCount int32 `json:"retentionCount,omitempty"`
+
+	// serviceAccountName is the ServiceAccount, in the EtcdCluster's
+	// namespace, the backup Job's upload container runs as. It must not be
+	// empty and must be at most 253 characters when set. When omitted, the
+	// operator chooses: etcd-backup-job when the storage credentials carry
+	// an IAM role ARN (the ServiceAccount is created and its projected
+	// token exchanges for the role through the cluster's OIDC trust), and
+	// no ServiceAccount at all for ambient or static credentials.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+}
+
+// BackupStorageSpec names the snapshot store of a quorum's backup (#6,
+// ADR-0055). S3 is the only store today; the shape leaves room for more
+// without a breaking change.
+//
+// +kubebuilder:validation:XValidation:rule="self.storageType != 'S3' || has(self.s3)",message="storageType S3 requires s3"
+// +kubebuilder:validation:MinProperties=1
+type BackupStorageSpec struct {
+	// storageType names the kind of store snapshots are uploaded to. When
+	// set to S3, snapshots go to Amazon S3 (or an S3-compatible store named
+	// by s3.endpoint) and the s3 field is required. It must not be empty,
+	// must be at most 32 characters and must be S3.
+	//
+	// +required
+	// +kubebuilder:validation:Enum=S3
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	StorageType string `json:"storageType,omitempty"`
+
+	// s3 configures the S3 bucket snapshots are uploaded to. It is required
+	// when storageType is S3. When omitted, storageType must not be S3.
+	//
+	// +optional
+	S3 S3BackupStorage `json:"s3,omitzero"`
+}
+
+// S3BackupStorage is the Amazon S3 destination of a quorum's snapshots
+// (#6, ADR-0055): a bucket, the region it lives in, the key prefix the
+// operator writes under, and how the management cluster authenticates to
+// AWS.
+//
+// +kubebuilder:validation:MinProperties=1
+type S3BackupStorage struct {
+	// bucket is the S3 bucket snapshots are uploaded to. It must not be
+	// empty and must be at most 63 characters (the S3 bucket name limit).
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=63
+	Bucket string `json:"bucket,omitempty"`
+
+	// region is the AWS region the bucket lives in; uploads and presigned
+	// URLs are signed for it. It must not be empty and must be at most 64
+	// characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Region string `json:"region,omitempty"`
+
+	// keyPrefix is the S3 key prefix the quorum's snapshots are written
+	// under, as <keyPrefix>/<fleetID>/<unix-timestamp>.db; retention
+	// pruning lists and deletes only under it, so two quorums sharing a
+	// bucket never prune each other. When omitted, the operator derives the
+	// default from the quorum's fleet identity, which is subject to change
+	// over time; the current default is the EtcdCluster's name. It must not
+	// be empty and must be at most 256 characters when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	KeyPrefix string `json:"keyPrefix,omitempty"`
+
+	// credentials names the Secret, in the EtcdCluster's namespace, holding
+	// the AWS credentials the backup Jobs and the restore presigning use:
+	// its credentials key holds either a bare IAM role ARN
+	// (arn:aws:iam::...) assumed through the backup ServiceAccount's OIDC
+	// token, or a static AWS shared credentials file ([default] INI with
+	// aws_access_key_id and aws_secret_access_key). When omitted, the
+	// operator's own ambient credentials are used (IRSA on the management
+	// cluster, or the environment).
+	//
+	// +optional
+	Credentials BackupCredentialsReference `json:"credentials,omitzero"`
+
+	// kmsKeyARN is the ARN of the AWS KMS key snapshots are encrypted with
+	// (SSE-KMS). When omitted, snapshots use the bucket's default
+	// encryption. It must not be empty and must be at most 2048 characters
+	// when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	KMSKeyARN string `json:"kmsKeyARN,omitempty"`
+
+	// endpoint is a custom S3 endpoint URL for S3-compatible stores (MinIO,
+	// an in-cluster test server); uploads use path-style addressing against
+	// it. When omitted, snapshots go to Amazon S3 itself. It must not be
+	// empty, must be at most 512 characters and must start with http:// or
+	// https:// when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.matches('^https?://')",message="endpoint must start with http:// or https://"
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// BackupCredentialsReference locates the Secret holding a quorum's backup
+// AWS credentials, in the EtcdCluster's namespace.
+type BackupCredentialsReference struct {
+	// name is the name of the Secret, in the EtcdCluster's namespace, whose
+	// credentials key holds the AWS credentials (a bare IAM role ARN or a
+	// static AWS shared credentials file). It must not be empty and must be
+	// at most 253 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name,omitempty"`
+}
+
+// RestoreSpec is the creation-time snapshot restore configuration of a
+// quorum (#6, ADR-0055): the URL of an etcd v3 snapshot file the founding
+// member restores instead of bootstrapping an empty cluster. Immutable for
+// the life of the EtcdCluster.
+//
+// +kubebuilder:validation:XValidation:rule="!self.url.startsWith('s3://') || (has(self.s3) && self.s3.region.size() > 0)",message="url s3:// requires s3.region"
+// +kubebuilder:validation:MinProperties=1
+type RestoreSpec struct {
+	// url is the URL of the etcd v3 snapshot file the founding member
+	// restores: either an s3://bucket/key URL (the operator presigns a
+	// short-lived HTTPS download URL with the management cluster's
+	// credentials) or an https:// URL used as-is. It must not be empty, must
+	// be at least 8 and at most 2048 characters, and must start with s3://
+	// or https://.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=8
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self.matches('^(https|s3)://')",message="url must start with s3:// or https://"
+	URL string `json:"url,omitempty"`
+
+	// s3 configures how an s3:// url is presigned into a download URL: the
+	// region to sign for, the credentials to sign with and an optional
+	// custom endpoint for S3-compatible stores. It is required when url
+	// starts with s3:// and ignored otherwise. When omitted, https:// urls
+	// need nothing here.
+	//
+	// +optional
+	S3 RestoreS3Options `json:"s3,omitzero"`
+}
+
+// RestoreS3Options configures the presigning of an s3:// restore URL (#6,
+// ADR-0055): the SigV4 signature is minted on the management cluster, so
+// the data plane never sees an AWS credential.
+//
+// +kubebuilder:validation:MinProperties=1
+type RestoreS3Options struct {
+	// region is the AWS region the snapshot's bucket lives in; the presigned
+	// download URL is signed for it. It must not be empty, must be at most
+	// 64 characters, and is required when spec.restore.url starts with
+	// s3://.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Region string `json:"region,omitempty"`
+
+	// credentials names the Secret, in the EtcdCluster's namespace, holding
+	// the AWS credentials the presigning uses: its credentials key holds
+	// either a bare IAM role ARN (arn:aws:iam::...) or a static AWS shared
+	// credentials file. When omitted, the operator's own ambient
+	// credentials are used.
+	//
+	// +optional
+	Credentials BackupCredentialsReference `json:"credentials,omitzero"`
+
+	// endpoint is a custom S3 endpoint URL for S3-compatible stores
+	// (MinIO, an in-cluster test server); the presigned download URL is
+	// minted against it with path-style addressing. When omitted, Amazon S3
+	// itself is used. It must not be empty, must be at most 512 characters
+	// and must start with http:// or https:// when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self.matches('^https?://')",message="endpoint must start with http:// or https://"
+	Endpoint string `json:"endpoint,omitempty"`
 }
 
 // DataplaneReference identifies a Dataplane resource. It appears only in
@@ -413,6 +698,63 @@ type EtcdClusterStatus struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	KnownMembers []KnownMember `json:"knownMembers,omitempty"`
+
+	// backup reports the latest S3 snapshot of the quorum (#6, ADR-0055):
+	// when it was taken, where it lives and how large it is. When omitted,
+	// no snapshot has completed yet.
+	//
+	// +optional
+	Backup BackupStatus `json:"backup,omitzero"`
+}
+
+// BackupStatus reports a quorum's latest completed snapshot (#6,
+// ADR-0055). At least one field is set whenever a snapshot is.
+//
+// +kubebuilder:validation:MinProperties=1
+type BackupStatus struct {
+	// lastSnapshotURL is the s3:// URL of the latest completed snapshot
+	// (for example s3://quorum-backups/one/1712345678.db). Feeding it to a
+	// new EtcdCluster's spec.restore.url restores the quorum from this
+	// snapshot. It must not be empty and must be at most 2048 characters
+	// when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	LastSnapshotURL string `json:"lastSnapshotURL,omitempty"`
+
+	// lastBackupTime is when the latest completed snapshot finished. When
+	// omitted, no snapshot has completed yet.
+	//
+	// +optional
+	LastBackupTime *metav1.Time `json:"lastBackupTime,omitempty"`
+
+	// lastTrigger is the backup-trigger annotation value the latest
+	// snapshot was requested by, set only for on-demand snapshots. When
+	// omitted, the latest snapshot ran on the schedule. It must not be
+	// empty and must be at most 128 characters when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	LastTrigger string `json:"lastTrigger,omitempty"`
+
+	// lastSnapshotSizeBytes is the size of the latest completed snapshot
+	// file, in bytes. It must be at least 0.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	LastSnapshotSizeBytes *int64 `json:"lastSnapshotSizeBytes,omitempty"`
+
+	// lastJobName is the name of the backup Job that produced the latest
+	// completed snapshot, so a failed run can be inspected with kubectl
+	// describe job. It must not be empty and must be at most 63 characters
+	// when set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	LastJobName string `json:"lastJobName,omitempty"`
 }
 
 // MeasuredImage is the etcd version measured by executing an image's own

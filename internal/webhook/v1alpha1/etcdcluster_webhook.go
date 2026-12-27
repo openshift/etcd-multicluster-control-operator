@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -28,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/awsbackup"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/version"
 )
 
@@ -59,13 +61,19 @@ func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
 // so the webhook reads nothing: it stays stateless, enforcing delivered
 // ordering and digest shape only, and which planes host the members is
 // the control operator's decision. failureDomain is immutable (#8,
-// ADR-0036).
+// ADR-0036). spec.restore is immutable after creation (#6, ADR-0055):
+// a snapshot is a creation-time input, and the quorum it seeds must
+// never be re-seeded; its s3:// URL must also parse into a bucket and a
+// key the presigner could sign.
 type EtcdClusterCustomValidator struct{}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
 func (v *EtcdClusterCustomValidator) ValidateCreate(ctx context.Context, obj *etcdclusterv1alpha1.EtcdCluster) (admission.Warnings, error) {
 	etcdclusterlog.Info("Validation for EtcdCluster upon creation", "name", obj.GetName())
 	if err := validateDeliveredVersion(obj); err != nil {
+		return nil, err
+	}
+	if err := validateRestoreSpec(obj); err != nil {
 		return nil, err
 	}
 	return nil, validateShape(obj)
@@ -82,6 +90,9 @@ func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 	if err := validateFailureDomainImmutable(oldObj, newObj); err != nil {
+		return nil, err
+	}
+	if err := validateRestoreImmutable(oldObj, newObj); err != nil {
 		return nil, err
 	}
 	if err := validateDeliveredForwardOnly(oldObj, newObj); err != nil {
@@ -195,6 +206,57 @@ func validateFailureDomainImmutable(oldObj, newObj *etcdclusterv1alpha1.EtcdClus
 		newObj.Name, field.ErrorList{
 			field.Invalid(field.NewPath("spec", "failureDomain"), newFD,
 				fmt.Sprintf("failureDomain is immutable: it was %s and cannot become %s; delete and recreate the EtcdCluster to change the policy", oldFD, newFD)),
+		})
+}
+
+// validateRestoreSpec grammar-checks spec.restore (#6, ADR-0055): an s3://
+// URL must parse into a bucket and a key the control operator's presigner
+// could sign — the CRD's CEL rules already bound the schemes, the length
+// and the s3.region requirement; this is the one check that needs real
+// parsing. An omitted restore validates trivially.
+func validateRestoreSpec(obj *etcdclusterv1alpha1.EtcdCluster) error {
+	restore := obj.Spec.Restore
+	if restore.URL == "" {
+		return nil
+	}
+	if !strings.HasPrefix(restore.URL, "s3://") {
+		return nil // an https:// URL is used as-is: nothing to parse here
+	}
+	bucket, key, err := awsbackup.ParseS3URL(restore.URL)
+	if err != nil {
+		return apierrors.NewInvalid(
+			etcdClusterGroupKind,
+			obj.Name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "restore", "url"), restore.URL, err.Error()),
+			})
+	}
+	if restore.S3.Region == "" {
+		return apierrors.NewInvalid(
+			etcdClusterGroupKind,
+			obj.Name, field.ErrorList{
+				field.Invalid(field.NewPath("spec", "restore", "s3", "region"), "",
+					fmt.Sprintf("spec.restore.s3.region is required to presign the s3:// URL of bucket %s", bucket)),
+			})
+	}
+	_ = key // ParseS3URL already rejected an empty key; the bucket is the nameable part
+	return nil
+}
+
+// validateRestoreImmutable rejects any change of spec.restore after
+// creation (#6, ADR-0055), mirroring validateFailureDomainImmutable: a
+// restore runs once, on the founding member, before the quorum grows; a
+// live quorum has no re-seed semantics, so changing the snapshot means
+// delete and recreate the EtcdCluster.
+func validateRestoreImmutable(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	if oldObj.Spec.Restore == newObj.Spec.Restore {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		etcdClusterGroupKind,
+		newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "restore"), newObj.Spec.Restore,
+				fmt.Sprintf("restore is immutable: it seeds the quorum at creation (was %s) and cannot be changed; delete and recreate the EtcdCluster to restore a different snapshot",
+					oldObj.Spec.Restore.URL)),
 		})
 }
 

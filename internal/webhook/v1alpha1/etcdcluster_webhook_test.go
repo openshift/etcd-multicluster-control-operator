@@ -44,6 +44,10 @@ const (
 	fixtureDP1 = "dp1"
 	fixtureDP2 = "dp2"
 	fixtureDP3 = "dp3"
+	// backupTestBucket and backupTestRegion are the S3 destination the #6
+	// restore and backup validation rows share.
+	backupTestBucket = "quorum-backups"
+	backupTestRegion = "us-west-2"
 )
 
 // quorumWithImage builds a quorum that carries the image the webhook accepts.
@@ -494,6 +498,151 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 			q.Spec.Endpoint.Host = "cluster1-vip.example.com"
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
+		})
+	})
+
+	Context("restore validation (#6)", func() {
+		// The restore/backup fixtures share one snapshot URL, bucket and
+		// region.
+		const (
+			restoreS3URL    = "s3://" + backupTestBucket + "/one/1712345678.db"
+			restoreHTTPSURL = "https://example.com/snapshots/1712345678.db"
+		)
+
+		It("admits a create with an s3:// restore URL and a region", func() {
+			q := quorumWithImage("quorum-restore-s3")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: restoreS3URL,
+				S3:  etcdclusterv1alpha1.RestoreS3Options{Region: backupTestRegion},
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		})
+
+		It("admits a create with an https:// restore URL", func() {
+			q := quorumWithImage("quorum-restore-https")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: restoreHTTPSURL,
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		})
+
+		It("rejects an s3:// restore URL without s3.region at the CRD schema", func() {
+			q := quorumWithImage("quorum-restore-noregion")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: restoreS3URL,
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("s3.region"))
+		})
+
+		It("rejects a restore URL of another scheme at the CRD schema", func() {
+			q := quorumWithImage("quorum-restore-scheme")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: "ftp://example.com/snapshot.db",
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("s3:// or https://"))
+		})
+
+		It("rejects an s3:// restore URL that parses to no key", func() {
+			// The CRD schema is happy (s3:// scheme, region set, length
+			// fine); only the webhook's parser sees the missing key.
+			q := quorumWithImage("quorum-restore-nokey")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: "s3://" + backupTestBucket + "/",
+				S3:  etcdclusterv1alpha1.RestoreS3Options{Region: backupTestRegion},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.restore.url"))
+		})
+
+		It("rejects any change of spec.restore after creation", func() {
+			q := quorumWithImage("quorum-restore-immutable")
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: restoreHTTPSURL,
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.Restore.URL = "https://example.com/snapshots/1899999999.db"
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("restore is immutable"))
+
+			By("an unchanged restore is of course admitted")
+			q.Spec.Restore.URL = restoreHTTPSURL
+			Expect(k8sClient.Update(ctx, q)).To(Succeed())
+		})
+	})
+
+	Context("backup validation (#6)", func() {
+		It("admits a configured backup with bucket and region", func() {
+			q := quorumWithImage("quorum-backup-ok")
+			q.Spec.Backup = etcdclusterv1alpha1.BackupSpec{
+				Storage: etcdclusterv1alpha1.BackupStorageSpec{
+					StorageType: etcdclusterv1alpha1.BackupStorageTypeS3,
+					S3: etcdclusterv1alpha1.S3BackupStorage{
+						Bucket:    backupTestBucket,
+						Region:    backupTestRegion,
+						KeyPrefix: "backups",
+					},
+				},
+				IntervalSeconds: 3600,
+				RetentionCount:  24,
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		})
+
+		It("rejects storageType S3 without the s3 field at the CRD schema", func() {
+			q := quorumWithImage("quorum-backup-nos3")
+			q.Spec.Backup = etcdclusterv1alpha1.BackupSpec{
+				Storage: etcdclusterv1alpha1.BackupStorageSpec{
+					StorageType: etcdclusterv1alpha1.BackupStorageTypeS3,
+				},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("storageType S3 requires s3"))
+		})
+
+		It("rejects an s3 endpoint of another scheme at the CRD schema", func() {
+			q := quorumWithImage("quorum-backup-endpoint")
+			q.Spec.Backup = etcdclusterv1alpha1.BackupSpec{
+				Storage: etcdclusterv1alpha1.BackupStorageSpec{
+					StorageType: etcdclusterv1alpha1.BackupStorageTypeS3,
+					S3: etcdclusterv1alpha1.S3BackupStorage{
+						Bucket:   backupTestBucket,
+						Region:   backupTestRegion,
+						Endpoint: "ftp://minio.example:9000",
+					},
+				},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("http:// or https://"))
+		})
+
+		It("rejects an interval below the minimum at the CRD schema", func() {
+			q := quorumWithImage("quorum-backup-interval")
+			q.Spec.Backup = etcdclusterv1alpha1.BackupSpec{
+				Storage: etcdclusterv1alpha1.BackupStorageSpec{
+					StorageType: etcdclusterv1alpha1.BackupStorageTypeS3,
+					S3: etcdclusterv1alpha1.S3BackupStorage{
+						Bucket: "quorum-backups",
+						Region: "us-west-2",
+					},
+				},
+				IntervalSeconds: 30,
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.backup.intervalSeconds"))
 		})
 	})
 })
