@@ -321,6 +321,23 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 		dataDir = ""
 	}
 
+	// The creation-time snapshot restore (#6, ADR-0055): while pending, the
+	// founding member is the quorum's only placement, and it restores the
+	// spec.restore snapshot at first start. The URL is resolved and
+	// presigned HERE — on the management cluster — and travels to the data
+	// plane as a short-lived Secret; the member pod's optional mount reads
+	// it, downloads the snapshot and restores it before etcd starts. The
+	// Secret is deleted once the restore is observed done, so a later pod
+	// restart boots the restored data.
+	var memberRestore memberv1alpha1.MemberRestore
+	if restorePending(q) {
+		restore, err := r.projectRestore(ctx, q, remote, ns)
+		if err != nil {
+			return err
+		}
+		memberRestore = restore
+	}
+
 	desired := &memberv1alpha1.Member{
 		ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: ns},
 		Spec: memberv1alpha1.MemberSpec{
@@ -339,6 +356,7 @@ func (r *EtcdClusterReconciler) projectMemberOn(ctx context.Context, q *etcdclus
 				CASecretName:   q.Name + "-ca",
 				CertSecretName: member + "-tls",
 			},
+			Restore: memberRestore,
 		},
 	}
 	if placement.SuccessorOf != "" {
@@ -400,7 +418,8 @@ func advertisementOf(p memberPlacement) memberv1alpha1.MemberAdvertisement {
 // and PVC. The bootstrap flags are preserved only when they were already
 // projected. An empty initialCluster means the Member was projected
 // before it was adopted; the completed list must then be written, or the
-// member would wait forever (ADR-0030, ADR-0036).
+// member would wait forever (ADR-0030, ADR-0036). The restore, like the
+// owner, is immutable for the member's life (#6).
 //
 // The advertisement is NOT immutable: control adopts it after scheduling and
 // replaces it as a whole when the member moves. It comes from the placement,
@@ -424,6 +443,12 @@ func mergeMemberSpec(desired, existing memberv1alpha1.MemberSpec, refreshInitial
 	// freezes it, #53): a Member born with Owner == MemberOwner{} — before
 	// projection stamped one — never gains one in place.
 	desired.Owner = existing.Owner
+	// The restore is immutable for the member's life (#6, ADR-0055): the
+	// founding member keeps the restore it was born with — the snapshot is
+	// already in its data directory, and the member pod's gate script skips
+	// the restore whenever that data exists — and no other member ever
+	// gains one: joiners replicate the restored data through Raft.
+	desired.Restore = existing.Restore
 	return desired
 }
 

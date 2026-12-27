@@ -632,7 +632,10 @@ func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.
 
 	current := q.Status.Placement.Current
 	target := q.Status.Placement.Target
-	want := int(q.Spec.Members)
+	// A restoring quorum (#6, ADR-0055) converges on its founding member
+	// alone until the snapshot is restored and healthy; the growth to
+	// spec.members is the restore completion's requeue away.
+	want := int(effectiveDesiredMembers(q))
 
 	// A fresh quorum selects its founding set at once: the members must
 	// exist together before the quorum can bootstrap.
@@ -765,13 +768,14 @@ func selectFounding(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha
 }
 
 // placementSettled reports whether the quorum's placement needs no
-// selection pass at all: it holds spec.members members, the target
-// equals the current, and no current plane is a gap. A settled quorum
-// never runs the selector — no placement mutex, no EtcdCluster list, no
-// status write (stability is absolute).
+// selection pass at all: it holds the effective desired members
+// (spec.members, or the single founding member of a pending restore, #6),
+// the target equals the current, and no current plane is a gap. A settled
+// quorum never runs the selector — no placement mutex, no EtcdCluster
+// list, no status write (stability is absolute).
 func placementSettled(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane) bool {
 	current := q.Status.Placement.Current
-	if len(current) != int(q.Spec.Members) {
+	if len(current) != int(effectiveDesiredMembers(q)) {
 		return false
 	}
 	if !equality.Semantic.DeepEqual(current, q.Status.Placement.Target) {

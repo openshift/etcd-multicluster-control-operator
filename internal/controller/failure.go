@@ -277,14 +277,20 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	}
 
 	// Safety gate 1 — the quorum-loss floor (#21): never act without a
-	// serving majority and a leader. A lost quorum is the runbook's.
-	if snap == nil || snap.QuorumLost || !snap.HasLeader || snap.Answering < int(q.Spec.Members)/2+1 {
+	// serving majority and a leader. A lost quorum is the runbook's. The
+	// majority is of the effective desired members, so a restoring quorum
+	// (#6) judges its one answering member against one.
+	if snap == nil || snap.QuorumLost || !snap.HasLeader || snap.Answering < int(effectiveDesiredMembers(q))/2+1 {
 		verdict(metav1.ConditionFalse, reasonPausedQuorumLost,
 			"the automatic failure response is paused: the quorum has no serving majority with a leader; follow the quorum-loss recovery runbook")
 		return
 	}
-	// Safety gate 2 — a lone voter is the only copy of the data.
-	if q.Spec.Members < 3 {
+	// Safety gate 2 — a lone voter is the only copy of the data. That
+	// includes a 3-member quorum still restoring (#6): until the snapshot
+	// is restored onto the founding member and the quorum has grown, the
+	// founding member is a 1-member quorum and replacing it would discard
+	// the only copy of the restored data.
+	if effectiveDesiredMembers(q) < 3 {
 		verdict(metav1.ConditionFalse, reasonSingleMemberProtected,
 			"the automatic failure response refuses to replace the only member of a 1-member quorum: it holds the sole copy of the data")
 		return

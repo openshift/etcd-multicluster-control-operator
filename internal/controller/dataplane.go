@@ -1036,13 +1036,14 @@ func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcd
 }
 
 // expectedMemberCount is the quorum size the health gate expects in the
-// raft member list: spec.members, plus one per in-flight successor — a
-// same-plane replacement deliberately holds the successor and its
-// predecessor together until the roll retires the predecessor (#42,
-// ND8), and that overlap is the mechanic working, not a membership
+// raft member list: the effective desired members (spec.members, or the
+// single founding member of a pending restore, #6), plus one per in-flight
+// successor — a same-plane replacement deliberately holds the successor
+// and its predecessor together until the roll retires the predecessor
+// (#42, ND8), and that overlap is the mechanic working, not a membership
 // failure.
 func expectedMemberCount(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) int {
-	expected := int(q.Spec.Members)
+	expected := int(effectiveDesiredMembers(q))
 	for _, p := range placements {
 		if p.SuccessorOf != "" {
 			expected++

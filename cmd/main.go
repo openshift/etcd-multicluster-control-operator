@@ -106,6 +106,7 @@ func main() {
 	var gapDebounce, zonePendingThreshold time.Duration
 	var autoReplaceMode string
 	var autoReplaceHostPathDebounce, autoReplacePVCDebounce time.Duration
+	var operatorImage string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -188,6 +189,9 @@ func main() {
 	flag.DurationVar(&autoReplacePVCDebounce, "auto-replace-pvc-debounce", controller.DefaultAutoReplacePVCDebounce,
 		"How long a failed PVC-backed member must stay failed — including its re-advertise and volume "+
 			"reattach window (#24) — before an escalation may act.")
+	flag.StringVar(&operatorImage, "operator-image", os.Getenv("OPERATOR_IMAGE"),
+		"Image reference of this operator itself, used as the backup Jobs' upload container image (#6). "+
+			"Defaults to the OPERATOR_IMAGE environment variable.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -366,6 +370,7 @@ func main() {
 		AutoReplaceMode:             autoReplaceMode,
 		AutoReplaceHostPathDebounce: autoReplaceHostPathDebounce,
 		AutoReplacePVCDebounce:      autoReplacePVCDebounce,
+		OperatorImage:               operatorImage,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "etcdcluster")
 		os.Exit(1)
