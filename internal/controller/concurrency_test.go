@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -374,5 +376,131 @@ func TestConcurrencyAWSNLBPool(t *testing.T) {
 		if second[n] != slot {
 			t.Errorf("%s moved from %s to %s on a steady pass", n, slot, second[n])
 		}
+	}
+}
+
+// TestConcurrencyDataplaneCacheBuildOutsideLock proves that one plane's
+// kubeconfig client construction does not hold dataplaneCache.mu: while the
+// first build is blocked, a second plane must still reach its own build and
+// return. Before #58 the second call waited on the cache mutex.
+func TestConcurrencyDataplaneCacheBuildOutsideLock(t *testing.T) {
+	firstSecret, firstDP := kubeconfigPlane("plane-a")
+	secondSecret, secondDP := kubeconfigPlane("plane-b")
+	local := fake.NewClientBuilder().WithObjects(firstSecret, secondSecret).Build()
+	cache := newDataplaneCache("", "")
+
+	firstBuildStarted := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockBuild := func() { releaseOnce.Do(func() { close(releaseBuild) }) }
+	defer unblockBuild()
+
+	var builds atomic.Int32
+	cache.buildKubeconfig = func(*rest.Config) (client.Client, error) {
+		if builds.Add(1) == 1 {
+			close(firstBuildStarted)
+			<-releaseBuild
+		}
+		return fake.NewClientBuilder().Build(), nil
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := cache.dpClient(context.Background(), local, firstDP)
+		firstDone <- err
+	}()
+	select {
+	case <-firstBuildStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first kubeconfig build did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := cache.dpClient(context.Background(), local, secondDP)
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second dpClient() error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second plane's client build blocked behind the first plane's build")
+	}
+
+	unblockBuild()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first dpClient() error: %v", err)
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("client builds = %d, want 2 (both planes must reach the builder)", got)
+	}
+}
+
+// TestConcurrencyDataplaneCacheSamePlaneMiss proves the compare-and-insert
+// half of #58: two reconciles of the SAME Dataplane and Secret version can
+// both miss the unlocked fast path and build concurrently, but both callers
+// must return the one client that lands in the cache. Removing the second
+// locked compare makes this test return two different clients.
+func TestConcurrencyDataplaneCacheSamePlaneMiss(t *testing.T) {
+	secret, dp := kubeconfigPlane("plane-a")
+	local := fake.NewClientBuilder().WithObjects(secret).Build()
+	cache := newDataplaneCache("", "")
+
+	bothBuildsStarted := make(chan struct{})
+	releaseBuilds := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockBuilds := func() { releaseOnce.Do(func() { close(releaseBuilds) }) }
+	defer unblockBuilds()
+
+	var builds atomic.Int32
+	cache.buildKubeconfig = func(*rest.Config) (client.Client, error) {
+		if builds.Add(1) == 2 {
+			close(bothBuildsStarted)
+		}
+		<-releaseBuilds
+		return fake.NewClientBuilder().Build(), nil
+	}
+
+	type result struct {
+		client client.Client
+		err    error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			got, err := cache.dpClient(context.Background(), local, dp)
+			results <- result{client: got, err: err}
+		}()
+	}
+
+	select {
+	case <-bothBuildsStarted:
+	case <-time.After(5 * time.Second):
+		unblockBuilds()
+		t.Fatal("same-plane concurrent misses did not both reach the builder")
+	}
+	unblockBuilds()
+
+	first, second := <-results, <-results
+	if first.err != nil {
+		t.Fatalf("first dpClient() error: %v", first.err)
+	}
+	if second.err != nil {
+		t.Fatalf("second dpClient() error: %v", second.err)
+	}
+	if first.client != second.client {
+		t.Fatal("same-plane concurrent misses returned different clients; the compare-and-insert did not share one")
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("client builds = %d, want 2 (both misses must reach the builder)", got)
+	}
+
+	cache.mu.Lock()
+	cached := cache.clients[dp.Name]
+	cache.mu.Unlock()
+	if cached.client != first.client {
+		t.Fatal("cache does not hold the client returned to both callers")
 	}
 }
