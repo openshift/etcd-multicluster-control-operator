@@ -75,6 +75,18 @@ const awsnlbListenerQuota = 50
 
 // nolint:gocyclo
 func main() {
+	// The backup-upload subcommand runs before controller-runtime's flags
+	// exist: a backup Job's upload container invokes the operator's own
+	// image with "backup-upload --file ..." (#6, ADR-0055), and the
+	// subcommand's flag set is its own, never the manager's.
+	if len(os.Args) > 1 && os.Args[1] == "backup-upload" {
+		if err := runBackupUpload(context.Background(), os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
