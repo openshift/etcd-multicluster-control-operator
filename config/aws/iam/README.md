@@ -3,14 +3,15 @@
 Versioned IAM artifacts for the two AWS roles the control operator runs
 under or assumes. Every AWS call made under either role is code in this
 repository (`internal/awsnlb` via the ELBv2 API; `internal/awssts` via the
-EKS and EC2 APIs), so the unit tests here can prove that every client
-method is granted by the policy of the role that makes the call.
+EKS and EC2 APIs; `internal/awsbackup` via the S3 and KMS APIs, #6), so the
+unit tests here can prove that every client method is granted by the policy
+of the role that makes the call.
 
 ## The roles
 
 | Role | Trust template | Policy templates |
 |---|---|---|
-| `<fleet>-mgmt-control-operator` | `control-operator.trust.json.tpl` | `control-operator-nlb.policy.json.tpl`, `control-operator-assume-dataplane.policy.json.tpl` |
+| `<fleet>-mgmt-control-operator` | `control-operator.trust.json.tpl` | `control-operator-nlb.policy.json.tpl`, `control-operator-assume-dataplane.policy.json.tpl`, `control-operator-backup.policy.json.tpl` |
 | `<fleet>-dp-admin` | `dataplane-admin.trust.json.tpl` | `dataplane-admin.policy.json.tpl` |
 
 **`<fleet>-mgmt-control-operator`** is the control operator's IRSA role on
@@ -27,6 +28,13 @@ It carries two inline policies:
   superproject's `aws/roles/`).
 - **sts-assume-role** (`control-operator-assume-dataplane.policy.json.tpl`):
   `sts:AssumeRole` on the data-plane administration role, nothing else.
+- **backup-lifecycle** (`control-operator-backup.policy.json.tpl`, #6):
+  the S3 snapshot lifecycle of a quorum's backups — put, get, delete and
+  list the fleet's backup bucket, and generate/decrypt the KMS data keys
+  SSE-KMS snapshot encryption needs. The backup Jobs the control operator
+  creates on the management cluster (and the restore presigning) run under
+  this role or a role the backup Secret names; the data planes never see
+  an AWS credential (ADR-0055).
 
 **`<fleet>-dp-admin`** is the data-plane administration role the control
 operator assumes to reach each EKS data plane. Its trust accepts exactly
@@ -59,6 +67,8 @@ Templates carry `${VAR}` placeholders only, from this closed set:
 | `CONTROL_ROLE_ARN` | `<fleet>-mgmt-control-operator` role ARN |
 | `DATAPLANE_ADMIN_ROLE_ARN` | `<fleet>-dp-admin` role ARN |
 | `DATAPLANE_CLUSTER_ARNS` | JSON array of data-plane cluster ARNs; written as the bare string value `"${DATAPLANE_CLUSTER_ARNS}"`, which the renderer expands into an array |
+| `BACKUP_BUCKET_ARN` | fleet backup bucket ARN (`arn:aws:s3:::<bucket>`, #6) |
+| `BACKUP_KMS_KEY_ARN` | fleet backup KMS key ARN for SSE-KMS snapshot encryption (#6) |
 
 ## Rendering
 
@@ -76,4 +86,9 @@ with fixed inputs, `jq -S`-canonicalized. The tests in
 `internal/awsnlb/iam_policy_test.go` and
 `internal/awssts/iam_policy_test.go` render each template with exactly
 those inputs and require JSON-equivalent documents, so the conversion to
-templates changed no statement, action, resource or condition.
+templates changed no statement, action, resource or condition. The #6
+backup template has no pre-#45 heredoc; its fixture
+(`testdata/control-operator-backup.policy.json`) is the rendered document
+for the same shape of fixed inputs, and `internal/awsbackup/
+iam_policy_test.go` holds it and the method-grant reflection to the
+template.

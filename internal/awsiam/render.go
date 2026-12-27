@@ -47,6 +47,8 @@ var Placeholders = map[string]bool{
 	"CONTROL_ROLE_ARN":                true,
 	"DATAPLANE_ADMIN_ROLE_ARN":        true,
 	"DATAPLANE_CLUSTER_ARNS":          true,
+	"BACKUP_BUCKET_ARN":               true,
+	"BACKUP_KMS_KEY_ARN":              true,
 }
 
 // clusterARNsSlot is the JSON-list placeholder as it appears in a
