@@ -480,7 +480,7 @@ func (r *EtcdClusterReconciler) operatorImageFor(ctx context.Context) (string, e
 		return "", errors.New("no --operator-image (or OPERATOR_IMAGE) and no Downward API: the POD_NAME and POD_NAMESPACE variables are not set")
 	}
 	var pod corev1.Pod
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod); err != nil {
+	if err := r.freshReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod); err != nil {
 		return "", fmt.Errorf("reading the operator's own Pod %s/%s: %w", namespace, name, err)
 	}
 	image := ""

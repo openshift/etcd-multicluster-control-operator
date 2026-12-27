@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 )
@@ -421,6 +422,37 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 			}
 			Expect(nextImage).To(Equal(discoveryImage),
 				"the cached discovery serves Jobs after the operator's own Pod is gone")
+		})
+
+		It("reads its own Pod via APIReader when the cached Client does not watch the operator namespace", func() {
+			const discoveryImage = "registry.example/etcd-multicluster-control-operator@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			const opNS = "etcd-multicluster-operator"
+			const podName = "controller-manager-abcde"
+			opPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: opNS},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers: []corev1.Container{{
+						Name: managerContainerName, Image: discoveryImage,
+						Command: []string{managerBin},
+					}},
+				},
+			}
+			Expect(os.Setenv("POD_NAME", podName)).To(Succeed())
+			Expect(os.Setenv("POD_NAMESPACE", opNS)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Unsetenv("POD_NAME")).To(Succeed())
+				Expect(os.Unsetenv("POD_NAMESPACE")).To(Succeed())
+			})
+			r := &EtcdClusterReconciler{
+				// Client has no objects (simulates --watch-namespace cache scoping);
+				// APIReader holds the operator's Pod in its own system namespace.
+				Client:    fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).Build(),
+				APIReader: fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(opPod).Build(),
+			}
+			img, err := r.operatorImageFor(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(img).To(Equal(discoveryImage))
 		})
 	})
 
