@@ -82,6 +82,16 @@ const AnnotationPaused = "etcd-multicluster.managed.openshift.io/paused"
 // is removed.
 const ConditionPaused = "Paused"
 
+// RestoreSecretURLKey is the one key the restore Secret carries: its value
+// is the HTTPS URL (for example a short-lived SigV4 presigned S3 URL) of
+// the etcd v3 snapshot file a founding member restores at first start
+// (#6, ADR-0055 in the design repository). The key is defined once, here,
+// because it is a contract between the two operators — the control
+// operator writes the Secret, the member operator's pod gate reads it —
+// and a key that drifted on either side would silently turn the restore
+// into a wait at the gate.
+const RestoreSecretURLKey = "url"
+
 // MemberSpec defines the desired state of Member: a single etcd
 // member of a cross-cluster quorum, projected onto this data-plane cluster
 // by the control operator. Everything the member pod needs is resolved by
@@ -324,6 +334,62 @@ type MemberSpec struct {
 	//
 	// +required
 	TLS MemberTLS `json:"tls,omitzero"`
+
+	// restore names the Secret holding the URL of the etcd snapshot this
+	// member restores at first start, instead of bootstrapping an empty
+	// cluster. The Secret must live in this Member's namespace and carry
+	// a url key whose value is an HTTPS URL — for example a short-lived
+	// SigV4 presigned S3 URL — pointing to an etcd v3 snapshot file. The
+	// member pod mounts the Secret read-only, downloads the snapshot onto
+	// its own data volume and restores it with this Member's bootstrap
+	// metadata (member name, peer URL, initial cluster and token) before
+	// etcd starts. restore is only valid on a founding member
+	// (initialClusterState new) that boots a new cluster identity: a
+	// joining member replicates the cluster's data through Raft catch-up,
+	// and setting restore alongside initialClusterState existing is
+	// rejected. The value is immutable for the life of the Member and may
+	// only be set at creation. Once the restore has succeeded the control
+	// operator deletes the Secret, so a pod restart or reschedule skips
+	// the restore and starts etcd on the restored data. When omitted, the
+	// member bootstraps normally — a founding member starts an empty
+	// cluster, a joining member catches up over Raft — and no snapshot
+	// restore happens.
+	//
+	// + ---
+	//
+	// #6 (ADR-0055 in the design repository): the restore runs inside the
+	// member pod's gate script, after the data wipe has stamped the
+	// member UID marker and after the bootstrap address has been adopted.
+	// It stages under <dataDir>/.restore-staging on the member's own data
+	// volume, so a multi-gigabyte snapshot never spills into the
+	// container's root filesystem, and it leaves the UID marker untouched
+	// when it swaps the restored member directory in. The Secret volume is
+	// Optional so deleting the Secret after a successful restore can never
+	// wedge a pod restart.
+	//
+	// +optional
+	Restore MemberRestore `json:"restore,omitzero"`
+}
+
+// MemberRestore is the creation-time snapshot restore configuration of a
+// Member: the Secret holding the URL of the etcd snapshot a founding
+// member restores instead of bootstrapping an empty cluster (#6). It is
+// immutable for the life of the Member.
+//
+// +kubebuilder:validation:MinProperties=1
+type MemberRestore struct {
+	// secretName is the name of the Secret, in this Member's namespace,
+	// holding the url key: the HTTPS URL of the etcd v3 snapshot file the
+	// member restores at first start. The Secret is short-lived — the
+	// control operator deletes it once the restore has succeeded — so the
+	// member pod mounts it as an optional volume: after the deletion a
+	// restart finds the restored data and skips the restore. It must not
+	// be empty and must be at most 253 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	SecretName string `json:"secretName,omitempty"`
 }
 
 // MemberOwner identifies the remote EtcdCluster and management cluster that

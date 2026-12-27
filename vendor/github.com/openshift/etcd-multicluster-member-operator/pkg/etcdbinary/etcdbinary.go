@@ -30,13 +30,17 @@ import (
 )
 
 // Binary and shell paths inside the OpenShift etcd image layout (#16:
-// etcd, etcdctl and etcdutl at /usr/bin, sh alongside them). Defined once
-// here because the member pod's gate script, its join wipe and the
-// version command all address the same binaries; the member operator
-// references these constants instead of keeping its own.
+// etcd, etcdctl and etcdutl at /usr/bin, sh and curl alongside them).
+// Defined once here because the member pod's gate script — the bootstrap
+// wait, the snapshot restore (#6) and the readiness probe — its join wipe
+// and the version command all address the same binaries; the member
+// operator references these constants instead of keeping its own.
 const (
-	EtcdBin = "/usr/bin/etcd"
-	ShBin   = "/usr/bin/sh"
+	EtcdBin    = "/usr/bin/etcd"
+	EtcdctlBin = "/usr/bin/etcdctl"
+	EtcdutlBin = "/usr/bin/etcdutl"
+	CurlBin    = "/usr/bin/curl"
+	ShBin      = "/usr/bin/sh"
 )
 
 // VersionCommand is the command the etcd-version init container and the
