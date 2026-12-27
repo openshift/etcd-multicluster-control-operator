@@ -612,11 +612,12 @@ func (r *EtcdClusterReconciler) backupPodTemplate(ctx context.Context,
 	// images that ship it (etcd 3.6+) and the etcdctl fallback otherwise.
 	snapshotScript := fmt.Sprintf(`export ETCDCTL_API=3
 %s --endpoints=%s --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key snapshot save %s
-if [ -x %s ]; then %s snapshot status %s; else %s snapshot status %s; fi`,
+if [ -x %s ]; then %s snapshot status %s; else %s snapshot status %s; fi
+chmod 0644 %s`,
 		etcdbinary.EtcdctlBin, q.Status.Endpoint, backupClientTLSMount, backupClientTLSMount,
 		backupClientTLSMount, backupSnapshotFile,
 		etcdbinary.EtcdutlBin, etcdbinary.EtcdutlBin, backupSnapshotFile,
-		etcdbinary.EtcdctlBin, backupSnapshotFile)
+		etcdbinary.EtcdctlBin, backupSnapshotFile, backupSnapshotFile)
 	snapshot := corev1.Container{
 		Name:    backupSnapshotContainer,
 		Image:   q.Spec.Image,
@@ -631,7 +632,7 @@ if [ -x %s ]; then %s snapshot status %s; else %s snapshot status %s; fi`,
 		Name: "client-tls",
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 			SecretName:  clientSecretName(q.Name),
-			DefaultMode: new(int32(0o400)),
+			DefaultMode: new(int32(0o444)),
 		}},
 	})
 
@@ -692,7 +693,7 @@ if [ -x %s ]; then %s snapshot status %s; else %s snapshot status %s; fi`,
 				Name: "aws-credentials",
 				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 					SecretName:  credName,
-					DefaultMode: new(int32(0o400)),
+					DefaultMode: new(int32(0o444)),
 				}},
 			})
 			upload.VolumeMounts = append(upload.VolumeMounts, corev1.VolumeMount{
