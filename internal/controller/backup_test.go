@@ -659,6 +659,41 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 		})
 	})
 
+	It("reads the upload termination message through APIReader when the cached Client lags behind JobComplete", func() {
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "cluster-bk-backup-fresh", Namespace: "etcd-multicluster",
+			},
+		}
+		stalePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "cluster-bk-backup-fresh-pod", Namespace: "etcd-multicluster",
+				Labels: map[string]string{"batch.kubernetes.io/job-name": job.Name},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  backupUploadContainer,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+		freshPod := stalePod.DeepCopy()
+		freshPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: backupUploadContainer,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 0,
+				Message:  `{"url":"s3://quorum-backups/fresh/1.db","sizeBytes":24608}`,
+			}},
+		}}
+		r := &EtcdClusterReconciler{
+			Client:    fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(stalePod).Build(),
+			APIReader: fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(freshPod).Build(),
+		}
+		url, size := r.uploadOutcomeOf(ctx, job)
+		Expect(url).To(Equal("s3://quorum-backups/fresh/1.db"))
+		Expect(size).To(Equal(int64(24608)))
+	})
+
 	It("does nothing without a configured backup", func() {
 		q := backupQuorum(backupQuorumName, func(q *etcdclusterv1alpha1.EtcdCluster) {
 			q.Spec.Backup = etcdclusterv1alpha1.BackupSpec{}

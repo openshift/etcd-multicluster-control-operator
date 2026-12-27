@@ -404,11 +404,14 @@ func (r *EtcdClusterReconciler) recordBackupSuccess(ctx context.Context,
 
 // uploadOutcomeOf reads the upload container's termination message of the
 // pod a Job ran, parsed as the backup-upload subcommand's JSON outcome.
-// Empty values mean the message was missing or unparsable — the caller
-// falls back to the Job's URL annotation.
+// Reads through the uncached APIReader because the Job informer can deliver
+// JobComplete=True before the Pod informer receives the pod's terminal
+// status, which would otherwise drop sizeBytes to 0. Empty values mean the
+// message was missing or unparsable — the caller falls back to the Job's
+// URL annotation.
 func (r *EtcdClusterReconciler) uploadOutcomeOf(ctx context.Context, job *batchv1.Job) (url string, sizeBytes int64) {
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods,
+	if err := r.freshReader().List(ctx, &pods,
 		client.InNamespace(job.Namespace), client.MatchingLabels{"batch.kubernetes.io/job-name": job.Name}); err != nil {
 		return "", 0
 	}
