@@ -68,6 +68,18 @@ spec:
           - --require-fips=true
         image: controller:latest
         name: manager
+        env:
+          # The Downward API names this Pod so the operator can discover
+          # its own digest-pinned image for the backup Jobs' upload
+          # containers (#6) without a flag.
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
         ports:
         - containerPort: 8081
           name: health

@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -184,14 +186,41 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 			Expect(snapshot.Name).To(Equal(backupSnapshotContainer))
 			Expect(snapshot.Image).To(Equal(fixtureImage))
 			Expect(snapshot.Command).To(Equal([]string{"/usr/bin/sh", "-ec"}))
-			Expect(snapshot.Args[0]).To(ContainSubstring("snapshot save " + backupSnapshotFile))
-			Expect(snapshot.Args[0]).To(ContainSubstring("--endpoints=https://" + fixtureVIPHost + ":2379"))
-			Expect(snapshot.Args[1]).To(ContainSubstring("snapshot status"))
+			Expect(snapshot.Args).To(HaveLen(1),
+				"one script element: with sh -ec every further element becomes $0, never a command")
+			script := snapshot.Args[0]
+			Expect(script).To(ContainSubstring("export ETCDCTL_API=3"))
+			Expect(script).To(ContainSubstring("snapshot save " + backupSnapshotFile))
+			Expect(script).To(ContainSubstring("--endpoints=https://" + fixtureVIPHost + ":2379"))
+			Expect(script).To(ContainSubstring("--cacert=" + backupClientTLSMount + "/ca.crt"))
+			Expect(script).To(ContainSubstring("--cert=" + backupClientTLSMount + "/tls.crt"))
+			Expect(script).To(ContainSubstring("--key=" + backupClientTLSMount + "/tls.key"))
+			// The verification prefers etcdutl (etcd 3.6+) and falls back to
+			// etcdctl on images without it, inside one script.
+			Expect(script).To(ContainSubstring("if [ -x /usr/bin/etcdutl ]"))
+			Expect(script).To(ContainSubstring("/usr/bin/etcdutl snapshot status " + backupSnapshotFile))
+			Expect(script).To(ContainSubstring("/usr/bin/etcdctl snapshot status " + backupSnapshotFile))
+			// Executing the built script's shape against a stub shell proves
+			// the two commands really are one script, not a dropped Arg.
+			var save, verify bool
+			for line := range strings.SplitSeq(script, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.Contains(line, "snapshot save "+backupSnapshotFile) {
+					save = true
+				}
+				if strings.Contains(line, "snapshot status "+backupSnapshotFile) {
+					verify = true
+				}
+			}
+			Expect(save).To(BeTrue(), "the script runs the snapshot save")
+			Expect(verify).To(BeTrue(), "the script runs the snapshot status verification")
 
 			By("the upload container runs the operator image in subcommand mode")
 			upload := job.Spec.Template.Spec.Containers[0]
 			Expect(upload.Name).To(Equal(backupUploadContainer))
 			Expect(upload.Image).To(Equal(r.OperatorImage))
+			Expect(upload.Command).To(Equal([]string{managerBin}),
+				"the operator binary is invoked explicitly, independent of the image entrypoint")
 			Expect(upload.Args[0]).To(Equal("backup-upload"))
 			Expect(upload.Args).To(ContainElement("--kms-key-arn=arn:aws:kms:us-west-2:123456789012:key/abcd"))
 			Expect(upload.Args).To(ContainElement("--endpoint=http://s3-mock.fleet.svc:9000"))
@@ -316,7 +345,11 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 			Expect(mounted).To(BeTrue())
 		})
 
-		It("reports instead of failing while the operator image is unknown", func() {
+		It("reports instead of failing while the operator image is unresolvable", func() {
+			// Neither the flag nor the Downward API is available: with no
+			// POD_NAME/POD_NAMESPACE the self-discovery cannot even start.
+			Expect(os.Unsetenv("POD_NAME")).To(Succeed())
+			Expect(os.Unsetenv("POD_NAMESPACE")).To(Succeed())
 			q := backupQuorum(backupQuorumName, nil)
 			r := reconciler()
 			r.OperatorImage = ""
@@ -328,7 +361,66 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(cond.Reason).To(Equal("OperatorImageUnknown"))
+			Expect(cond.Message).To(ContainSubstring("POD_NAME"))
 			Expect(countEventsFor(recordedEventsFor(r), "OperatorImageUnknown", "")).To(Equal(1))
+		})
+
+		It("discovers its own image from its Pod through the Downward API", func() {
+			const discoveryImage = "registry.example/etcd-multicluster-control-operator@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			podName := backupQuorumName + "-manager"
+			Expect(k8sClient.Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: fixtureNamespace},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers: []corev1.Container{{
+						Name: managerContainerName, Image: discoveryImage,
+						Command: []string{managerBin},
+					}},
+				},
+			})).To(Succeed())
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: fixtureNamespace}})
+			})
+			Expect(os.Setenv("POD_NAME", podName)).To(Succeed())
+			Expect(os.Setenv("POD_NAMESPACE", fixtureNamespace)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Unsetenv("POD_NAME")).To(Succeed())
+				Expect(os.Unsetenv("POD_NAMESPACE")).To(Succeed())
+			})
+			q := backupQuorum(backupQuorumName, nil)
+			r := reconciler()
+			r.OperatorImage = "" // no flag: the discovery must fill in
+
+			_, err := r.reconcileBackup(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			jobs := backupJobsOf(q)
+			Expect(jobs).To(HaveLen(1))
+			Expect(jobs[0].Spec.Template.Spec.Containers[0].Image).To(Equal(discoveryImage),
+				"the upload container runs the exact image this operator's Pod runs")
+
+			By("the discovery is cached: the Pod need not survive")
+			// Record the first Job's success while the Pod still exists,
+			// then delete the Pod and let the interval elapse: the next
+			// Job's image must come from the cache.
+			completeJob(&jobs[0], discoveryImage)
+			_, err = r.reconcileBackup(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: fixtureNamespace}})).To(Succeed())
+			clock = clock.Add(backupInterval(q))
+			_, err = r.reconcileBackup(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			jobs = backupJobsOf(q)
+			Expect(jobs).To(HaveLen(2))
+			nextName := fmt.Sprintf("%s-bk-%08x", backupQuorumName, clock.Unix())
+			var nextImage string
+			for _, j := range jobs {
+				if j.Name == nextName {
+					nextImage = j.Spec.Template.Spec.Containers[0].Image
+				}
+			}
+			Expect(nextImage).To(Equal(discoveryImage),
+				"the cached discovery serves Jobs after the operator's own Pod is gone")
 		})
 	})
 
@@ -339,13 +431,21 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 			_, err := r.reconcileBackup(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("the Job reports active")
+			By("a freshly created Job is in flight even before its pod is counted (Active == 0)")
 			jobs := backupJobsOf(q)
 			Expect(jobs).To(HaveLen(1))
+			Expect(jobs[0].Status.Active).To(BeZero(), "precondition: the Job controller has not run")
+			requeue, err := r.reconcileBackup(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(Equal(backupActiveRequeue))
+			Expect(backupJobsOf(q)).To(HaveLen(1), "no duplicate Job on the immediate re-reconcile")
+
+			By("a Job that reports its running pod stays the only one too")
+			jobs = backupJobsOf(q)
 			jobs[0].Status.Active = 1
 			Expect(k8sClient.Status().Update(ctx, &jobs[0])).To(Succeed())
 
-			requeue, err := r.reconcileBackup(ctx, q)
+			requeue, err = r.reconcileBackup(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(requeue).To(Equal(backupActiveRequeue))
 			Expect(backupJobsOf(q)).To(HaveLen(1), "no second Job while one is running")

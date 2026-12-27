@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,9 +69,14 @@ const (
 
 	// backupSnapshotContainer and backupUploadContainer name the Job's two
 	// containers: the operand-image init container taking the snapshot and
-	// the operator-image container uploading it.
+	// the operator-image container uploading it. The upload container's
+	// command is the operator binary itself (managerBin) in its
+	// backup-upload mode; managerContainerName is the name the manager
+	// Deployment's container carries, the image the self-discovery reads.
 	backupSnapshotContainer = "snapshot"
 	backupUploadContainer   = "upload"
+	managerBin              = "/manager"
+	managerContainerName    = "manager"
 
 	// backupJobNamePrefix and the 8-hex timestamp suffix bound the Job
 	// name: <quorum>-bk-<8 chars> stays inside 55 characters of the
@@ -313,9 +320,13 @@ func (r *EtcdClusterReconciler) backupJobs(ctx context.Context,
 	return jobs, nil
 }
 
-// jobActive reports whether a Job still has a running pod.
+// jobActive reports whether a Job is still in flight: anything that has
+// not reached a Complete or Failed condition counts, including a freshly
+// created Job whose running pod the Job controller has not counted yet
+// (Status.Active == 0) — so an immediate re-reconcile never spawns a
+// duplicate.
 func jobActive(job *batchv1.Job) bool {
-	return job.Status.Active > 0 && !jobFinished(job)
+	return !jobFinished(job)
 }
 
 // jobFinished reports whether a Job reached a Complete or Failed
@@ -448,6 +459,47 @@ func (r *EtcdClusterReconciler) evaluateBackupRecent(ctx context.Context,
 		fmt.Sprintf("the latest snapshot completed %s ago, inside the staleness window of %s", age.Round(time.Second), window))
 }
 
+// operatorImageFor resolves the image the backup Jobs' upload container
+// runs: the --operator-image flag (or OPERATOR_IMAGE) when the operator
+// was started with one, else the image of the manager container of the
+// operator's own Pod, named by the Downward API (POD_NAME, POD_NAMESPACE —
+// set by config/manager). The discovery gives kind, EKS and OLM
+// deployments their exact digest-pinned operator image with no flags; the
+// Pod is read once and the result cached for the operator's life.
+func (r *EtcdClusterReconciler) operatorImageFor(ctx context.Context) (string, error) {
+	if r.OperatorImage != "" {
+		return r.OperatorImage, nil
+	}
+	r.operatorImageMu.Lock()
+	defer r.operatorImageMu.Unlock()
+	if r.operatorImageResolved != "" {
+		return r.operatorImageResolved, nil
+	}
+	name, namespace := os.Getenv("POD_NAME"), os.Getenv("POD_NAMESPACE")
+	if name == "" || namespace == "" {
+		return "", errors.New("no --operator-image (or OPERATOR_IMAGE) and no Downward API: the POD_NAME and POD_NAMESPACE variables are not set")
+	}
+	var pod corev1.Pod
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod); err != nil {
+		return "", fmt.Errorf("reading the operator's own Pod %s/%s: %w", namespace, name, err)
+	}
+	image := ""
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == managerContainerName {
+			image = pod.Spec.Containers[i].Image
+			break
+		}
+	}
+	if image == "" && len(pod.Spec.Containers) > 0 {
+		image = pod.Spec.Containers[0].Image
+	}
+	if image == "" {
+		return "", fmt.Errorf("the operator's own Pod %s/%s carries no container image to derive", namespace, name)
+	}
+	r.operatorImageResolved = image
+	return image, nil
+}
+
 // createBackupJob builds and creates the quorum's next backup Job: an
 // operand-image init container takes etcdctl snapshot save against
 // status.endpoint with the quorum's client certificate, and an
@@ -459,13 +511,14 @@ func (r *EtcdClusterReconciler) evaluateBackupRecent(ctx context.Context,
 func (r *EtcdClusterReconciler) createBackupJob(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster, now time.Time) error {
 
-	if r.OperatorImage == "" {
-		msg := "the operator's own image is unknown: backup Jobs cannot run; start the operator with --operator-image (or OPERATOR_IMAGE)"
+	image, err := r.operatorImageFor(ctx)
+	if err != nil {
+		msg := fmt.Sprintf("the operator's own image could not be resolved: %v", err)
 		r.record(q, "Warning", "OperatorImageUnknown", msg)
 		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionBackupRecent, metav1.ConditionFalse, "OperatorImageUnknown", msg)
 		return nil // reported, not failed: the steady cadence retries
 	}
-	pod, err := r.backupPodTemplate(ctx, q)
+	pod, err := r.backupPodTemplate(ctx, q, image)
 	if err != nil {
 		return err
 	}
@@ -515,9 +568,10 @@ type backupPodSpec struct {
 // token exchanges for the role (the ROSA STS/IRSA shape), a static
 // credentials file is mounted read-only, and no credentials keep the
 // container's ambient identity. No securityContext is set anywhere: the
-// pods stay OpenShift restricted-v2 SCC clean.
+// pods stay OpenShift restricted-v2 SCC clean. The operatorImage is the
+// resolved self-reference (operatorImageFor).
 func (r *EtcdClusterReconciler) backupPodTemplate(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster) (backupPodSpec, error) {
+	q *etcdclusterv1alpha1.EtcdCluster, operatorImage string) (backupPodSpec, error) {
 
 	s3cfg := q.Spec.Backup.Storage.S3
 	prefix := s3cfg.KeyPrefix
@@ -528,8 +582,9 @@ func (r *EtcdClusterReconciler) backupPodTemplate(ctx context.Context,
 	snapshotURL := "s3://" + s3cfg.Bucket + "/" + key
 
 	upload := corev1.Container{
-		Name:  backupUploadContainer,
-		Image: r.OperatorImage,
+		Name:    backupUploadContainer,
+		Image:   operatorImage,
+		Command: []string{managerBin},
 		Args: []string{
 			"backup-upload",
 			"--file=" + backupSnapshotFile,
@@ -549,16 +604,24 @@ func (r *EtcdClusterReconciler) backupPodTemplate(ctx context.Context,
 	volumes := []corev1.Volume{
 		{Name: backupDataVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 	}
+	// One script element, never a list: with `sh -ec script name` every
+	// further element becomes $0..$n, never a command, so a second Args
+	// entry would be silently ignored. The script pins the etcdctl API
+	// version, takes the snapshot against status.endpoint with the
+	// quorum's client certificate, and verifies it — with etcdutl on
+	// images that ship it (etcd 3.6+) and the etcdctl fallback otherwise.
+	snapshotScript := fmt.Sprintf(`export ETCDCTL_API=3
+%s --endpoints=%s --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key snapshot save %s
+if [ -x %s ]; then %s snapshot status %s; else %s snapshot status %s; fi`,
+		etcdbinary.EtcdctlBin, q.Status.Endpoint, backupClientTLSMount, backupClientTLSMount,
+		backupClientTLSMount, backupSnapshotFile,
+		etcdbinary.EtcdutlBin, etcdbinary.EtcdutlBin, backupSnapshotFile,
+		etcdbinary.EtcdctlBin, backupSnapshotFile)
 	snapshot := corev1.Container{
 		Name:    backupSnapshotContainer,
 		Image:   q.Spec.Image,
 		Command: []string{etcdbinary.ShBin, "-ec"},
-		Args: []string{
-			fmt.Sprintf("%s --endpoints=%s --cacert=%s/ca.crt --cert=%s/tls.crt --key=%s/tls.key snapshot save %s",
-				etcdbinary.EtcdctlBin, q.Status.Endpoint, backupClientTLSMount, backupClientTLSMount,
-				backupClientTLSMount, backupSnapshotFile),
-			fmt.Sprintf("%s snapshot status %s", etcdbinary.EtcdutlBin, backupSnapshotFile),
-		},
+		Args:    []string{snapshotScript},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "client-tls", MountPath: backupClientTLSMount, ReadOnly: true},
 			{Name: backupDataVolume, MountPath: backupDataMount},

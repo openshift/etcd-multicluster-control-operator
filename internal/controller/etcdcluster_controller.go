@@ -253,9 +253,16 @@ type EtcdClusterReconciler struct {
 	// defaulting to the OPERATOR_IMAGE environment variable): the image the
 	// backup Jobs' upload container runs (#6, ADR-0055) — the operator's
 	// own binary in its backup-upload subcommand mode, so no third-party
-	// backup image enters the fleet. Empty leaves backup Jobs unrunnable;
-	// a quorum with spec.backup then reports BackupRecent=False.
+	// backup image enters the fleet. Empty falls back to discovering it
+	// from the operator's own Pod through the Downward API; a quorum with
+	// spec.backup reports BackupRecent=False while neither works.
 	OperatorImage string
+
+	// operatorImageMu guards operatorImageResolved, the image discovered
+	// from the operator's own Pod: the reconciler's workers can reach the
+	// discovery at the same time, and the Pod is read once per process.
+	operatorImageMu       sync.Mutex
+	operatorImageResolved string
 
 	// resolveRestoreURL resolves the HTTPS download URL of a quorum's
 	// restore snapshot (#6): https:// spec URLs pass through, s3:// URLs are
