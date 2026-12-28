@@ -38,6 +38,12 @@ import (
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
+// fakeClusterID is the raft cluster ID the membership fakes report: the
+// drift restart's committed identity must be nonzero (#68), so the fakes
+// answer the linearizable MemberList with this one, and the specs that
+// need a mismatch build their own responses.
+const fakeClusterID = uint64(0xE7CD)
+
 // fakeCluster is the membership API of a live quorum: it answers MemberList
 // from a fixed member set and records every change, calling hook first so a
 // spec can assert what the plane looked like at that instant.
@@ -55,7 +61,10 @@ func (f *fakeCluster) MemberList(context.Context, ...clientv3.OpOption) (*client
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return &clientv3.MemberListResponse{Members: f.members}, nil
+	return &clientv3.MemberListResponse{
+		Header:  &etcdserverpb.ResponseHeader{ClusterId: fakeClusterID},
+		Members: f.members,
+	}, nil
 }
 
 // Close and Status satisfy quorumProbe for the membership engine's

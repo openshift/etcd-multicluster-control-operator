@@ -60,7 +60,7 @@ func TestSnapshotOfSurvivesMemberListLoss(t *testing.T) {
 		},
 	}
 
-	snap := snapshotOf(context.Background(), probe, 3, healthEps)
+	snap := snapshotOf(context.Background(), probe, 3, healthEps, false)
 	if snap.MemberListErr == nil {
 		t.Fatal("the failed MemberList must be recorded, not swallowed")
 	}
@@ -109,7 +109,7 @@ func TestSnapshotOfTwoOfThreeHolds(t *testing.T) {
 		},
 	}
 
-	snap := snapshotOf(context.Background(), probe, 3, healthEps)
+	snap := snapshotOf(context.Background(), probe, 3, healthEps, false)
 	if snap.MemberListErr != nil {
 		t.Fatalf("a listing quorum must not record a MemberList error: %v", snap.MemberListErr)
 	}

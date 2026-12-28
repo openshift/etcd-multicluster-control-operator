@@ -222,6 +222,17 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		rollDue = updateInFlight(observedOf(q, status), declaredOf(q)) || successorInFlight(placements)
 	}
 
+	// A drift restart the quorum is still waiting on (#68) outranks the
+	// roll: the member's return must be proven — a different, Ready pod
+	// of the same Member serving as the expected voter — before a second
+	// disruption may start, so a roll that becomes due mid-recovery holds
+	// here. The hold returns no requeue and no error, so this pass still
+	// reaches the drift phase below, which resolves the intent; the next
+	// pass rolls, coalescing whatever drift remains.
+	if rollDue && driftRestartPending(q) {
+		return ctrl.Result{}, nil
+	}
+
 	// Roll gate (#44, ADR-0042 M4): no restart or replacement starts
 	// unless spec.image has been measured by executing it and the
 	// measured etcd version clears the observed floor. It reports on a
@@ -1284,6 +1295,15 @@ func rollInProgress(q *etcdclusterv1alpha1.EtcdCluster) bool {
 // successor is the exception: its quorum cannot answer while it is down, so
 // its list is written offline first (refreshLoneVoterOffline). The checks
 // that need no etcd read run first, so a steady quorum never builds a probe.
+//
+// The hook runs before the pass resolves a pending drift restart (#68), so
+// it splits on what it writes. The bootstrap-list repair only lets a
+// waiting pod start — it deletes nothing — and keeps running. The
+// watchdog's rollback deletes and recreates a Member: while a durable
+// drift-restart record stands — readable or not — it is a second
+// disruption beside an unproven one, so it does not start; the pass that
+// proves the return releases the record, and the next pass's watchdog
+// judges the stalled step afresh.
 func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
@@ -1291,7 +1311,7 @@ func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etc
 	if err := r.refreshLoneVoterOffline(ctx, q, placements); err != nil {
 		return err
 	}
-	watch := rollInProgress(q) && !successorInFlight(placements)
+	watch := rollInProgress(q) && !successorInFlight(placements) && !driftRestartPending(q)
 	needsList := false
 	for _, p := range settledPlacements(placements) {
 		needsList = needsList || (p.Exists && !p.Bootstrapped)
@@ -1436,6 +1456,12 @@ func (r *EtcdClusterReconciler) checkStep(ctx context.Context, q *etcdclusterv1a
 	}
 	timeout, _ := r.gateCadence()
 	if stepDeadlinePassed(q, qm, time.Now(), timeout) {
+		if driftRestartPending(q) {
+			// The rollback replaces a Member: never beside a drift restart
+			// whose return is unproven (#68). The step is judged again
+			// once the record is released.
+			return false, why + "; its rollback waits behind the pending drift restart", nil
+		}
 		return false, why, r.rollbackStep(ctx, q, cli, remote, p, why)
 	}
 	return false, why, nil
@@ -1533,9 +1559,16 @@ func (r *EtcdClusterReconciler) awaitPeerPort(ctx context.Context, remote client
 // finish the step (recoverInPlaceIntent), so finishing it inside this one
 // call is the fast path, not what keeps the retained data safe. The
 // successor is built by the one constructor the recovery uses too.
+//
+// A standing drift-restart record (#68) refuses the step before its intent
+// or its first destructive write: every caller is gated on the record
+// already, and this is the delete site's own guard.
 func (r *EtcdClusterReconciler) replaceMemberForPatch(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	remote client.Client, dataPlane, member, targetImage string) error {
 
+	if driftRestartPending(q) {
+		return fmt.Errorf("replacing Member %s: %w", member, errDriftRestartPending)
+	}
 	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: member}
 	var live memberv1alpha1.Member
 	if err := remote.Get(ctx, key, &live); err != nil {
@@ -1751,7 +1784,7 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 	if err != nil {
 		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
 	}
-	snap := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
+	snap := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml), false)
 	if snap.MemberListErr != nil {
 		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr)
 	}
@@ -1766,6 +1799,15 @@ func gateSatisfied(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *h
 	ids, baseline []uint64, targetImage, expectedVersion string) bool {
 	return gateUnmet(qm, raft, snap, ids, baseline, targetImage, expectedVersion) == ""
 }
+
+// whyMemberNotInRaftList and whyMemberStillLearner are the raft-fact
+// refusals the update gate (gateUnmet) and the drift restart's measurement
+// and return proof (drift.go) share — one wording each, so the two engines
+// refuse the same raft fact the same way.
+const (
+	whyMemberNotInRaftList = "the member is not in the raft member list"
+	whyMemberStillLearner  = "the member is still a learner"
+)
 
 // gateUnmet evaluates one observation of the member gate and returns the
 // first condition that does not hold, "" when all do, in order: the
@@ -1785,9 +1827,9 @@ func gateUnmet(qm *memberv1alpha1.Member, raft *etcdserverpb.Member, snap *healt
 	case memberReady(qm) != metav1.ConditionTrue:
 		return "the member's pod is not ready"
 	case raft == nil:
-		return "the member is not in the raft member list"
+		return whyMemberNotInRaftList
 	case raft.IsLearner:
-		return "the member is still a learner"
+		return whyMemberStillLearner
 	case !snap.Healthy || !snap.HasLeader:
 		return "the quorum is not healthy with a leader"
 	case !idsEqual(ids, baseline):

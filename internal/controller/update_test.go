@@ -433,8 +433,9 @@ const (
 	actCreate  = "create"
 	actRefresh = "refresh" // a patch that rewrites only the bootstrap list (ND2)
 
-	updPodRunning = "PodRunning"
-	updRunning    = "Running"
+	updPodRunning  = "PodRunning"
+	updRunning     = "Running"
+	updPodStarting = "PodStarting" // the member operator's reason while the pod is recreated
 
 	// uidSuccessor is the UID the specs give an in-flight replacement's
 	// successor Member.
@@ -448,12 +449,23 @@ const (
 	updEtcdDrift   = "3.5.26"
 )
 
+// podDelete records one pod deletion a plane saw: the target's name and
+// the UID precondition the delete carried (#68), so the drift specs can
+// assert exactly which pod incarnation was deleted and that a same-name
+// replacement never was.
+type podDelete struct {
+	name string
+	uid  string
+}
+
 type planeClient struct {
 	client.Client
 	settle   func(*memberv1alpha1.Member)
 	actions  []string
 	retained []bool // spec.retainData of the stored object at each patch
 	created  int
+	// podDeletes records every pod deletion, with its UID precondition.
+	podDeletes []podDelete
 	// age backdates the creationTimestamp the plane stamps on a created
 	// Member (the API server always stamps one; the fake does not): the
 	// in-place step's deadline reads it.
@@ -520,6 +532,15 @@ func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...cli
 		p.lagging, p.lagLeft = &key, p.deleteLag
 		p.actions = append(p.actions, actDelete)
 		return nil
+	}
+	if pod, ok := obj.(*corev1.Pod); ok {
+		o := client.DeleteOptions{}
+		o.ApplyOptions(opts)
+		uid := ""
+		if o.Preconditions != nil && o.Preconditions.UID != nil {
+			uid = string(*o.Preconditions.UID)
+		}
+		p.podDeletes = append(p.podDeletes, podDelete{name: pod.Name, uid: uid})
 	}
 	if err := p.Client.Delete(ctx, obj, opts...); err != nil {
 		return err

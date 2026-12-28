@@ -48,8 +48,10 @@ import (
 
 // The ConditionAutoReplacement reasons (#24, ADR-0052). False carries
 // Idle, Disabled, Debouncing, PausedQuorumLost, SingleMemberProtected,
-// CorrelatedFailure or PlaneUnavailable; True carries Suggested (under
-// SuggestOnly) or Replacing (under Enabled).
+// CorrelatedFailure or PlaneUnavailable — or, while a drift restart is
+// pending on a record whose roster was never measured and the membership
+// does not answer (#68), QuorumEvidenceIncomplete; True carries Suggested
+// (under SuggestOnly) or Replacing (under Enabled).
 const (
 	reasonAutoReplaceIdle        = "Idle"
 	reasonAutoReplaceDisabled    = "Disabled"
@@ -210,18 +212,18 @@ func nodeSchedulableReady(node *corev1.Node) bool {
 	return false
 }
 
-// recordOnTransition emits an event only when the condition is not
+// warnOnTransition emits a Warning event only when the condition is not
 // already at the given status and reason — once per incident, not once
 // per pass. The event's reason is named apart from the condition's: the
 // replacement recommendation reports a Suggested condition with a
 // ReplacementRecommended event (#24).
-func (r *EtcdClusterReconciler) recordOnTransition(q *etcdclusterv1alpha1.EtcdCluster,
-	t string, status metav1.ConditionStatus, reason, eventReason, eventType, msg string) {
+func (r *EtcdClusterReconciler) warnOnTransition(q *etcdclusterv1alpha1.EtcdCluster,
+	t string, status metav1.ConditionStatus, reason, eventReason, msg string) {
 
 	if c := meta.FindStatusCondition(q.Status.Conditions, t); c != nil && c.Status == status && c.Reason == reason {
 		return
 	}
-	r.record(q, eventType, eventReason, msg)
+	r.record(q, corev1.EventTypeWarning, eventReason, msg)
 }
 
 // autoReplacementHeld reports whether another controlled change owns the
@@ -232,6 +234,13 @@ func (r *EtcdClusterReconciler) recordOnTransition(q *etcdclusterv1alpha1.EtcdCl
 // post-flip), or a placement admission still converging (target holds a
 // plane current has not reached).
 func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) bool {
+	// A pending drift restart (#68) is the one disruption the quorum runs:
+	// the gate reads the durable record, never the DriftRolling
+	// condition's status, so a restart whose member's return is unproven
+	// is never leapfrogged by a replacement.
+	if driftRestartPending(q) {
+		return true
+	}
 	if successorInFlight(placements) {
 		return true
 	}
@@ -248,6 +257,15 @@ func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []member
 		return true
 	}
 	return false
+}
+
+// floorVerdictStanding reports whether the auto-replacement verdict is one
+// the quorum-loss floor set — PausedQuorumLost, or the incomplete evidence
+// of a pending drift restart (#68) — the verdicts a floor that reads intact
+// again must withdraw rather than keep.
+func floorVerdictStanding(q *etcdclusterv1alpha1.EtcdCluster) bool {
+	c := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionAutoReplacement)
+	return c != nil && (c.Reason == reasonPausedQuorumLost || c.Reason == reasonQuorumEvidenceIncomplete)
 }
 
 // reconcileAutoReplacement is the #24 pass phase: classify the members
@@ -273,6 +291,34 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		r.failures.clearQuorum(q)
 		verdict(metav1.ConditionFalse, reasonAutoReplaceDisabled,
 			"the automatic failure response is disabled (spec.autoReplace or --auto-replace-mode: Disabled)")
+		return
+	}
+
+	// A pending drift restart (#68) holds the response — a replacement is
+	// a second disruption beside an unproven one — but the verdict still
+	// reports what this pass's floor established, judged against the
+	// restart's own voting roster rather than the desired member count a
+	// queued change may differ by: a measured loss is PausedQuorumLost,
+	// the runbook's signal; a roster that could not be counted is not a
+	// loss and says so; a floor verdict either of those left standing is
+	// withdrawn once the floor reads intact again, so a recovered majority
+	// is never reported as lost; anything else is the hold of safety gate
+	// 3, which keeps the verdict and the failure streaks untouched.
+	// Nothing is classified and nothing is started on any branch.
+	if driftRestartPending(q) {
+		switch {
+		case snap == nil:
+			// No probe answered this pass: no floor verdict to report.
+		case snap.QuorumLost:
+			verdict(metav1.ConditionFalse, reasonPausedQuorumLost,
+				"the automatic failure response is paused: the quorum has no serving majority with a leader; follow the quorum-loss recovery runbook")
+		case snap.QuorumUnknown:
+			verdict(metav1.ConditionFalse, reasonQuorumEvidenceIncomplete,
+				"the automatic failure response is held behind a pending drift restart, and whether the quorum keeps a serving majority cannot be established: the restart's record carries no measured voting roster and the membership does not answer")
+		case floorVerdictStanding(q):
+			verdict(metav1.ConditionFalse, reasonAutoReplaceIdle,
+				"no member failure is being responded to: the quorum holds a serving majority, and the automatic failure response is held behind a pending drift restart")
+		}
 		return
 	}
 
@@ -314,8 +360,8 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		}
 		msg := fmt.Sprintf("%d members are failing at once (%s): a correlated failure is the operator's to inspect (#21), never the automatic response's",
 			len(failing), strings.Join(names, ", "))
-		r.recordOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
-			metav1.ConditionFalse, reasonCorrelatedFailure, "CorrelatedFailure", "Warning", msg)
+		r.warnOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
+			metav1.ConditionFalse, reasonCorrelatedFailure, "CorrelatedFailure", msg)
 		verdict(metav1.ConditionFalse, reasonCorrelatedFailure, msg)
 		return
 	}
@@ -340,8 +386,8 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	report := fmt.Sprintf("member %s on Dataplane %s should be replaced: it has failed since %s (%s)",
 		f.placement.Member, f.placement.DataPlane, firstSeen.UTC().Format(time.RFC3339), f.cause)
 	if mode == etcdclusterv1alpha1.AutoReplaceSuggestOnly {
-		r.recordOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
-			metav1.ConditionTrue, reasonAutoReplaceSuggested, "ReplacementRecommended", "Warning",
+		r.warnOnTransition(q, etcdclusterv1alpha1.ConditionAutoReplacement,
+			metav1.ConditionTrue, reasonAutoReplaceSuggested, "ReplacementRecommended",
 			"ReplacementRecommended: "+report)
 		verdict(metav1.ConditionTrue, reasonAutoReplaceSuggested, report)
 		return

@@ -162,17 +162,24 @@ func newQuorumCASecret(q *etcdclusterv1alpha1.EtcdCluster) (*corev1.Secret, erro
 	if err != nil {
 		return nil, err
 	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: der})
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: q.Name + "-ca-tls", Namespace: q.Namespace},
 		Type:       corev1.SecretTypeTLS,
 		Data: map[string][]byte{
 			corev1.TLSCertKey:       certPEM,
-			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: pemTypePrivateKey, Bytes: keyDER}),
 			"ca.crt":                certPEM,
 		},
 	}, nil
 }
+
+// pemTypeCertificate and pemTypePrivateKey are the PEM block types the CA
+// phase encodes; named once — the test fixtures share them.
+const (
+	pemTypeCertificate = "CERTIFICATE"
+	pemTypePrivateKey  = "PRIVATE KEY"
+)
 
 func parseCACert(s *corev1.Secret) (*x509.Certificate, error) {
 	block, _ := pem.Decode(s.Data[corev1.TLSCertKey])

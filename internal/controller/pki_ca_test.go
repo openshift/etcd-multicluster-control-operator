@@ -174,7 +174,7 @@ var _ = Describe("Quorum CA (operator-owned)", func() {
 				Type:       corev1.SecretTypeTLS,
 				Data: map[string][]byte{
 					corev1.TLSCertKey:       legacyCA.certPEM,
-					corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: legacyKey}),
+					corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: pemTypePrivateKey, Bytes: legacyKey}),
 					testCACertKey:           legacyCA.certPEM,
 				},
 			},
@@ -267,7 +267,7 @@ func newTestCA() *testCA {
 	Expect(err).NotTo(HaveOccurred())
 	cert, err := x509.ParseCertificate(der)
 	Expect(err).NotTo(HaveOccurred())
-	return &testCA{cert: cert, key: key, certPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+	return &testCA{cert: cert, key: key, certPEM: pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: der})}
 }
 
 // loadTestCA reads the operator-created CA Secret back as a signer.
@@ -293,5 +293,5 @@ func (ca *testCA) sign(ips ...string) []byte {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	Expect(err).NotTo(HaveOccurred())
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: der})
 }
