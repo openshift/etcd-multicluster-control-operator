@@ -433,8 +433,9 @@ const (
 	actCreate  = "create"
 	actRefresh = "refresh" // a patch that rewrites only the bootstrap list (ND2)
 
-	updPodRunning = "PodRunning"
-	updRunning    = "Running"
+	updPodRunning  = "PodRunning"
+	updRunning     = "Running"
+	updPodStarting = "PodStarting" // the member operator's reason while the pod is recreated
 
 	// uidSuccessor is the UID the specs give an in-flight replacement's
 	// successor Member.

@@ -127,6 +127,14 @@ const (
 	reasonDriftPodNotOwned   = "DriftPodNotOwned"
 	reasonDriftTargetGone    = "DriftTargetGone"
 
+	// reasonDriftTargetUnobservable is the #68 hold on a restart whose
+	// target cannot be READ this pass: its Dataplane cannot be resolved, or
+	// the plane does not answer for the Member or the pod. A failed read is
+	// neither the member's return nor its loss — the record stands exactly
+	// as committed, every disruptive phase keeps waiting behind it, and the
+	// pass goes on observing what does answer; the next pass reads again.
+	reasonDriftTargetUnobservable = "DriftTargetUnobservable"
+
 	// driftIntentAnnotation carries, on the EtcdCluster, the drift
 	// restart that is between its commit and its member's proven return
 	// (#68): the JSON of a driftIntent. reconcileDrift writes it before
@@ -1255,6 +1263,18 @@ func (r *EtcdClusterReconciler) retryCommittedDelete(ctx context.Context, remote
 // across controller restarts too, since it lives on the EtcdCluster and
 // is only ever replaced or removed through the CAS that refuses to touch
 // a different standing record.
+//
+// A read that FAILS — the Dataplane cannot be resolved, or the plane does
+// not answer for the Member or the pod, including the re-reads the retried
+// delete's precondition makes — is a hold, not an error
+// (reasonDriftTargetUnobservable): nothing was written or deleted, the
+// record stands exactly as committed, and the caller's pass goes on
+// observing and reporting through the planes and voters that do answer
+// while every disruptive phase keeps waiting behind the record. A failed
+// read is never the member's return and never its loss, and a pod the
+// read cannot see may still be mid-delete, so nothing is released on it.
+// The errors that still end the pass are the ones about a write: the CAS
+// on the record, and a retried delete whose outcome is unknown.
 func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	intent *driftIntent, set func(metav1.ConditionStatus, string, string)) (bool, error) {
 
@@ -1263,9 +1283,19 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 			"Waiting for member %s to return from its drift restart before the next: %s", intent.Member, why))
 		return false
 	}
+	unobservable := func(what string, err error) bool {
+		msg := fmt.Sprintf(
+			"Holding the committed drift restart of member %s on Dataplane %s: %s could not be read (%v); "+
+				"the restart record is kept, no other disruption runs until the member's return is proven, "+
+				"and the read is retried on the next pass", intent.Member, intent.DataPlane, what, err)
+		r.warnOnTransition(q, conditionDriftRolling, metav1.ConditionTrue, reasonDriftTargetUnobservable,
+			reasonDriftTargetUnobservable, msg)
+		set(metav1.ConditionTrue, reasonDriftTargetUnobservable, msg)
+		return false
+	}
 	remote, err := r.dataplaneClient(ctx, intent.DataPlane)
 	if err != nil {
-		return false, fmt.Errorf("resolving the client of Dataplane %s for the drift roll: %w", intent.DataPlane, err)
+		return unobservable(fmt.Sprintf("the client of Dataplane %s", intent.DataPlane), err), nil
 	}
 	var qm memberv1alpha1.Member
 	switch err := remote.Get(ctx, client.ObjectKey{Namespace: intent.Namespace, Name: intent.Member}, &qm); {
@@ -1278,7 +1308,7 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 			intent.Member))
 		return hold("the Member the restart committed is gone"), nil
 	case err != nil:
-		return false, fmt.Errorf("reading Member %s for the drift roll: %w", intent.Member, err)
+		return unobservable(fmt.Sprintf("Member %s", intent.Member), err), nil
 	case string(qm.UID) != intent.MemberUID:
 		r.record(q, "Warning", reasonDriftTargetGone, fmt.Sprintf(
 			"The Member %s under the restart's name is not the one it committed (its UID changed); holding the roll",
@@ -1292,7 +1322,7 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 	original := intent.PodUID != ""
 	switch err := remote.Get(ctx, client.ObjectKey{Namespace: intent.Namespace, Name: intent.PodName}, &pod); {
 	case err != nil && !apierrors.IsNotFound(err):
-		return false, fmt.Errorf("reading the pod of Member %s for the drift roll: %w", intent.Member, err)
+		return unobservable(fmt.Sprintf("the pod %s of Member %s", intent.PodName, intent.Member), err), nil
 	case apierrors.IsNotFound(err):
 		return hold("the pod is gone; the member operator recreates it"), nil
 	case original && pod.UID == types.UID(intent.PodUID) && !pod.DeletionTimestamp.IsZero():
@@ -1318,7 +1348,10 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 		defer func() { _ = cli.Close() }()
 		ok, why, err := r.driftDisruptionPreflight(ctx, q, remote, cli, intent)
 		if err != nil {
-			return false, err
+			// The precondition's own re-read of the Member or the pod
+			// failed: nothing was deleted, and nothing is until a pass can
+			// read both again.
+			return unobservable("the restart's target before its retried delete", err), nil
 		}
 		if !ok {
 			return hold("the committed restart is held before its retried delete: " + why), nil
@@ -1389,7 +1422,12 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 // is converging on. A resolution that holds does NOT end the pass: the
 // non-destructive phases still observe, repair addresses and report an
 // established quorum loss, while every destructive one reads the standing
-// record (driftRestartPending) and waits. A record that cannot be decoded
+// record (driftRestartPending) and waits. A target that cannot be read —
+// its plane's API not answering — holds the same way
+// (reasonDriftTargetUnobservable): the rest of the pass still observes the
+// planes and voters that answer, so a reachable majority reads intact, a
+// measured roster's silent majority reads lost and an unmeasured one
+// unknown, each on its own evidence. A record that cannot be decoded
 // holds with a clear reason — it is never discarded as implicit consent
 // to proceed.
 func (r *EtcdClusterReconciler) resolvePendingDriftRestart(ctx context.Context,

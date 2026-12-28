@@ -603,7 +603,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		pc := remote[stsName(quorum, i)].(*planeClient)
 		m := memberAt(quorum, i)
 		m.Status.Conditions = []metav1.Condition{
-			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: "PodStarting", LastTransitionTime: metav1.Now()},
+			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: updPodStarting, LastTransitionTime: metav1.Now()},
 			{Type: conditionPodTemplateStale, Status: metav1.ConditionTrue, Reason: driftReasonTemplateChanged, LastTransitionTime: metav1.Now()},
 		}
 		Expect(pc.Update(ctx, m)).To(Succeed())

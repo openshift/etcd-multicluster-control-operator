@@ -47,6 +47,22 @@ import (
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
+// legacyDriftRecord is the drift-restart record's wire shape from before
+// the voting roster was recorded: a test-only mirror of the old encoding,
+// kept apart from driftIntent so the fixture never follows a production
+// schema change. Fields are declared in key order so the encoding is
+// byte-identical to the sorted-key map it replaces.
+type legacyDriftRecord struct {
+	ClusterID uint64 `json:"clusterID"`
+	DataPlane string `json:"dataPlane"`
+	Member    string `json:"member"`
+	MemberUID string `json:"memberUID"`
+	Namespace string `json:"namespace"`
+	PodName   string `json:"podName"`
+	PodUID    string `json:"podUID"`
+	RaftID    uint64 `json:"raftID"`
+}
+
 // The quorum-loss evidence of a pending drift restart (#68). A record
 // that never measured its voting roster — written before the roster was
 // recorded, or adopted while the membership did not answer — gives the
@@ -175,7 +191,7 @@ var _ = Describe("drift restart quorum evidence (#68)", func() {
 	memberAway := func(quorum string, i int) {
 		m := memberAt(quorum, i)
 		m.Status.Conditions = []metav1.Condition{
-			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: "PodStarting", LastTransitionTime: metav1.Now()},
+			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: updPodStarting, LastTransitionTime: metav1.Now()},
 			{Type: conditionPodTemplateStale, Status: metav1.ConditionTrue, Reason: evTemplate, LastTransitionTime: metav1.Now()},
 		}
 		Expect(planeOf(quorum, i).Update(ctx, m)).To(Succeed())
@@ -329,7 +345,7 @@ var _ = Describe("drift restart quorum evidence (#68)", func() {
 
 	// writeRecord stands a drift-restart record on the quorum exactly as
 	// the given fields encode it — the old shape, with no voters key.
-	writeRecord := func(rr *EtcdClusterReconciler, quorum string, fields map[string]any) string {
+	writeRecord := func(rr *EtcdClusterReconciler, quorum string, fields legacyDriftRecord) string {
 		raw, err := json.Marshal(fields)
 		Expect(err).NotTo(HaveOccurred())
 		live := liveOn(rr, quorum)
@@ -399,7 +415,7 @@ var _ = Describe("drift restart quorum evidence (#68)", func() {
 	// unmeasuredWindow drives the shared tail of the legacy and adopted
 	// specs: the record stands with no roster, member 1's pod is gone, the
 	// user has asked for one member and every voter is silent.
-	unmeasuredWindow := func(quorum string, fields func() map[string]any) {
+	unmeasuredWindow := func(quorum string, fields func() legacyDriftRecord) {
 		rr, etcd, dials := newEvidenceQuorum(quorum, 2)
 		podGone(quorum, 1)
 		memberAway(quorum, 1)
@@ -453,24 +469,24 @@ var _ = Describe("drift restart quorum evidence (#68)", func() {
 
 	It("judges a legacy record without a roster as Unknown, rediscovers the retirees and clears on fresh evidence", func() {
 		const q = "evl"
-		unmeasuredWindow(q, func() map[string]any {
-			return map[string]any{
-				"dataPlane": plane(q, 1), "namespace": planeNS(fixtureNamespace, q), "member": member(q, 1),
-				"memberUID": string(uid(q, 1)), "podName": podName(q, 1), "podUID": string(podUID(q, 1, 0)),
-				"clusterID": fakeClusterID, "raftID": 1,
+		unmeasuredWindow(q, func() legacyDriftRecord {
+			return legacyDriftRecord{
+				DataPlane: plane(q, 1), Namespace: planeNS(fixtureNamespace, q), Member: member(q, 1),
+				MemberUID: string(uid(q, 1)), PodName: podName(q, 1), PodUID: string(podUID(q, 1, 0)),
+				ClusterID: fakeClusterID, RaftID: 1,
 			}
 		})
 	})
 
 	It("judges a record adopted while the membership did not answer as Unknown, and clears on fresh evidence", func() {
 		const q = "eva"
-		unmeasuredWindow(q, func() map[string]any {
+		unmeasuredWindow(q, func() legacyDriftRecord {
 			// What the adoption path persists when no listing answers: the
 			// pod was already gone, and no cluster or seat was measured.
-			return map[string]any{
-				"dataPlane": plane(q, 1), "namespace": planeNS(fixtureNamespace, q), "member": member(q, 1),
-				"memberUID": string(uid(q, 1)), "podName": podName(q, 1), "podUID": "",
-				"clusterID": 0, "raftID": 0,
+			return legacyDriftRecord{
+				DataPlane: plane(q, 1), Namespace: planeNS(fixtureNamespace, q), Member: member(q, 1),
+				MemberUID: string(uid(q, 1)), PodName: podName(q, 1), PodUID: "",
+				ClusterID: 0, RaftID: 0,
 			}
 		})
 	})

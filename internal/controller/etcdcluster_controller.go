@@ -479,7 +479,11 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// scale-down say. A resolution that holds does NOT end the pass: the
 	// non-destructive phases below keep observing, repairing addresses and
 	// reporting an established quorum loss, while every destructive one
-	// reads the standing record (driftRestartPending) and waits.
+	// reads the standing record (driftRestartPending) and waits. A target
+	// whose plane cannot be read is such a hold too, never an error that
+	// would end the pass before the health phase: the error returned here
+	// is a failed write — the record's CAS or a retried delete whose
+	// outcome is unknown.
 	if err := r.resolvePendingDriftRestart(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -746,10 +750,11 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 	// respond per the effective mode, behind the quorum-loss floor. A
 	// pending drift restart (#68) holds the response — a replacement is
 	// another disruption, and its initiation waits behind the standing
-	// record, never beside it.
-	if !driftRestartPending(q) {
-		r.reconcileAutoReplacement(ctx, q, placements, &status, snap)
-	}
+	// record, never beside it — but the response still reports what the
+	// floor established this pass (reconcileAutoReplacement): Disabled,
+	// PausedQuorumLost on a measured loss, the incomplete evidence on an
+	// unknown one; nothing is classified and nothing is started.
+	r.reconcileAutoReplacement(ctx, q, placements, &status, snap)
 
 	reportUnhealthy := func(requeue time.Duration) healthPhase {
 		q.Status = status
@@ -807,13 +812,18 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 		// phase's drift hold and the drift phase's return proof probe
 		// afresh. A record that cannot be decoded holds the same way, with
 		// its own reason — it is never discarded as implicit consent to
-		// proceed.
+		// proceed. A target the drift resolution could not read this pass
+		// keeps the resolution's own reason (DriftTargetUnobservable), which
+		// names the unreadable plane: the generic wait must not overwrite
+		// the actionable report.
 		if intent, pending, _ := parseDriftIntent(q); pending && !snap.QuorumLost {
 			drive()
-			if intent == nil {
+			current := meta.FindStatusCondition(q.Status.Conditions, conditionDriftRolling)
+			switch {
+			case intent == nil:
 				setCondition(ctx, r, q, conditionDriftRolling, metav1.ConditionTrue, reasonDriftIntentInvalid,
 					"Waiting: the drift-restart intent cannot be read; a human must clear it before any disruption may run")
-			} else {
+			case current == nil || current.Status != metav1.ConditionTrue || current.Reason != reasonDriftTargetUnobservable:
 				setCondition(ctx, r, q, conditionDriftRolling, metav1.ConditionTrue, reasonDriftRolling, fmt.Sprintf(
 					"Waiting for member %s to return from its drift restart before the next", intent.Member))
 			}
@@ -959,8 +969,8 @@ func (r *EtcdClusterReconciler) reportQuorumLost(ctx context.Context,
 		return
 	}
 	msg := quorumLostMessage(status, snap, placements)
-	r.recordOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
-		"QuorumLost", "Warning", msg)
+	r.warnOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
+		"QuorumLost", msg)
 	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost", msg)
 	mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
 }
