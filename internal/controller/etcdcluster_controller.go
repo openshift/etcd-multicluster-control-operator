@@ -1073,6 +1073,7 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 		return false, ctrl.Result{}, nil
 	}
 	if !drift.needsChange() {
+		r.withdrawSettledScaling(ctx, q, placements, drift)
 		return false, ctrl.Result{}, nil
 	}
 	// Tuning admission (#15 RC): no new voter is admitted — a learner
@@ -1137,6 +1138,112 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
 		"membership matches the target placement")
 	return false, ctrl.Result{}, nil
+}
+
+// membershipScalingReasons are the Scaling=True reasons only the
+// membership phase writes: the holds it leaves standing while a membership
+// change is in flight.
+var membershipScalingReasons = map[string]bool{
+	"Scaling":                        true,
+	"AwaitingScheduling":             true,
+	"AwaitingDestinationProbe":       true,
+	"AwaitingDestinationEnforcement": true,
+	reasonAwaitingHealthyQuorum:      true,
+}
+
+// withdrawSettledScaling clears a Scaling=True hold the membership phase
+// left standing once the change it waited on no longer exists: an
+// admission withdrawn from target before it reached raft (its destination
+// plane healed, the selector dropped it) leaves no drift, and the phase's
+// no-change return never revisited the condition, so notEvacuable refused
+// every later evacuation with "scaling in progress" and held the
+// auto-replacement. The caller has just listed the membership
+// linearizably and found nothing to add, promote or remove.
+//
+// The hold is withdrawn only on positive evidence that the voters ARE the
+// settled target: every listed voter matched by its own started name, one
+// per active placement and no learner; no retiree, successor, unresolved
+// in-place step or unreadable plane, each member projected, bootstrapped
+// and serving; target and current naming the same members at the desired
+// count; no membership backoff outstanding; and a fresh read of the object
+// at the same generation and placement, carrying neither a drift-restart
+// nor an in-place intent. Anything short of that keeps the condition as
+// it is. Absent, False or non-membership conditions are never written.
+func (r *EtcdClusterReconciler) withdrawSettledScaling(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement, drift membershipDrift) {
+
+	cond := meta.FindStatusCondition(q.Status.Conditions, conditionScaling)
+	if cond == nil || cond.Status != metav1.ConditionTrue || !membershipScalingReasons[cond.Reason] {
+		return
+	}
+	if !membershipSettled(q, placements, drift) || r.membershipBackoff.remaining(clusterKey(q)) > 0 {
+		return
+	}
+	var live etcdclusterv1alpha1.EtcdCluster
+	if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+		logf.FromContext(ctx).V(1).Info("Kept the Scaling condition: the EtcdCluster could not be re-read", "error", err)
+		return
+	}
+	if live.Generation != q.Generation || driftRestartPending(&live) {
+		return
+	}
+	if _, pending, _ := parseInPlaceIntent(&live); pending {
+		return
+	}
+	if !samePlacementSet(live.Status.Placement.Current, q.Status.Placement.Current) ||
+		!samePlacementSet(live.Status.Placement.Target, q.Status.Placement.Target) {
+		return
+	}
+	logf.FromContext(ctx).Info("Withdrew stale Scaling condition", "reason", cond.Reason)
+	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
+		fmt.Sprintf("membership matches the target placement; the stale %s hold was withdrawn", cond.Reason))
+}
+
+// membershipSettled reports whether a no-change listing names exactly the
+// settled target (withdrawSettledScaling): one started voter per active
+// placement, no learner, and every placement a projected, bootstrapped,
+// serving member of a target equal to current at the desired count.
+func membershipSettled(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement, drift membershipDrift) bool {
+	active := activePlacements(placements)
+	if len(active) == 0 || len(active) != len(placements) || len(active) != int(effectiveDesiredMembers(q)) {
+		return false
+	}
+	if drift.needsChange() || drift.learnerCount != 0 || drift.voterCount != len(active) || drift.namedVoters != len(active) {
+		return false
+	}
+	if successorInFlight(placements) {
+		return false
+	}
+	for _, p := range active {
+		if p.Unreachable || p.StepUnresolved || !p.Exists || !p.Bootstrapped || !p.Serving {
+			return false
+		}
+	}
+	current, target := q.Status.Placement.Current, q.Status.Placement.Target
+	return len(current) == len(active) && samePlacementSet(current, target)
+}
+
+// samePlacementSet reports whether a and b name the same (plane, member)
+// entries, in any order, each exactly once.
+func samePlacementSet(a, b []etcdclusterv1alpha1.PlacementMember) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[[2]string]bool, len(a))
+	for _, pm := range a {
+		set[[2]string{pm.Name, pm.Member}] = true
+	}
+	if len(set) != len(a) {
+		return false
+	}
+	for _, pm := range b {
+		k := [2]string{pm.Name, pm.Member}
+		if !set[k] {
+			return false
+		}
+		delete(set, k)
+	}
+	return len(set) == 0
 }
 
 // reasonQuorumUnknown is the ConditionQuorumLost reason of an

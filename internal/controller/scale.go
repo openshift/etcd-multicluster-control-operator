@@ -53,6 +53,10 @@ type membershipDrift struct {
 	toRemove     []*etcdserverpb.Member // live members expected nowhere (shrink targets, orphan learners)
 	voterCount   int
 	learnerCount int
+	// namedVoters counts the voters matched by their own started name, not
+	// by a peer URL alone: the settled-roster check of
+	// withdrawSettledScaling reads it.
+	namedVoters int
 }
 
 func (d membershipDrift) needsChange() bool {
@@ -86,6 +90,7 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 		if m.Name != "" {
 			p, found = expectedByName[m.Name]
 		}
+		byName := found
 		if !found {
 			for _, u := range m.PeerURLs {
 				if p, found = expectedByURL[u]; found {
@@ -103,6 +108,9 @@ func classifyMembership(members []*etcdserverpb.Member, placements []memberPlace
 		} else {
 			covered[p.Member] = true
 			drift.voterCount++
+			if byName {
+				drift.namedVoters++
+			}
 		}
 	}
 	for _, p := range placements {
