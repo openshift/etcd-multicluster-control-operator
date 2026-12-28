@@ -232,6 +232,13 @@ func (r *EtcdClusterReconciler) recordOnTransition(q *etcdclusterv1alpha1.EtcdCl
 // post-flip), or a placement admission still converging (target holds a
 // plane current has not reached).
 func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) bool {
+	// A pending drift restart (#68) is the one disruption the quorum runs:
+	// the gate reads the durable record, never the DriftRolling
+	// condition's status, so a restart whose member's return is unproven
+	// is never leapfrogged by a replacement.
+	if driftRestartPending(q) {
+		return true
+	}
 	if successorInFlight(placements) {
 		return true
 	}

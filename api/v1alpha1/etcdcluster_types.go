@@ -38,8 +38,12 @@ const ConditionPlacementVerified = "PlacementVerified"
 // majority of answering members (#21, ADR-0052): recovery is a gated,
 // runbooked human procedure (a per-object paused annotation plus a
 // release-blocking runbook), never an automatic action. False carries the
-// reason the quorum holds (QuorumIntact). A quorum that has never
-// bootstrapped reports nothing here: bootstrapping is not quorum loss.
+// reason the quorum holds (QuorumIntact). Unknown carries
+// QuorumEvidenceIncomplete while a drift restart is pending on a record
+// that never measured its voting roster and the membership does not
+// answer: no majority can be counted, so neither loss nor health is
+// stated. A quorum that has never bootstrapped reports nothing here:
+// bootstrapping is not quorum loss.
 const ConditionQuorumLost = "QuorumLost"
 
 // ConditionAutoReplacement reports the automatic failure response's state

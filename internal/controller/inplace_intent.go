@@ -148,25 +148,31 @@ func (r *EtcdClusterReconciler) clearInPlaceIntent(ctx context.Context, q *etcdc
 }
 
 // patchInPlaceIntent writes (value non-nil) or removes (nil) the intent
-// annotation with a JSON merge patch of that one key. The patch carries no
-// resourceVersion precondition, so it cannot lose an optimistic-concurrency
-// conflict and needs no retry, and it touches nothing else on the object.
-//
-// q is the pass's working copy, and its status may hold changes the pass
-// has not persisted yet, so it is never replaced by the patch response:
-// only the annotation is mirrored into it. Its resourceVersion advances to
-// the response's only when the server's status is still the one this pass
-// last saw (statusBases) — the next persistStatus then writes without a
-// conflict and still clobbers nothing. When another writer moved the status
-// since, the stale resourceVersion is kept on purpose: the next status write
-// conflicts and takes persistStatus's three-way merge, as it would have
-// without this patch.
+// annotation with a JSON merge patch of that one key.
 func (r *EtcdClusterReconciler) patchInPlaceIntent(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	value *string) error {
 
+	return r.patchQuorumAnnotation(ctx, q, inPlaceIntentAnnotation, value)
+}
+
+// patchQuorumAnnotation writes (value non-nil) or removes (nil) one
+// metadata annotation on the quorum with a JSON merge patch of that single
+// key — the unconditional writer the in-place intent (#56) uses; the
+// drift-restart intent goes through swapDriftIntent's compare-and-swap
+// instead (drift.go). The patch carries no resourceVersion precondition,
+// so it cannot lose an optimistic-concurrency conflict and needs no retry,
+// and it touches nothing else on the object.
+//
+// q is the pass's working copy, and its status may hold changes the pass
+// has not persisted yet, so it is never replaced by the patch response:
+// only the annotation is mirrored into it (mirrorQuorumMetadata carries
+// the resourceVersion rules).
+func (r *EtcdClusterReconciler) patchQuorumAnnotation(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	annotation string, value *string) error {
+
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]*string{inPlaceIntentAnnotation: value},
+			"annotations": map[string]*string{annotation: value},
 		},
 	})
 	if err != nil {
@@ -177,21 +183,35 @@ func (r *EtcdClusterReconciler) patchInPlaceIntent(ctx context.Context, q *etcdc
 	}
 	if err := r.Patch(ctx, server, client.RawPatch(types.MergePatchType, patch)); err != nil {
 		return fmt.Errorf("writing the %s annotation on EtcdCluster %s/%s: %w",
-			inPlaceIntentAnnotation, q.Namespace, q.Name, err)
+			annotation, q.Namespace, q.Name, err)
 	}
+	r.mirrorQuorumMetadata(q, server, annotation, value)
+	return nil
+}
+
+// mirrorQuorumMetadata folds a metadata-annotation write's response into
+// the pass's working copy q: the annotation itself, and the resourceVersion
+// only when the server's status is still the one this pass last saw
+// (statusBases) — the next persistStatus then writes without a conflict and
+// still clobbers nothing. When another writer moved the status since, the
+// stale resourceVersion is kept on purpose: the next status write conflicts
+// and takes persistStatus's three-way merge, as it would have without the
+// metadata write. Shared by the patch writer (in-place intent) and the CAS
+// writer (drift-restart intent).
+func (r *EtcdClusterReconciler) mirrorQuorumMetadata(q *etcdclusterv1alpha1.EtcdCluster,
+	server *etcdclusterv1alpha1.EtcdCluster, annotation string, value *string) {
 
 	if value == nil {
-		delete(q.Annotations, inPlaceIntentAnnotation)
+		delete(q.Annotations, annotation)
 	} else {
 		if q.Annotations == nil {
 			q.Annotations = map[string]string{}
 		}
-		q.Annotations[inPlaceIntentAnnotation] = *value
+		q.Annotations[annotation] = *value
 	}
 	if base := r.bases.base(q); base == nil || equality.Semantic.DeepEqual(server.Status, *base) {
 		q.ResourceVersion = server.ResourceVersion
 	}
-	return nil
 }
 
 // recoverInPlaceIntent finishes, or abandons, an in-place step that a pass
@@ -218,6 +238,19 @@ func (r *EtcdClusterReconciler) patchInPlaceIntent(ctx context.Context, q *etcdc
 //
 // An intent that cannot be decoded, or whose Dataplane is gone, can never
 // be finished: it is reported and cleared so it cannot wedge the quorum.
+//
+// The recovery runs before the pass resolves a pending drift restart
+// (#68), so it splits on what it writes. While a drift-restart record
+// stands — readable or not — the one destructive replay, deleting a live
+// latched predecessor, does not run: the predecessor keeps serving and the
+// pass continues, so the drift restart can still be proven and released;
+// the first pass after that resumes the step at the deletion. Everything
+// else still runs, because none of it disrupts a serving member: clearing
+// a spent, unlatched or unfinishable intent, waiting out a predecessor
+// already terminating, and creating the successor of a predecessor that is
+// already gone — which restores a missing member from its retained data,
+// where leaving it to the projection would recreate it as a plain shell
+// that does not keep that data.
 func (r *EtcdClusterReconciler) recoverInPlaceIntent(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (bool, error) {
 	intent, ok, err := parseInPlaceIntent(q)
 	if !ok {
@@ -280,6 +313,10 @@ func (r *EtcdClusterReconciler) recoverInPlaceIntent(ctx context.Context, q *etc
 	if !live.DeletionTimestamp.IsZero() {
 		log.V(1).Info("Waiting for the in-place predecessor's finalizer to release its retained data")
 		return true, nil
+	}
+	if driftRestartPending(q) {
+		log.Info("Held the in-place predecessor's deletion behind a pending drift restart")
+		return false, nil
 	}
 	if err := remote.Delete(ctx, &live); err != nil && !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("deleting Member %s during in-place recovery: %w", intent.Member, err)
