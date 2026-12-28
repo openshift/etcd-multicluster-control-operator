@@ -102,11 +102,12 @@ var _ = Describe("member read-back ports", func() {
 	})
 })
 
+// vipHost is a loopback endpoint host: the endpoint step's TCP probe is
+// refused at once.
+const vipHost = "127.0.0.1"
+
 var _ = Describe("External endpoint allocation", func() {
 	ctx := context.Background()
-
-	// A loopback host: the endpoint step's TCP probe is refused at once.
-	const vipHost = "127.0.0.1"
 
 	create := func(name, host string) *etcdclusterv1alpha1.EtcdCluster {
 		q := &etcdclusterv1alpha1.EtcdCluster{

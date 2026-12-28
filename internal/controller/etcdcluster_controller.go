@@ -40,6 +40,7 @@ import (
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awsnlb"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/endpointalloc"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/tuning"
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -119,6 +120,13 @@ type EtcdClusterReconciler struct {
 	// unset cache reports not-found and the pod-start stamp is the only
 	// version source.
 	measurements *measurementCache
+
+	// flagChecks is the image-and-args-keyed acceptance cache behind the
+	// tuning-flag preflight (#15 RC): acceptance is a pure function of the
+	// image and the resolved etcd args, so one entry serves every quorum.
+	// In-memory and rebuilt on operator restart by probing again. Nil-
+	// safe: an unset cache reports not-found and the probe runs per pass.
+	flagChecks *flagCache
 
 	// drift is the in-memory state of the coordinated drift rolls (#48,
 	// ADR-0042 §6.7 part 2): the per-quorum restart each is waiting on
@@ -305,6 +313,25 @@ type EtcdClusterReconciler struct {
 	// tests inject a deterministic one.
 	BackupNow func() time.Time
 
+	// MaintenanceNow is the clock the maintenance phase reads (#15): nil
+	// is time.Now; tests inject a deterministic one.
+	MaintenanceNow func() time.Time
+
+	// afterMaintenanceClaim runs inside the dispatch path once the defrag
+	// intent is claimed on the server and before the RPC's budget is
+	// derived (#15 CY): the window the claim's conflict retries consume,
+	// simulated in tests by advancing the injected clock. Nil does
+	// nothing; it is a test seam, never an operator knob.
+	afterMaintenanceClaim func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster)
+
+	// buildMaintenanceDriver builds the maintenance phase's endpoint
+	// driver (#15): the same consumer client certificate the health probe
+	// uses, pinned to this pass's settled member endpoints. Tests inject
+	// a fake so the defrag cycle runs without a live quorum; nil builds
+	// the clientv3 client from the quorum's client Secret.
+	buildMaintenanceDriver func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+		placements []memberPlacement) (maintenanceDriver, error)
+
 	// backupBackoff paces a failed backup Job's retry (#6): per-quorum
 	// hold, so a misconfigured bucket never spin-loops Jobs. Zero value
 	// works.
@@ -396,6 +423,29 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, fmt.Errorf("cannot resolve the management cluster identity for quorum %s/%s: fleet-global names are derived from it (#54, ADR-0049)", quorum.Namespace, quorum.Name)
 	}
 	r.recordFleetIdentity(ctx, &quorum)
+
+	// Tuning adoption (#15): establish the durable discriminator — Baseline
+	// or Legacy — before anything is placed or projected, so every member
+	// this pass creates carries the same decision and no later heuristic
+	// can flip it.
+	if err := r.adoptTuning(ctx, &quorum); err != nil {
+		log.Error(err, "Failed to record the tuning adoption")
+		return ctrl.Result{}, err
+	}
+
+	// The persisted defrag intent holds every other phase (#15 RC): while
+	// a defragment may still be running — whatever the maintenance mode —
+	// nothing else may act disruptively on the quorum: not membership,
+	// not scale, not in-place recovery, not drift, not updates, not
+	// backup. Past its deadline the intent resolves into the durable
+	// recovery hold, which holds the pass the same way until the affected
+	// voter shows fresh positive evidence; only then does the pass continue.
+	// A held pass still reports what the quorum answers now — read-only,
+	// QuorumLost and the survivors' telemetry (observeHeldQuorum).
+	if res, handled := r.reconcileMaintenanceGate(ctx, &quorum); handled {
+		r.observeHeldQuorum(ctx, &quorum)
+		return res, nil
+	}
 
 	targetGroupARN, proceed, res, err := r.reconcileEndpointTier(ctx, &quorum)
 	if !proceed {
@@ -574,23 +624,68 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
 
-	// Backup (#6, ADR-0055): only a healthy quorum with a leader is
-	// snapshotted, so the phase runs here, after the health gate cleared.
-	// A requeue it asks for (a Job still running, a failure backoff)
-	// overrides the steady-state cadence.
-	if requeue, err := r.reconcileBackup(ctx, &quorum); err != nil {
-		return ctrl.Result{}, err
-	} else if requeue > 0 {
-		return ctrl.Result{RequeueAfter: requeue}, nil
+	// Backup (#6, ADR-0055) and hub-coordinated defrag maintenance (#15):
+	// the operational phases of a healthy steady quorum, then the steady
+	// state's cleanup and cadence.
+	return r.steadyPass(ctx, &quorum, placements)
+}
+
+// steadyPass finishes a healthy steady pass (#6, #15): the operational
+// phases run — backup first, maintenance second; a backup Job in flight,
+// including one the backup phase just created this pass, holds the
+// maintenance, and the maintenance's own in-flight intent holds a due
+// backup, so a defragment and a snapshot never overlap, in either
+// direction — then the pass cleans up projections left on retired planes
+// and returns the phases' own requeue when they asked for one, the
+// steady-state cadence otherwise. A requeue the phases asked for (a Job
+// still running, a step's recovery gap, an intent wait or a cool-down)
+// overrides the steady-state cadence whether the phases let the pass
+// continue (proceed=true) or carried the result themselves
+// (proceed=false): an intent's deadline or a cool-down's remaining minutes
+// must never be re-polled at the steady cadence.
+func (r *EtcdClusterReconciler) steadyPass(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (ctrl.Result, error) {
+
+	res, proceed, err := r.reconcileOperationalPhases(ctx, q, placements)
+	if !proceed {
+		return res, err
 	}
 
 	// Steady state: clean up projections left on retired planes. Removal
 	// skips namespace deletion when a plane is unreachable; a plane that
 	// returns (or a same-size replacement's retired plane) gets cleaned
 	// here on a later reconcile (ADR-0021).
-	r.cleanupRetiredPlanes(ctx, &quorum)
+	r.cleanupRetiredPlanes(ctx, q)
 
+	if res.RequeueAfter > 0 {
+		return res, nil // the operational phase's own cadence wins
+	}
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// reconcileOperationalPhases runs the pass's operational phases on a
+// healthy steady quorum (#6, #15): the backup first, the hub-coordinated
+// defrag maintenance second. The two coordinate in both directions — a
+// backup Job in flight, including one the backup phase created moments
+// ago in this same pass, holds the maintenance, and a maintenance
+// defragment in flight holds a due backup — so a snapshot and a
+// defragment never overlap on one quorum, and neither starves the other:
+// every hold is bounded. proceed=false carries the requeue the caller
+// returns unchanged.
+func (r *EtcdClusterReconciler) reconcileOperationalPhases(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (ctrl.Result, bool, error) {
+
+	if requeue, err := r.reconcileBackup(ctx, q); err != nil {
+		return ctrl.Result{}, false, err
+	} else if requeue > 0 {
+		return ctrl.Result{RequeueAfter: requeue}, true, nil
+	}
+	if requeue, err := r.reconcileMaintenance(ctx, q, placements); err != nil {
+		return ctrl.Result{}, false, err
+	} else if requeue > 0 {
+		return ctrl.Result{RequeueAfter: requeue}, true, nil
+	}
+	return ctrl.Result{}, true, nil
 }
 
 // reconcilePause implements the #21 recovery-pause gate: while the
@@ -744,7 +839,7 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 	// included: the runbook picks the recovery source from them.
 	applySnapshotTelemetry(&status, snap)
 	if bootstrapped {
-		r.reportQuorumLost(ctx, q, &status, snap, placements)
+		r.reportQuorumVerdict(ctx, q, &status, snap, placements)
 	}
 	// The automatic failure response (#24): classify the dead members and
 	// respond per the effective mode, behind the quorum-loss floor. A
@@ -778,19 +873,11 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 		mirrorCondition(q, &status, conditionUpdating)
 	}
 
-	if snap.QuorumLost && bootstrapped {
-		// Recovery is a gated, runbooked human procedure (#21): the pass
-		// reports the floor and waits.
-		q.Status = status
-		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "QuorumLost",
-			quorumLostMessage(&status, snap, placements))
-		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeueSteady}}
-	}
-	if snap.QuorumUnknown && bootstrapped {
+	if snap.QuorumUnknown && snap.RosterUnmeasured && bootstrapped {
 		// A pending drift restart whose record never measured its voting
 		// roster, with no listing from the expected cluster (#68): neither
 		// loss nor health can be stated, so neither is — QuorumLost reads
-		// Unknown (reportQuorumLost) and so does QuorumHealthy, never a
+		// Unknown (reportQuorumVerdict) and so does QuorumHealthy, never a
 		// stale True. The pass ends here, as the loss floor's does; the
 		// drift resolution earlier in the pass keeps running, and the
 		// first pass with fresh evidence — a listing that names the
@@ -800,11 +887,35 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 			quorumEvidenceIncompleteMessage)
 		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeuePKI}}
 	}
+	if bootstrapped && (snap.QuorumLost || snap.QuorumUnknown) {
+		// A lost quorum is a gated, runbooked human procedure (#21): the
+		// pass reports the floor and waits. An UNKNOWN verdict holds the
+		// pass the same way (#15 CY): evidence that cannot be attributed
+		// is neither a known loss nor permission to act, and every fleet
+		// action below needs a proven quorum — the pass reports Unknown
+		// and waits for evidence that decides. A pending drift restart
+		// (#68) keeps its return-proof cadence: the resolution earlier in
+		// the pass re-probes the target on every pass, so the hold is
+		// re-judged at the restart's poll, never the steady one.
+		q.Status = status
+		if snap.QuorumLost {
+			setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "QuorumLost",
+				quorumLostMessage(&status, snap, placements))
+		} else {
+			setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionUnknown, reasonQuorumUnknown,
+				quorumUnknownMessage(&status, snap, placements))
+		}
+		requeue := requeueSteady
+		if snap.QuorumUnknown && driftRestartPending(q) {
+			requeue = requeuePKI
+		}
+		return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeue}}
+	}
 	if !allReady {
 		// A drift restart the quorum is waiting on (#68) reads here as a
 		// not-ready member: its endpoint's silence is the restart's own
 		// window, not an established loss. A serving majority with a
-		// leader is fresh proof the quorum holds (quorumLostOf), so the
+		// leader is fresh proof the quorum holds (quorumVerdictOf), so the
 		// pass reports the wait instead of flipping QuorumHealthy to
 		// False/Unhealthy — no fresh proof for the one member, no loss
 		// for the quorum. The stale QuorumHealthy=True that survives the
@@ -828,7 +939,7 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 					"Waiting for member %s to return from its drift restart before the next", intent.Member))
 			}
 			mirrorCondition(q, &status, conditionDriftRolling)
-			q.Status = status
+			r.publishDriftWait(ctx, q, &status, snap, placements)
 			return healthPhase{status: status, handled: true, result: ctrl.Result{RequeueAfter: requeuePKI}}
 		}
 		drive()
@@ -846,6 +957,12 @@ func (r *EtcdClusterReconciler) observeAndProbeHealth(ctx context.Context,
 		drive()
 		return reportUnhealthy(requeueSteady)
 	}
+	// The MembersReady verdict this phase persisted directly on the live
+	// object must survive the caller's wholesale status assignment (#15):
+	// the copy under construction predates the write, and without the
+	// mirror the steady pass's final persist would drop the condition the
+	// runbooks read — the same shape as mirrorCondition's other callers.
+	mirrorCondition(q, &status, conditionMembersReady)
 	return healthPhase{status: status, snap: snap}
 }
 
@@ -885,6 +1002,20 @@ func (r *EtcdClusterReconciler) pvcDebounce() time.Duration {
 // learner entry exists. An unreachable quorum (fresh bootstrap or outage)
 // leaves the phase skipped — the health gate surfaces real outages.
 //
+// This phase runs BEFORE the pass's health probe, so its mutation verbs
+// (learner registration, promotion, member removal, the retiree and
+// dead-predecessor exceptions) are positively gated on the authoritative
+// membership listing itself (#15 CY): the client asks for a LINEARIZABLE
+// MemberList, which cannot succeed without a serving majority of this
+// quorum, and that listing is the same roster the health snapshot
+// attributes every per-endpoint answer through. A failed listing skips
+// the phase — no membership change runs on a quorum whose voting majority
+// cannot be proven. The documented exceptions hold by construction: a
+// founding quorum has no raft to list (the founders bootstrap through
+// projection, never through a membership verb), a restoring quorum's
+// single founding member is its own majority (ADR-0052 D4), and a healthy
+// learner promotion only ever runs behind a successful listing.
+//
 // The mutations an unhealthy cluster refuses are paced by the per-quorum
 // exponential backoff of #31 (Defect C): before dialing, an outstanding
 // wait is held as Scaling=True/AwaitingHealthyQuorum (written once per
@@ -908,11 +1039,41 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	key := clusterKey(q)
 	drift, err := r.membershipDrift(ctx, q, activePlacements(placements))
 	if err != nil {
+		// The fall-through is safe for founders only (#15): the projection
+		// phase below runs the destination gate itself for every member a
+		// bootstrapped quorum does not hold yet, so a skipped membership
+		// phase can no longer project a spare shell onto an unproven plane
+		// and let its existence count as permission on the next pass.
 		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
 		return false, ctrl.Result{}, nil
 	}
 	if !drift.needsChange() {
 		return false, ctrl.Result{}, nil
+	}
+	// Tuning admission (#15 RC): no new voter is admitted — a learner
+	// registered, or one promoted — under a target the guards refuse: an
+	// illegal quota reduction, a TLS lowering, or a priority class the
+	// admitting plane does not carry. The refusal blocks the membership
+	// phase the same way it blocks a roll, before anything is disturbed.
+	target, err := effectiveTargetOf(q)
+	if err != nil {
+		msg := fmt.Sprintf("the tuning policy does not resolve: %v", err)
+		r.record(q, "Warning", "InvalidSpec", msg)
+		setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "InvalidSpec", msg)
+		return true, ctrl.Result{RequeueAfter: requeueSteady}, nil
+	}
+	admitting := append([]memberPlacement{}, drift.toAdd...)
+	for name := range drift.toPromote {
+		if p := placementOfMember(placements, name); p != nil {
+			admitting = append(admitting, *p)
+		}
+	}
+	blocked, err := r.guardTuningAdmission(ctx, q, placements, target, admitting)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if blocked {
+		return true, ctrl.Result{RequeueAfter: requeueSteady}, nil
 	}
 	if wait := r.membershipBackoff.remaining(key); wait > 0 {
 		holdMembershipBackoff(ctx, r, q, wait)
@@ -921,10 +1082,20 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "Scaling",
 		fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
 			len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
-	if err := r.reconcileMembership(ctx, q, activePlacements(placements)); err != nil {
+	if err := r.reconcileMembership(ctx, q, placements, activePlacements(placements)); err != nil {
 		if errors.Is(err, errAwaitingScheduling) {
 			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
 				"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
+			return true, ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
+		if errors.Is(err, errDestinationProbing) {
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "AwaitingDestinationProbe",
+				"Probing a destination Dataplane with a canary before a member is placed onto it; no learner is projected and no retiree removed until the plane proves it can run what the member would run")
+			return true, ctrl.Result{RequeueAfter: requeuePKI}, nil
+		}
+		if errors.Is(err, errDestinationEnforcement) {
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "AwaitingDestinationEnforcement",
+				"Waiting for a destination Dataplane to prove the joiner's scheduling constraint enforceable: the successor's Member must carry the architectures its evidence pinned and its rendered pod must hard-constrain them; no voter is removed and no learner is admitted until then")
 			return true, ctrl.Result{RequeueAfter: requeuePKI}, nil
 		}
 		if errors.Is(err, errMembershipBackoff) {
@@ -943,35 +1114,56 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	return false, ctrl.Result{}, nil
 }
 
-// reportQuorumLost sets the ConditionQuorumLost verdict (#21) and emits
-// the QuorumLost Warning exactly once per incident, on the transition.
-// The message is the runbook's starting point: every answering survivor
-// with its survivor telemetry, and every member that cannot be reached.
-// The verdict is written on the live object (setCondition) and mirrored
-// into the status under construction, so the caller's wholesale status
-// assignment cannot drop it.
-func (r *EtcdClusterReconciler) reportQuorumLost(ctx context.Context,
+// reasonQuorumUnknown is the ConditionQuorumLost reason of an
+// undecidable verdict (#15 CY): a majority of endpoints answered but the
+// answers cannot be attributed, or they disagree on the current leader —
+// never reported as a known loss, never permission to act.
+const reasonQuorumUnknown = "QuorumUnknown"
+
+// reportQuorumVerdict sets the ConditionQuorumLost verdict (#21, #15 CY)
+// and emits its Warning exactly once per incident, on the transition:
+// True/QuorumLost for an established loss, Unknown/QuorumUnknown for
+// evidence that cannot decide, Unknown/QuorumEvidenceIncomplete while a
+// pending drift restart's record measured no roster and no listing names
+// the cluster (#68, no event: the restart's own reporting carries it), and
+// False/QuorumIntact for a proven majority.
+// The lost message is the runbook's starting point: every answering
+// survivor with its survivor telemetry, and every member that cannot be
+// reached. The unknown message preserves the attribution and
+// leader-disagreement evidence and the learner count, so the ambiguity is
+// named, not folded into a generic verdict. Both are written on the live
+// object (setCondition) and mirrored into the status under construction,
+// so the caller's wholesale status assignment cannot drop them.
+func (r *EtcdClusterReconciler) reportQuorumVerdict(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster, status *etcdclusterv1alpha1.EtcdClusterStatus,
 	snap *healthSnapshot, placements []memberPlacement) {
 
-	if snap.QuorumUnknown {
+	switch {
+	case snap.QuorumLost:
+		msg := quorumLostMessage(status, snap, placements)
+		r.warnOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
+			"QuorumLost", msg)
+		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost", msg)
+	case snap.QuorumUnknown && snap.RosterUnmeasured:
 		// #68: a pending drift restart with no measured roster and no
 		// listing — a stale True is withdrawn, and False is not claimed.
 		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionUnknown,
 			reasonQuorumEvidenceIncomplete, quorumEvidenceIncompleteMessage)
-		mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
-		return
-	}
-	if !snap.QuorumLost {
+	case snap.QuorumUnknown:
+		msg := quorumUnknownMessage(status, snap, placements)
+		r.warnOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionUnknown,
+			reasonQuorumUnknown, reasonQuorumUnknown, msg)
+		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost,
+			metav1.ConditionUnknown, reasonQuorumUnknown, msg)
+	case snap.RosterObserved:
+		// #68: the measured roster attributed the answers; the listing did
+		// not answer. Intact is the observation, nothing more.
+		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionFalse, "QuorumIntact",
+			"A majority of the pending drift restart's recorded voters answers for the recorded cluster with one recorded leader; the membership could not be listed")
+	default:
 		setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionFalse, "QuorumIntact",
 			"The quorum holds a serving majority with a leader")
-		mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
-		return
 	}
-	msg := quorumLostMessage(status, snap, placements)
-	r.warnOnTransition(q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost",
-		"QuorumLost", msg)
-	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionQuorumLost, metav1.ConditionTrue, "QuorumLost", msg)
 	mirrorCondition(q, status, etcdclusterv1alpha1.ConditionQuorumLost)
 }
 
@@ -983,18 +1175,104 @@ func (r *EtcdClusterReconciler) reportQuorumLost(ctx context.Context,
 func quorumLostMessage(status *etcdclusterv1alpha1.EtcdClusterStatus,
 	snap *healthSnapshot, placements []memberPlacement) string {
 
+	return fmt.Sprintf("quorum lost: no majority of %d members answers with a leader; survivors: [%s]; unreachable: [%s]; follow the quorum-loss recovery runbook",
+		len(status.MemberStatuses)+countUnplacedUnreachable(placements, status),
+		strings.Join(quorumLostSurvivors(status, snap), ", "),
+		strings.Join(quorumLostUnreachable(status, snap, placements), ", "))
+}
+
+// quorumUnknownMessage composes the Unknown verdict's report (#15 CY): the
+// evidence that cannot decide, preserved — the attribution failure, any
+// leader disagreement, the learner count the majority basis excluded —
+// alongside the same survivor and unreachable enumeration the lost report
+// carries, so a human can see both what answered and why the answers
+// could not be trusted. The pass holds; the next pass re-probes.
+func quorumUnknownMessage(status *etcdclusterv1alpha1.EtcdClusterStatus,
+	snap *healthSnapshot, placements []memberPlacement) string {
+
+	why := "the quorum's state cannot be decided from the answers"
+	if snap.AttributionErr != nil {
+		why = fmt.Sprintf("the answering endpoints cannot be attributed to a voter of this quorum: %v", snap.AttributionErr)
+	} else if snap.IdentityErr != nil {
+		why = fmt.Sprintf("the answers disagree on the quorum's leadership: %v", snap.IdentityErr)
+	}
+	learners := ""
+	if snap.Learners > 0 {
+		learners = fmt.Sprintf("; %d learner answer(s) never count toward the majority", snap.Learners)
+	}
+	return fmt.Sprintf("quorum state unknown: %s%s; survivors: [%s]; unreachable: [%s]; no action runs on evidence it cannot attribute — the pass waits for the next probe",
+		why, learners,
+		strings.Join(quorumLostSurvivors(status, snap), ", "),
+		strings.Join(quorumLostUnreachable(status, snap, placements), ", "))
+}
+
+// publishDriftWait stores the status a pass that waits on a pending drift
+// restart (#68) built: this probe's member statuses, endpoints and survivor
+// telemetry, written like every other handled branch of the health phase.
+// The condition writes before it saved the live object while it still held
+// the previous pass's statuses, so assigning the status under construction
+// alone would publish nothing. The conditions this phase set on the live
+// object are mirrored first so the assignment cannot drop them; the status
+// write never touches metadata, and a conflicted retry merges per field
+// against the pass's base (mergeStatus), keeping a concurrent maintenance
+// owner's state and every condition this pass did not change.
+//
+// A majority observed only through the restart's recorded roster — the
+// listing failed (snap.RosterObserved) — proves the QuorumLost floor
+// intact, never health: QuorumHealthy reads Unknown in the same write, the
+// value a pass without a listing reported before, so a stale True is never
+// left standing as permission to act.
+func (r *EtcdClusterReconciler) publishDriftWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot, placements []memberPlacement) {
+
+	mirrorCondition(q, status, conditionMembersReady)
+	q.Status = *status
+	if snap.RosterObserved {
+		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionUnknown, reasonQuorumUnknown,
+			rosterObservedHealthMessage(status, snap, placements))
+		return
+	}
+	if err := r.persistStatus(ctx, q); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to update EtcdCluster status")
+	}
+}
+
+// rosterObservedHealthMessage is the QuorumHealthy message of a pass whose
+// QuorumLost floor reads intact only from a pending drift restart's
+// recorded roster (#68): the membership could not be listed, so health is
+// not stated and nothing acts on it.
+func rosterObservedHealthMessage(status *etcdclusterv1alpha1.EtcdClusterStatus,
+	snap *healthSnapshot, placements []memberPlacement) string {
+
+	return fmt.Sprintf("quorum health unknown: the membership could not be listed; a majority of the pending drift restart's recorded voters answers with one recorded leader, which keeps the quorum-loss floor intact but is neither proof of health nor permission to act; survivors: [%s]; unreachable: [%s]",
+		strings.Join(quorumLostSurvivors(status, snap), ", "),
+		strings.Join(quorumLostUnreachable(status, snap, placements), ", "))
+}
+
+// quorumLostSurvivors and quorumLostUnreachable enumerate the answering
+// survivors and the unreachable members for the lost and unknown reports.
+func quorumLostSurvivors(status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot) []string {
 	alive := make([]string, 0, len(status.MemberStatuses))
-	dead := make([]string, 0, len(status.MemberStatuses))
-	answer := func(ep string) *statusEpi { return snap.Details[ep] }
 	for i := range status.MemberStatuses {
 		ms := &status.MemberStatuses[i]
-		if d := answer(ms.ClientEndpoint); d != nil {
+		if d := snap.Details[ms.ClientEndpoint]; d != nil {
 			alive = append(alive, fmt.Sprintf("%s@%s term=%d index=%d rev=%d (etcd %s)",
 				ms.Name, ms.DataPlane, d.RaftTerm, d.RaftIndex, d.Revision, d.Version))
-			continue
 		}
-		dead = append(dead, fmt.Sprintf("%s@%s (endpoint %s unreachable)",
-			ms.Name, ms.DataPlane, ms.ClientEndpoint))
+	}
+	return alive
+}
+
+func quorumLostUnreachable(status *etcdclusterv1alpha1.EtcdClusterStatus,
+	snap *healthSnapshot, placements []memberPlacement) []string {
+
+	dead := make([]string, 0, len(status.MemberStatuses))
+	for i := range status.MemberStatuses {
+		ms := &status.MemberStatuses[i]
+		if snap.Details[ms.ClientEndpoint] == nil {
+			dead = append(dead, fmt.Sprintf("%s@%s (endpoint %s unreachable)",
+				ms.Name, ms.DataPlane, ms.ClientEndpoint))
+		}
 	}
 	for _, p := range placements {
 		if !p.Unreachable {
@@ -1003,9 +1281,7 @@ func quorumLostMessage(status *etcdclusterv1alpha1.EtcdClusterStatus,
 		dead = append(dead, fmt.Sprintf("%s@%s (data plane unreachable; last known address %s)",
 			p.Member, p.DataPlane, memberPeerURL(p)))
 	}
-	return fmt.Sprintf("quorum lost: no majority of %d members answers with a leader; survivors: [%s]; unreachable: [%s]; follow the quorum-loss recovery runbook",
-		len(status.MemberStatuses)+countUnplacedUnreachable(placements, status),
-		strings.Join(alive, ", "), strings.Join(dead, ", "))
+	return dead
 }
 
 // countUnplacedUnreachable counts the unreachable placements no member
@@ -1031,12 +1307,19 @@ func (r *EtcdClusterReconciler) beforeResolution(ctx context.Context, q *etcdclu
 	if err := r.rememberDataplanes(ctx, q); err != nil {
 		return false, ctrl.Result{}, err
 	}
-	requeue, err := r.recoverInPlaceIntent(ctx, q)
+	pinnedHold := false
+	requeue, err := r.recoverInPlaceIntentReporting(ctx, q, &pinnedHold)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to recover an interrupted in-place replacement")
 		return false, ctrl.Result{}, err
 	}
 	if requeue {
+		if pinnedHold {
+			// A pinned rollback's new delete is held for fresh evidence: the
+			// pass ends, but it still reports what the quorum answers now —
+			// read-only (observeHeldQuorum).
+			r.observeHeldQuorum(ctx, q)
+		}
 		return false, ctrl.Result{RequeueAfter: requeueInPlaceRecovery}, nil
 	}
 	return true, ctrl.Result{}, nil
@@ -1315,6 +1598,13 @@ func (r *EtcdClusterReconciler) validate(q *etcdclusterv1alpha1.EtcdCluster) err
 	if q.Spec.Endpoint.Provider != etcdclusterv1alpha1.EndpointProviderAWSNLB && q.Spec.Endpoint.Host == "" {
 		return fmt.Errorf("spec.endpoint.host is required unless spec.endpoint.provider is aws-nlb")
 	}
+	// The tuning policy (#15): the same resolution the projection and the
+	// roll run, fail closed — a quantity that cannot be rendered exactly
+	// in the member contract's units, or a value outside its bounds, is a
+	// terminal InvalidSpec, never a silent rounding.
+	if errs := tuning.Validate(q.Spec.Tuning); len(errs) > 0 {
+		return fmt.Errorf("spec.tuning is invalid: %w", errs.ToAggregate())
+	}
 	return nil
 }
 
@@ -1494,6 +1784,9 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.measurements == nil {
 		r.measurements = newMeasurementCache()
+	}
+	if r.flagChecks == nil {
+		r.flagChecks = newFlagCache()
 	}
 	if r.drift == nil {
 		r.drift = newDriftTracker()

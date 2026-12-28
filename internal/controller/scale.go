@@ -152,9 +152,16 @@ func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclus
 // (ADR-0019): growth adds members one at a time through the learner flow
 // (add -> join -> catch up -> promote; ADR-0005's safe ordering), shrink
 // removes members one at a time with leader safety and a health gate
-// between steps.
+// between steps. all is the FULL placement list — retirees included — so
+// the destination gate can credit a plane that already hosts a settled
+// member of this quorum; placements is the active set the drift is
+// classified against. Every membership action on a plane that hosts no
+// settled member is gated first (#15 CY): a retiree is never removed, a
+// learner shell never projected and a learner never registered onto a
+// destination the canary has not proven for the image and args the new
+// member would run.
 func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) error {
+	all, placements []memberPlacement) error {
 
 	// Guard against stale snapshots: a spec change (e.g. a flip-back)
 	// queued behind this reconcile must not be fought by membership
@@ -162,7 +169,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// members a fresh shrink just removed, orphaning projections. Re-read
 	// and compare generations; the next reconcile re-classifies.
 	var live etcdclusterv1alpha1.EtcdCluster
-	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+	if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
 		return err
 	}
 	logf.FromContext(ctx).Info("membership phase",
@@ -186,20 +193,8 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// first. Safe: a down member contributes nothing, and its removal
 	// restores a fully healthy (smaller) quorum before the join proceeds.
 	// Healthy retirees keep join-first (ADR-0005/0021).
-	{
-		ml, err := cli.MemberList(ctx)
-		if err != nil {
-			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
-		}
-		drift := classifyMembership(ml.Members, placements)
-		for _, m := range drift.toRemove {
-			if memberReachable(ctx, cli, m) {
-				continue
-			}
-			if err := r.shrinkMember(ctx, q, cli, m, placements); err != nil {
-				return err
-			}
-		}
+	if err := r.removeUnreachableRetirees(ctx, q, cli, all, placements); err != nil {
+		return err
 	}
 
 	// Dead-predecessor exception of a same-plane replacement (#24,
@@ -227,8 +222,21 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		if pred != nil && memberReachable(ctx, cli, pred) {
 			continue // still serving: join-first, the overlap holds (ADR-0005)
 		}
+		// The dead predecessor leaves only for a successor whose destination
+		// is proven (#15 CY): its destination — plane and zone — is gated
+		// before the quorum shrinks for it (a legacy same-plane successor's
+		// plane by the retiree's presence only while the retiree SERVES, a
+		// tuned one by its own probe evidence). The successor's scheduling
+		// constraint must be enforceable too (#15): the quorum never shrinks
+		// for a joiner a destination cannot place as pinned.
 		if pred != nil {
-			if err := r.shrinkMember(ctx, q, cli, pred, placements); err != nil {
+			if err := r.gateDestination(ctx, q, all, p.DataPlane, p.Zone); err != nil {
+				return err
+			}
+			if err := r.enforceableDestination(ctx, q, p); err != nil {
+				return err
+			}
+			if err := r.shrinkMember(ctx, q, cli, pred, all, placements); err != nil {
 				return err
 			}
 		}
@@ -241,7 +249,11 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		}
 	}
 
-	// Grow (resume interrupted learners first, then new members).
+	// Grow (resume interrupted learners first, then new members). A member
+	// the quorum does not hold yet is placed onto its destination only
+	// behind the destination gate (#15 CY): the shell projection and the
+	// learner registration that follow both run after the plane proves it
+	// can run what the joiner would run.
 	for i := range placements {
 		p := &placements[i]
 		cctx, cancel := etcdCallCtx(ctx)
@@ -256,6 +268,9 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 				return err
 			}
 		} else if driftAdds(drift.toAdd, p.Member) {
+			if err := r.gateDestination(ctx, q, all, p.DataPlane, p.Zone); err != nil {
+				return err
+			}
 			if err := r.growMember(ctx, q, cli, p, 0, ml); err != nil {
 				return err
 			}
@@ -274,10 +289,97 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		if len(drift.toRemove) == 0 {
 			return nil
 		}
-		if err := r.shrinkMember(ctx, q, cli, drift.toRemove[0], placements); err != nil {
+		if err := r.shrinkMember(ctx, q, cli, drift.toRemove[0], all, placements); err != nil {
 			return err
 		}
 	}
+}
+
+// removeUnreachableRetirees runs the dead-retiree exception to join-first
+// ordering (ADR-0005/0021): etcd refuses to add members while a voting
+// member is down, so an unreachable member the expected set holds nowhere
+// leaves first — a down member contributes nothing, and its removal
+// restores a fully healthy (smaller) quorum before the join proceeds. A
+// retiree whose successor's destination is not yet proven is NOT removed
+// (#15 CY): removing it would shrink the quorum for a successor that may
+// never join there — the destination gate holds the removal until the
+// plane proves it can run what the successor would run.
+//
+// The successor is located by its record — successorPlacementOf, a same-plane
+// replacement's SuccessorOf annotation — AND, when it has none, by the
+// members waiting to join (#15): an ordinary selected target delta (a
+// gapped plane's replacement the selector admitted into target) carries
+// no successor-of annotation, yet its voter is retired exactly the same
+// way, so every destination a pending joiner would land on is proven —
+// and its scheduling constraint proven ENFORCEABLE (#15) — before the
+// quorum shrinks for it: a destination that drops the field or renders
+// its member without the hard arch constraints sees zero voter removals.
+// An unreachable learner holds no vote and its removal shrinks nothing:
+// it leaves without a destination gate.
+func (r *EtcdClusterReconciler) removeUnreachableRetirees(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, all, placements []memberPlacement) error {
+
+	ml, err := cli.MemberList(ctx)
+	if err != nil {
+		return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+	}
+	drift := classifyMembership(ml.Members, placements)
+	for _, m := range drift.toRemove {
+		if memberReachable(ctx, cli, m) {
+			continue
+		}
+		if !m.IsLearner {
+			// The voter's removal is ahead of a join: every destination a
+			// pending joiner would land on is proven and its scheduling
+			// constraint enforceable first (#15) — the record-named
+			// successor of a same-plane replacement and the ordinary target
+			// delta of a gap replacement alike. Each plane is gated exactly
+			// once per destination — plane and zone: a probe's evidence may
+			// not be cached (an in-memory cache rebuilt on restart), and a
+			// legacy destination probe consumes its one-shot pod when it
+			// answers — re-gating the same destination in one pass would
+			// re-probe and hold.
+			type destination struct{ plane, zone string }
+			gates := []destination{}
+			seen := map[destination]bool{}
+			gate := func(d destination) {
+				if d.plane != "" && !seen[d] {
+					seen[d] = true
+					gates = append(gates, d)
+				}
+			}
+			for _, add := range drift.toAdd {
+				gate(destination{add.DataPlane, add.Zone})
+			}
+			if s := successorPlacementOf(all, m.Name); s != nil {
+				gate(destination{s.DataPlane, s.Zone})
+			}
+			for _, d := range gates {
+				if err := r.gateDestination(ctx, q, all, d.plane, d.zone); err != nil {
+					return err
+				}
+			}
+			for _, add := range drift.toAdd {
+				if err := r.enforceableDestination(ctx, q, add); err != nil {
+					return err
+				}
+			}
+			// A resumed learner (toPromote) is a joiner too (#15): its
+			// promotion is gated below, and the quorum does not shrink for
+			// it either until its destination stands at the contract.
+			for name := range drift.toPromote {
+				if p := placementOfMember(placements, name); p != nil {
+					if err := r.enforceableDestination(ctx, q, *p); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := r.shrinkMember(ctx, q, cli, m, all, placements); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // growMember runs the learner flow for one member: adopt the address of the
@@ -299,6 +401,21 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 
 	member := p.Member
 	ref := etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}
+
+	// The admission and promotion gate (#15), ahead of both paths: the
+	// joiner's scheduling constraint must be PROVEN enforceable on its
+	// destination — the Member carries the pin its evidence produced, its
+	// rendered pod is bound to that Member by the renderer's own identity,
+	// hard-constrains the pin and sits on an eligible node — before the
+	// quorum gains OR promotes its learner. A fresh add (toAdd) and an
+	// interrupted learner resumed to promotion (toPromote) are gated alike:
+	// a learner registered before this contract existed is promoted only
+	// once its destination stands at it. A destination that drops the field
+	// or renders its member without the constraints admits and promotes
+	// nothing; a legacy joiner (no pin) passes untouched.
+	if err := r.enforceableDestination(ctx, q, *p); err != nil {
+		return err
+	}
 
 	if !p.adopted() {
 		if !p.observed() {
@@ -405,13 +522,40 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 // needed (etcd refuses leader removal) — to a voter the placements still
 // carry — then it is removed from etcd and its data-plane projection
 // (namespace, cascading the Member, pod, and copied Secrets) is deleted.
-// Gated on the remaining quorum being healthy with a leader.
+// all is the FULL placement list — retirees included — so the mutation
+// evidence gate can name the placements that remain for THIS removal step;
+// placements is the active set the removal is classified against. Gated up
+// front on the mutation evidence of #15 CY — a verified roster, distinct
+// independently responding surviving voters of the step's expected
+// placements and one credible common leader — and after the removal on the
+// remaining quorum being healthy with a leader.
 func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, m *etcdserverpb.Member, placements []memberPlacement) error {
+	cli quorumProbe, m *etcdserverpb.Member, all, placements []memberPlacement) error {
 
 	name := m.Name
 	if name == "" {
 		name = fmt.Sprintf("unnamed member %d", m.ID)
+	}
+
+	// The mutation evidence gate (#15 CY): a valid linearizable MemberList
+	// proves consensus, but removing a voter is a disruptive mutation, and
+	// a mutation needs more — distinct, independently responding, verified
+	// voting endpoints of the quorum the listing names, associated
+	// unambiguously with the placements that remain for this step and
+	// excluding the departing member itself (its aliases answer as it,
+	// never for the quorum it leaves), and one credible common leader. The
+	// threshold is the actual current voting roster minus the actual
+	// target; a listed voter no known placement holds counts in it but
+	// never supplies evidence, and a roster that would hold no voter but
+	// the target is never a quorum to mutate. Missing proof holds the
+	// removal and requeues through the membership backoff; it is never a
+	// proven loss. The step's survivors include the retirees a pass that
+	// skipped this engine dropped from the placement list
+	// (withRememberedRetirees): a 3 -> 1 shrink's later seat answers for the
+	// quorum its earlier step leaves even after status.placement.current no
+	// longer names it.
+	if err := mutationEvidenceFor(ctx, cli, m, stepSurvivorsOf(r.withRememberedRetirees(ctx, q, all), m)); err != nil {
+		return fmt.Errorf("%w: removing member %s: %w", errMembershipBackoff, name, err)
 	}
 
 	if lm, err := leaderOf(ctx, cli); err == nil && lm != nil && lm.ID == m.ID {
@@ -498,6 +642,107 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 	return fmt.Errorf("quorum did not stabilize after removing %s within %s", name, scaleGateTimeout)
 }
 
+// stepSurvivorsOf names the placements that remain for ONE removal step
+// (#15 CY): the full known placement list minus the placement the
+// departing member is — by name, or by peer URL, the identity contracts
+// classifyMembership holds (placementHoldsMember). A member the engine
+// knows nowhere (an orphan, a flipped predecessor) retires no placement:
+// every known placement remains for its step — the seats a
+// one-seat-at-a-time shrink removes LATER are still voters now, and their
+// answers are legitimate evidence for this step. The result is what the
+// mutation gate counts evidence through, never the threshold it is judged
+// against: equating it with the final desired placements would hold a
+// 3 -> 1 shrink's first step forever.
+func stepSurvivorsOf(all []memberPlacement, m *etcdserverpb.Member) []memberPlacement {
+	survivors := make([]memberPlacement, 0, len(all))
+	for _, p := range all {
+		if placementHoldsMember(p, m) {
+			continue
+		}
+		survivors = append(survivors, p)
+	}
+	return survivors
+}
+
+// withRememberedRetirees returns all plus the placements of the retirees
+// it no longer carries (#15 CY): status.placement.current lists settled
+// members only, so a pass that persists status while this engine is
+// skipped — a pending drift restart (#68), a membership listing that
+// failed — drops a queued scale-down's retirees from it while they are
+// still voters, and the next pass resolves no placement for them. Their
+// answers are then exactly the "later seat" evidence stepSurvivorsOf
+// counts for a one-seat-at-a-time shrink; without their placements the
+// gate would treat them as strays and hold the shrink on every pass.
+//
+// A retiree is restored only from the quorum's own record, never guessed:
+// a status.knownMembers entry (the persisted placement history: name, plane
+// and peer URL, never derived from spec) whose plane the target no longer
+// carries — a same-plane predecessor keeps its replacement record instead —
+// and whose Member, read fresh from that plane, exists and is not a
+// successor. A restored placement whose peer URL matches one all already
+// carries is skipped, so restoring never makes an ID ambiguous and never
+// takes evidence away. The restored placement is evidence identity only:
+// the mutation gate still binds it to a verified listed voter by name and
+// peer URL (rosterIDOfPlacement), still requires that voter's own answer,
+// and still judges against the actual roster; a listed voter no record
+// holds still supplies none.
+func (r *EtcdClusterReconciler) withRememberedRetirees(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	all []memberPlacement) []memberPlacement {
+
+	carried := make(map[string]bool, len(all))
+	urls := make(map[string]bool, 2*len(all))
+	for _, p := range all {
+		carried[p.Member] = true
+		for _, u := range []string{memberPeerURL(p), memberTargetPeerURL(p)} {
+			if u != "" {
+				urls[u] = true
+			}
+		}
+	}
+	out := slices.Clip(all)
+	ns := r.fleetNamespace(ctx, q)
+	for _, km := range q.Status.KnownMembers {
+		if km.MemberName == "" || km.DataPlane == "" || carried[km.MemberName] || planeInTarget(q, km.DataPlane) {
+			continue
+		}
+		carried[km.MemberName] = true
+		remote, err := r.dataplaneClient(ctx, km.DataPlane)
+		if err != nil {
+			continue // an unreadable plane restores nothing: no evidence either way
+		}
+		m, err := currentMember(ctx, remote, ns, km.MemberName)
+		if err != nil || m == nil || m.Annotations[successorOfAnnotation] != "" {
+			continue
+		}
+		p := placementOf(etcdclusterv1alpha1.PlacementMember{Name: km.DataPlane, Member: km.MemberName}, m)
+		p.Retiring = true
+		if urls[memberPeerURL(p)] || urls[memberTargetPeerURL(p)] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// placementHoldsMember reports whether the live raft member is the
+// placement: by name first — the identity the projected Member carries —
+// or by peer URL, the identity that survives a move (ADR-0036), the same
+// contracts classifyMembership holds.
+func placementHoldsMember(p memberPlacement, m *etcdserverpb.Member) bool {
+	if m.Name != "" && m.Name == p.Member {
+		return true
+	}
+	for _, u := range m.PeerURLs {
+		if u == "" {
+			continue
+		}
+		if u == memberPeerURL(p) || u == memberTargetPeerURL(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // memberReachable reports whether a live member answers Status on any of
 // its client URLs (bounded by the per-call timeout). It takes the
 // quorumProbe surface so the remove-first exceptions run against a test
@@ -559,4 +804,19 @@ func driftAdds(toAdd []memberPlacement, member string) bool {
 		}
 	}
 	return false
+}
+
+// successorPlacementOf returns the in-flight successor that replaces the
+// named member, nil when none exists (#15 CY): removing a retiree shrinks
+// the quorum for its successor, so the successor's destination — its plane
+// and its zone — must be proven before the retiree leaves. all is the full
+// placement list — the successor's record lives there even while its
+// predecessor is retiring.
+func successorPlacementOf(all []memberPlacement, member string) *memberPlacement {
+	for i := range all {
+		if all[i].SuccessorOf == member && !all[i].Retiring {
+			return &all[i]
+		}
+	}
+	return nil
 }

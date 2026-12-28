@@ -80,7 +80,7 @@ func leadershipProbe(leader uint64) *gateProbe {
 		m := voter(i, fmt.Sprintf("m%d", i), fmt.Sprintf("https://10.0.0.%d:2380", i))
 		m.ClientURLs = []string{fmt.Sprintf("https://10.0.0.%d:2379", i)}
 		g.members = append(g.members, m)
-		g.statuses[m.ClientURLs[0]] = &clientv3.StatusResponse{Leader: leader}
+		g.statuses[m.ClientURLs[0]] = voterStatus(i, leader)
 	}
 	return g
 }

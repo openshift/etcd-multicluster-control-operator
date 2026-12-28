@@ -288,6 +288,25 @@ func (r *EtcdClusterReconciler) reconcileBackup(ctx context.Context,
 	if wait := r.backupBackoff.remaining(key, now); wait > 0 {
 		return wait, nil // a failed run is still in its bounded backoff
 	}
+	// A maintenance action in flight holds a due backup (#15): a
+	// defragment and a snapshot never overlap on one quorum, in either
+	// direction. The intent is bounded by its deadline, so a due backup
+	// waits minutes at most — it never starves.
+	if a := q.Status.Maintenance.Action; a.Configured() && r.maintenanceNow().Before(a.Deadline.Time) {
+		return backupActiveRequeue, nil
+	}
+	// The durable recovery hold of an uncertain defrag outcome holds a due
+	// backup too (#15): the defragment may still be executing on the
+	// affected voter, so no snapshot may interleave it. The hold is released
+	// only by fresh, fully attributed evidence of the voting membership —
+	// the top-of-pass gate consumes it — never by elapsed time, and the
+	// cool-down that follows a VERIFIED recovery never blocks a backup: the
+	// hold above is a different state than cooling down. Presence is
+	// MaintenanceRecovery.Held — any recorded field holds, a partial record
+	// included — never a single field.
+	if q.Status.Maintenance.Recovery.Held() {
+		return backupActiveRequeue, nil
+	}
 	if !backupDue(q, now) {
 		return 0, nil
 	}

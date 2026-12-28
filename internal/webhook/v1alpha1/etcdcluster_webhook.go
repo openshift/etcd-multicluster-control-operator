@@ -30,6 +30,7 @@ import (
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awsbackup"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/tuning"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/version"
 )
 
@@ -64,7 +65,11 @@ func SetupEtcdClusterWebhookWithManager(mgr ctrl.Manager) error {
 // ADR-0036). spec.restore is immutable after creation (#6, ADR-0055):
 // a snapshot is a creation-time input, and the quorum it seeds must
 // never be re-seeded; its s3:// URL must also parse into a bucket and a
-// key the presigner could sign.
+// key the presigner could sign. spec.tuning (#15) is grammar-checked
+// against the same resolution the control operator runs — a quantity
+// that cannot be rendered exactly in the member contract's units is
+// rejected, never rounded — and its raftTiming pair is creation-time
+// and immutable, because a running quorum never mixes timing domains.
 type EtcdClusterCustomValidator struct{}
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
@@ -76,7 +81,10 @@ func (v *EtcdClusterCustomValidator) ValidateCreate(ctx context.Context, obj *et
 	if err := validateRestoreSpec(obj); err != nil {
 		return nil, err
 	}
-	return nil, validateShape(obj)
+	if err := validateShape(obj); err != nil {
+		return nil, err
+	}
+	return nil, validateTuningSpec(obj)
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type EtcdCluster.
@@ -87,6 +95,12 @@ func (v *EtcdClusterCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, err
 	}
 	if err := validateShape(newObj); err != nil {
+		return nil, err
+	}
+	if err := validateTuningSpec(newObj); err != nil {
+		return nil, err
+	}
+	if err := validateRaftTimingImmutable(oldObj, newObj); err != nil {
 		return nil, err
 	}
 	if err := validateFailureDomainImmutable(oldObj, newObj); err != nil {
@@ -257,6 +271,41 @@ func validateRestoreImmutable(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) e
 			field.Invalid(field.NewPath("spec", "restore"), newObj.Spec.Restore,
 				fmt.Sprintf("restore is immutable: it seeds the quorum at creation (was %s) and cannot be changed; delete and recreate the EtcdCluster to restore a different snapshot",
 					oldObj.Spec.Restore.URL)),
+		})
+}
+
+// validateTuningSpec grammar-checks spec.tuning (#15) against the one
+// resolution the control operator runs (internal/tuning): the exactness
+// of the quantity conversions — a CPU value that is not whole millicores
+// or a memory value that is not whole bytes is rejected, never rounded —
+// and, through the member contract's own validation, the numeric bounds,
+// the limits-at-least-requests rule and the TLS policy. The CRD's CEL
+// rules state the structural parts (enums, pair, allowlist); this is the
+// part that needs real quantity arithmetic. An omitted tuning validates
+// trivially.
+func validateTuningSpec(obj *etcdclusterv1alpha1.EtcdCluster) error {
+	if errs := tuning.Validate(obj.Spec.Tuning); len(errs) > 0 {
+		return apierrors.NewInvalid(etcdClusterGroupKind, obj.Name, errs)
+	}
+	return nil
+}
+
+// validateRaftTimingImmutable rejects any change of the Raft timing pair
+// after creation (#15): the pair is one timing domain for the whole
+// quorum's life, and mixed-timing rolls are not qualified, so changing
+// it means delete and recreate the EtcdCluster. An omitted pair is the
+// 100/1000 default, so adding or removing the explicit default is not a
+// change.
+func validateRaftTimingImmutable(oldObj, newObj *etcdclusterv1alpha1.EtcdCluster) error {
+	if oldObj.Spec.Tuning.RaftTiming == newObj.Spec.Tuning.RaftTiming {
+		return nil
+	}
+	return apierrors.NewInvalid(
+		etcdClusterGroupKind,
+		newObj.Name, field.ErrorList{
+			field.Invalid(field.NewPath("spec", "tuning", "raftTiming"), newObj.Spec.Tuning.RaftTiming,
+				fmt.Sprintf("raftTiming is creation-time and immutable: it was %v and cannot become %v; a running quorum never mixes timing domains, so delete and recreate the EtcdCluster to change it",
+					oldObj.Spec.Tuning.RaftTiming, newObj.Spec.Tuning.RaftTiming)),
 		})
 }
 

@@ -983,9 +983,14 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 		return ctrl.Result{}, nil
 	}
 
-	// The coalescing gate: a version roll in flight restarts or replaces
-	// members anyway, which resolves drift — hold, never double-restart.
-	if updateInFlight(observedOf(q, status), declaredOf(q)) || successorInFlight(placements) {
+	// The coalescing gate: a version or tuning roll in flight restarts or
+	// replaces members anyway, which resolves drift — hold, never
+	// double-restart. An unresolvable tuning policy holds the drift too:
+	// the update phase will report it.
+	target, targetErr := effectiveTargetOf(q)
+	rollInFlight := targetErr != nil ||
+		updateInFlight(observedOf(q, status), declaredOf(q, target)) || successorInFlight(placements)
+	if rollInFlight {
 		set(metav1.ConditionFalse, reasonDriftHeldForRoll, fmt.Sprintf(
 			"%d member(s) report a stale pod template; the version roll in flight resolves the drift, so no drift restart runs",
 			len(stale)))

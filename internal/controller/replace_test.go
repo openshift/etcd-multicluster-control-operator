@@ -227,6 +227,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		r = &EtcdClusterReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache, Recorder: events,
 			updateGateTimeout: 300 * time.Millisecond, updateGateInterval: 20 * time.Millisecond,
+			flagChecks: newFlagCache(), measurements: newMeasurementCache(),
 		}
 		r.ensureSuccessorPKI = func(context.Context, *etcdclusterv1alpha1.EtcdCluster,
 			[]memberPlacement, memberPlacement) (bool, error) {
@@ -278,8 +279,23 @@ var _ = Describe("replacement update engine (#42)", func() {
 		for _, m := range members {
 			builder = builder.WithObjects(m)
 		}
-		pc := &planeClient{Client: builder.Build(), settle: settleOn(repNewImage)}
+		pc := &planeClient{Client: builder.Build(), settle: settleOn(repNewImage), canaryVersion: fixtureVersion}
 		remote["eqo-"+plane(i)] = pc
+		if len(members) > 0 {
+			// The fixture hand-sets MeasuredImage — the fiction that the
+			// roll gate's canaries already measured the image (#15). The
+			// destination credit binds to the exact image, and the per-plane
+			// evidence of that same measurement is what it now reads, so
+			// the fixture records it for the planes hosting members —
+			// exactly the settled planes the roll gate measures. A spare
+			// with no member carries none: its proof must be a real probe.
+			// The evidence carries the plane's resolved identity (#15),
+			// resolved here first, the way the probe's own recording does.
+			_, err := r.dataplaneClient(ctx, plane(i))
+			Expect(err).NotTo(HaveOccurred())
+			r.flagChecks.record(planeFlagKey(plane(i), q.Spec.Image, nil),
+				flagEvidence{accepted: true, arch: canaryArchAMD64, planeID: r.planeIdentity(plane(i))})
+		}
 		return pc
 	}
 
@@ -369,7 +385,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 			m := voter(rm.id, rm.name, peerURL(rm.ip))
 			m.ClientURLs = []string{ep}
 			g.members = append(g.members, m)
-			g.statuses[ep] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: leader}
+			g.statuses[ep] = voterStatus(rm.id, leader)
 		}
 		return g
 	}
@@ -548,9 +564,15 @@ var _ = Describe("replacement update engine (#42)", func() {
 		// peers of one quorum cannot reach each other through their
 		// node-IP peer URLs when they share a node (ADR-0036's address
 		// model): the successor must land on another plane, join-first.
+		// The destination plane carries positive evidence before the learner
+		// is projected onto it (#15 RC): a spare no canary of the settled
+		// placement ever measured runs the image's own binary first.
+		// The gate budget is stretched so the canary the first pass starts
+		// is still within its deadline on the second.
+		r.updateGateTimeout = time.Hour
 		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true))
-		newRollPlane(2, true)
-		newRollPlane(3, true)
+		newRollPlane(2, true).canaryVersion = fixtureVersion
+		newRollPlane(3, true).canaryVersion = fixtureVersion
 		q.Spec.Members = 1
 		current := []etcdclusterv1alpha1.PlacementMember{{Name: plane(1), Member: pred(1)}}
 		persistQuorum(repOldImage, "5.0.0", current, current)
@@ -564,8 +586,21 @@ var _ = Describe("replacement update engine (#42)", func() {
 		cross := pred(2) // the first member of plane(2): the -a suffix
 		localSecrets(cross)
 
-		By("pass 1: the successor is created on ANOTHER plane, annotated successor-of")
+		By("pass 1: the destination plane is measured before anything is projected onto it")
 		st, res, err := runPass(probe(1, predRaft(1, 1)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+		Expect(st.AppliedImage).To(BeEmpty())
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)))
+		Expect(memberNamesOnPlane(2)).To(BeEmpty(),
+			"no learner lands on a destination plane whose image canary has not answered")
+		var canaries corev1.PodList
+		Expect(remote["eqo-"+plane(2)].List(ctx, &canaries, client.InNamespace(planeNS(fixtureNamespace, repQuorum)),
+			client.MatchingLabels{canaryLabel: canaryEtcdVersion})).To(Succeed())
+		Expect(canaries.Items).To(HaveLen(1), "the destination runs the image canary")
+
+		By("pass 2: the successor is created on ANOTHER plane, annotated successor-of")
+		st, res, err = runPass(probe(1, predRaft(1, 1)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
 		Expect(st.AppliedImage).To(BeEmpty())
@@ -576,7 +611,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(shell.Annotations[successorOfAnnotation]).To(Equal(pred(1)))
 		Expect(shell.Spec.Image).To(Equal(repNewImage))
 
-		By("pass 2: the cross-plane successor is driven — current flips to its plane")
+		By("pass 3: the cross-plane successor is driven — current flips to its plane")
 		_, _, err = runPass(probe(1, predRaft(1, 1), predRaft(2, 11)))
 		Expect(err).NotTo(HaveOccurred())
 		live := liveQuorum()
@@ -585,13 +620,13 @@ var _ = Describe("replacement update engine (#42)", func() {
 		}), "the flip names the successor's plane: placement moves for a single-voter replace")
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "the predecessor's Member stays until it leaves raft")
 
-		By("pass 3: the predecessor is out of raft — gated, then deleted from ITS plane")
+		By("pass 4: the predecessor is out of raft — gated, then deleted from ITS plane")
 		_, _, err = runPass(probe(11, predRaft(2, 11)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(1)).To(BeEmpty(), "the predecessor's Member is deleted so its finalizer cleans the data")
 		Expect(memberNamesOnPlane(2)).To(ConsistOf(cross))
 
-		By("pass 4: the settled successor gates on the target image — the applied state advances")
+		By("pass 5: the settled successor gates on the target image — the applied state advances")
 		st, _, err = runPass(probe(11, predRaft(2, 11)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.AppliedImage).To(Equal(repNewImage))
@@ -745,6 +780,92 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(cond.Message).To(ContainSubstring(pred(1) + " is being replaced by " + succ(1)))
 	})
 
+	// A replacement whose target moved while its successor was already a
+	// promoted voter (#15 RC): the successor is never deleted from
+	// Kubernetes before its Raft membership is safely removed while it
+	// still serves — its pinned step completes instead.
+	const repRetargetImage = "quay.io/openshift/origin-etcd@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	retargetedFixture := func(successorReady bool) {
+		successor := rollMemberCR(succ(1), 1, repNewImage, successorReady)
+		successor.Annotations[successorOfAnnotation] = pred(1)
+		newRollPlane(1, true, rollMemberCR(pred(1), 1, repOldImage, true), successor)
+		for i := 2; i <= 3; i++ {
+			newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
+		}
+		current := settledCurrent()
+		persistQuorum(repOldImage, "5.0.0", current, current)
+		// The target moved again under the roll: the spec image is neither
+		// the applied one nor the successor's.
+		q.Spec.Image = repRetargetImage
+		Expect(k8sClient.Update(ctx, q)).To(Succeed())
+		q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: repRetargetImage, EtcdVersion: fixtureVersion}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+		// The hand-set measurement carries its per-plane evidence (#15):
+		// the fixture claims the roll gate measured the retargeted image on
+		// every settled plane, which is what the destination credit reads —
+		// bound to each plane's resolved identity.
+		for i := 1; i <= 3; i++ {
+			r.flagChecks.record(planeFlagKey(plane(i), repRetargetImage, nil),
+				flagEvidence{accepted: true, arch: canaryArchAMD64, planeID: r.planeIdentity(plane(i))})
+		}
+	}
+
+	It("completes a retargeted promoted successor instead of deleting it from Kubernetes", func() {
+		retargetedFixture(true)
+		localSecrets(pred(1)) // the roll toward the new target reuses the freed -a name
+
+		// The overlap membership: the predecessors still voting and the
+		// successor promoted to voter.
+		_, res, err := runPass(probe(1, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the pinned step is one pass; the roll continues on the next")
+
+		By("the promoted successor is not deleted: it still serves")
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
+		By("current flips to name the successor; the predecessor's retirement follows through the engine")
+		live := liveQuorum()
+		Expect(live.Status.Placement.Current).To(Equal([]etcdclusterv1alpha1.PlacementMember{
+			{Name: plane(1), Member: succ(1)}, {Name: plane(2), Member: pred(2)}, {Name: plane(3), Member: pred(3)},
+		}))
+		Expect(updating().Reason).To(Equal(reasonReplacing))
+		Expect(eventLog()).To(ContainSubstring("MemberReplaced"))
+
+		By("the predecessor out of raft: the retirement completes against the pinned step, never a successor delete")
+		_, _, err = runPass(probe(2, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(succ(1)), "the predecessor is retired through raft, never by a Kubernetes-side delete of the successor")
+		var settled memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+			Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(1)}, &settled)).To(Succeed())
+		Expect(settled.Annotations).NotTo(HaveKey(successorOfAnnotation), "the record is spent once the retirement completes")
+
+		By("the roll continues toward the new target through the ordinary replacement")
+		_, _, err = runPass(probe(2, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)),
+			"the freed -a name hosts the successor of the continued roll")
+		var shell memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+			Namespace: planeNS(fixtureNamespace, repQuorum), Name: pred(1)}, &shell)).To(Succeed())
+		Expect(shell.Spec.Image).To(Equal(repRetargetImage), "the continued roll carries the new target")
+		Expect(shell.Annotations[successorOfAnnotation]).To(Equal(succ(1)))
+	})
+
+	It("blocks and reports a retargeted promoted successor whose pinned step cannot complete", func() {
+		retargetedFixture(false) // the successor's pod never turned ready
+
+		_, res, err := runPass(probe(1, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+
+		By("no speculative cleanup: the successor and the predecessor both stand, current does not flip")
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
+		Expect(liveQuorum().Status.Placement.Current).To(Equal(settledCurrent()))
+		Expect(eventLog()).To(ContainSubstring("SuccessorRetargeted"))
+		Expect(updating().Message).To(ContainSubstring("completing the superseded successor"))
+	})
+
 	It("derives the post-flip state of a live record, and nothing from a spent or finished one", func() {
 		// rdp1: post-flip — current names the successor, its record is
 		// live and the predecessor's Member still exists.
@@ -804,7 +925,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 		persistQuorum(repOldImage, "5.0.0", current, current)
 		leftover, _ := classifyUpdate(observedOf(q, &etcdclusterv1alpha1.EtcdClusterStatus{
 			MemberStatuses: []etcdclusterv1alpha1.MemberStatus{{ServerVersion: fixtureVersion}},
-		}), declaredOf(q), q.Status.MeasuredImage.EtcdVersion)
+		}), declaredOf(q, mustTarget(q)), q.Status.MeasuredImage.EtcdVersion)
 		Expect(leftover).To(Equal(inPlace), "the precondition: the leftover distance alone classifies in place")
 
 		_, res, err := runPass(probe(11, succRaft(1, 11), succRaft(2, 12), succRaft(3, 13)))
@@ -882,10 +1003,17 @@ var _ = Describe("replacement update engine (#42)", func() {
 		live.Spec = q.Spec
 		Expect(k8sClient.Update(ctx, &live)).To(Succeed())
 		// The new image is measured and verified too (#44): the spec
-		// asserts the alternation, not the canary.
+		// asserts the alternation, not the canary. The hand-set measurement
+		// carries its per-plane evidence with it (#15): the fixture claims
+		// the roll gate measured the new image on every settled plane —
+		// bound to each plane's resolved identity.
 		live.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: q.Spec.Image, EtcdVersion: fixtureVersion}
 		Expect(k8sClient.Status().Update(ctx, &live)).To(Succeed())
 		*q = live
+		for i := 1; i <= 3; i++ {
+			r.flagChecks.record(planeFlagKey(plane(i), q.Spec.Image, nil),
+				flagEvidence{accepted: true, arch: canaryArchAMD64, planeID: r.planeIdentity(plane(i))})
+		}
 
 		_, _, err = runPass(probe(3, succRaft(1, 11), predRaft(2, 2), predRaft(3, 3)))
 		Expect(err).NotTo(HaveOccurred())

@@ -128,7 +128,7 @@ var _ = Describe("S3/KMS backup (#6)", func() {
 		return &EtcdClusterReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(),
 			Recorder:      record.NewFakeRecorder(64),
-			OperatorImage: "registry.example/etcd-multicluster-control-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+			OperatorImage: testOperatorImage,
 			BackupNow:     func() time.Time { return clock },
 		}
 	}

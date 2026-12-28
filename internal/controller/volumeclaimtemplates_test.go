@@ -147,7 +147,10 @@ var _ = Describe("Dataplane volume claim templates", func() {
 		Expect(m.Spec.VolumeClaimTemplates).To(HaveLen(1))
 		Expect(m.Spec.VolumeClaimTemplates[0].Name).To(Equal(testDataClaimName))
 		Expect(m.Spec.VolumeClaimTemplates[0].Spec.StorageClassName).To(Equal(&storageClass))
-		Expect(m.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("8Gi"))
+		// A fresh quorum's data claim takes the largest of the template's
+		// request, the quorum floor and twice the effective quota (#15):
+		// the baseline 8 GiB quota doubles an 8Gi template.
+		Expect(m.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("16Gi"))
 	})
 
 	It("keeps the templates a Member was born with when the Dataplane template changes", func() {
@@ -161,7 +164,10 @@ var _ = Describe("Dataplane volume claim templates", func() {
 
 		m := getMember(remote, planeNS(q.Namespace, q.Name), memberName(q.Name, p.DataPlane))
 		Expect(m.Spec.VolumeClaimTemplates).To(HaveLen(1))
-		Expect(m.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("8Gi"),
+		// The member was born at the #15 sizing (16Gi, twice the baseline
+		// quota); the Dataplane's 20Gi template affects only members
+		// created after the change.
+		Expect(m.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("16Gi"),
 			"storage changes roll out through replacement, never in place")
 		Expect(m.Spec.DataDir).To(BeEmpty())
 	})

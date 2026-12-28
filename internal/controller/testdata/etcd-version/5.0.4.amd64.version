@@ -1,0 +1,4 @@
+etcd Version: 3.6.16
+Git SHA: bf7b78cc7
+Go Version: go1.26.10 (Red Hat 1.26.10-1.el9_8) X:strictfipsruntime
+Go OS/Arch: linux/amd64

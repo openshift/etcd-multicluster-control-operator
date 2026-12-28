@@ -432,7 +432,7 @@ var _ = Describe("Dataplane controller", func() {
 			// for an operationally healthy plane, so the placement
 			// selector admits it as a spare.
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
-			Reason: "Reachable", Message: "test",
+			Reason: testReachableReason, Message: "test",
 		})
 		meta.SetStatusCondition(&dp.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionDataplaneAvailable, Status: metav1.ConditionTrue,
@@ -1266,7 +1266,7 @@ var _ = Describe("Dataplane operational availability probes (#59)", func() {
 		Expect(available.Reason).To(Equal(reasonOperational))
 		ready := cond(etcdclusterv1alpha1.ConditionDataplaneReady)
 		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
-		Expect(ready.Reason).To(Equal("Reachable"))
+		Expect(ready.Reason).To(Equal(testReachableReason))
 	})
 
 	It("flips Available=False/MemberOperatorUnavailable when the member operator deployment is gone", func() {
@@ -1372,7 +1372,7 @@ var _ = Describe("Dataplane operational availability probes (#59)", func() {
 			}).build
 			operate(r)
 			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Reason).To(Equal("Reachable"))
+			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneReady).Reason).To(Equal(testReachableReason))
 			Expect(cond(etcdclusterv1alpha1.ConditionDataplaneAvailable).Status).To(Equal(metav1.ConditionTrue))
 
 			By("a fresh failure after recovery starts a fresh debounce window")

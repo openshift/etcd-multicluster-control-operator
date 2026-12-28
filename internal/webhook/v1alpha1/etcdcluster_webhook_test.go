@@ -17,13 +17,21 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-member-operator/pkg/effectiveconfig"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	kubescheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -48,6 +56,10 @@ const (
 	// restore and backup validation rows share.
 	backupTestBucket = "quorum-backups"
 	backupTestRegion = "us-west-2"
+	// curvePreferenceX25519 is the required group preference the field
+	// validation probes carry: a value every supported operand binary
+	// rejects, so the rejection it must reach is the CRD's own rule.
+	curvePreferenceX25519 = "X25519"
 )
 
 // quorumWithImage builds a quorum that carries the image the webhook accepts.
@@ -576,6 +588,241 @@ var _ = Describe("EtcdCluster Webhook", func() {
 
 			By("an unchanged restore is of course admitted")
 			q.Spec.Restore.URL = restoreHTTPSURL
+			Expect(k8sClient.Update(ctx, q)).To(Succeed())
+		})
+	})
+
+	Context("tuning validation (#15)", func() {
+		// ptrQuantity builds the set-quantity form the tuning fields carry.
+		ptrQuantity := func(s string) *resource.Quantity {
+			q := resource.MustParse(s)
+			return &q
+		}
+
+		It("admits a create with a full tuning policy", func() {
+			q := quorumWithImage("quorum-tuning-ok")
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				BackendQuota:  ptrQuantity("4Gi"),
+				SnapshotCount: 5000,
+				RaftTiming: etcdclusterv1alpha1.RaftTimingSpec{
+					HeartbeatIntervalMillis: 200,
+					ElectionTimeoutMillis:   2000,
+				},
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{
+					CPURequest:    ptrQuantity("1500m"),
+					MemoryRequest: ptrQuantity("2Gi"),
+				},
+				PriorityClassName: "site-etcd-class",
+				LogLevel:          "Debug",
+				TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion:   "VersionTLS12",
+					CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+				},
+				MinimumDataVolumeSize: ptrQuantity("16Gi"),
+				Maintenance:           etcdclusterv1alpha1.MaintenanceAutomatic,
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+		})
+
+		DescribeTable("rejects an unsupported tuning policy at the CRD schema",
+			func(tuning etcdclusterv1alpha1.TuningSpec, want string) {
+				q := quorumWithImage("quorum-tuning-schema")
+				q.Spec.Tuning = tuning
+				err := k8sClient.Create(ctx, q)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(want))
+			},
+			Entry("a partially set Raft timing pair",
+				etcdclusterv1alpha1.TuningSpec{RaftTiming: etcdclusterv1alpha1.RaftTimingSpec{
+					HeartbeatIntervalMillis: 200,
+				}}, "creation-time pair"),
+			Entry("an election timeout under the ten-times margin",
+				etcdclusterv1alpha1.TuningSpec{RaftTiming: etcdclusterv1alpha1.RaftTimingSpec{
+					HeartbeatIntervalMillis: 200, ElectionTimeoutMillis: 1999,
+				}}, "ten times"),
+			Entry("a heartbeat outside the bounds",
+				etcdclusterv1alpha1.TuningSpec{RaftTiming: etcdclusterv1alpha1.RaftTimingSpec{
+					HeartbeatIntervalMillis: 10, ElectionTimeoutMillis: 1000,
+				}}, "heartbeatIntervalMillis"),
+			Entry("a quota below the floor",
+				etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("512Mi")}, "backendQuota"),
+			Entry("cipher suites under a TLS 1.3 minimum",
+				etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion: "VersionTLS13",
+					CipherSuites: []string{
+						"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+					},
+				}}, "TLS 1.3 has no configurable cipher list"),
+			Entry("an unsupported cipher suite",
+				etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion:   "VersionTLS12",
+					CipherSuites: []string{"TLS_RSA_WITH_AES_128_CBC_SHA"},
+				}}, "secure TLS 1.2 AEAD suites"),
+			Entry("required curve preferences beside a valid minimum",
+				etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion:       effectiveconfig.TLSMinVersion12,
+					CurvePreferences: []string{"X25519", "CurveP256"},
+				}}, "curvePreferences"),
+			Entry("an unknown maintenance mode",
+				etcdclusterv1alpha1.TuningSpec{Maintenance: "Weekly"}, "maintenance"),
+			Entry("an unknown log level",
+				etcdclusterv1alpha1.TuningSpec{LogLevel: "Trace"}, "logLevel"),
+			Entry("a limit below the resolved default request",
+				etcdclusterv1alpha1.TuningSpec{Resources: etcdclusterv1alpha1.TuningResourcesSpec{
+					CPULimit: ptrQuantity("200m"),
+				}}, "cpuLimitMillis"),
+			Entry("a storage floor below 1Gi",
+				etcdclusterv1alpha1.TuningSpec{MinimumDataVolumeSize: ptrQuantity("512Mi")},
+				"minimumDataVolumeSize"),
+			Entry("a malformed priority class name",
+				etcdclusterv1alpha1.TuningSpec{PriorityClassName: "Not_A_Class"}, "DNS subdomain"),
+		)
+
+		It("rejects a CPU request that is not whole millicores, never rounding", func() {
+			// The CRD schema accepts the string; only the webhook's
+			// quantity arithmetic sees the sub-millicore precision.
+			q := quorumWithImage("quorum-tuning-cpu")
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("1001u")},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("whole millicores"))
+		})
+
+		It("rejects a memory request that is not whole bytes, never rounding", func() {
+			q := quorumWithImage("quorum-tuning-mem")
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{MemoryRequest: ptrQuantity("600.5")},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("whole bytes"))
+		})
+
+		It("rejects a limit below its request", func() {
+			q := quorumWithImage("quorum-tuning-limit")
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{
+					CPURequest: ptrQuantity("1"),
+					CPULimit:   ptrQuantity("500m"),
+				},
+			}
+			err := k8sClient.Create(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("cpuLimitMillis"))
+		})
+
+		It("rejects required curve preferences even beside a valid minimum, fail closed in the validator too", func() {
+			// The schema carries the field, so a required group preference
+			// is never pruned into silence (#15 RC): the CRD rule rejects
+			// it, and the validator rejects it independently — the same
+			// conversion the resolver and the reconcile-time gate run — so
+			// an older stored schema cannot let it through either.
+			curves := etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+				MinVersion:       effectiveconfig.TLSMinVersion12,
+				CurvePreferences: []string{"X25519"},
+			}}
+			obj.Spec.Tuning = curves
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("curvePreferences"))
+
+			oldObj.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{}
+			obj.Spec.Tuning = curves
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("curvePreferences"))
+
+			By("an unset field is of course admitted")
+			obj.Spec.Tuning.TLS.CurvePreferences = nil
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		// The typed field's whole reason to exist (#15 RC): a client that
+		// asks the API server to WARN or IGNORE unknown fields would have a
+		// requirement it never declared pruned into silence, were the field
+		// not in the schema. The raw request proves the mode is genuinely in
+		// effect — an unknown field is admitted and stripped — and that the
+		// curvePreferences requirement nonetheless reaches its rejection.
+		DescribeTable("rejects the typed required TLS field through the actual API server under Warn and Ignore validation",
+			func(fieldValidation string, admitted bool) {
+				restConfig := rest.CopyConfig(cfg)
+				restConfig.APIPath = "/apis"
+				restConfig.GroupVersion = &schema.GroupVersion{
+					Group:   "etcd-multicluster.managed.openshift.io",
+					Version: etcdclusterv1alpha1.GroupVersion.Version,
+				}
+				restConfig.NegotiatedSerializer = kubescheme.Codecs.WithoutConversion()
+				rc, err := rest.RESTClientFor(restConfig)
+				Expect(err).NotTo(HaveOccurred())
+
+				name := fmt.Sprintf("quorum-fieldvalidation-%s", strings.ToLower(fieldValidation))
+				raw := rawQuorumWithEndpoint(name, map[string]any{keyHost: fixtureVIPHost})
+				tls := map[string]any{"minVersion": effectiveconfig.TLSMinVersion12}
+				if admitted {
+					// The control row: an unknown field the mode prunes
+					// silently, proving the query parameter is in effect.
+					tls["bogusUntypedField"] = "pruned"
+				} else {
+					tls["curvePreferences"] = []any{curvePreferenceX25519, "CurveP256"}
+				}
+				raw.Object["spec"].(map[string]any)["tuning"] = map[string]any{"tls": tls}
+
+				err = rc.Post().
+					AbsPath("/apis/etcd-multicluster.managed.openshift.io/"+
+						etcdclusterv1alpha1.GroupVersion.Version+"/namespaces/"+metav1.NamespaceDefault+"/etcdclusters").
+					Param("fieldValidation", fieldValidation).
+					Body(raw).
+					Do(ctx).Error()
+				if admitted {
+					Expect(err).NotTo(HaveOccurred(), "an unknown field is pruned under %s", fieldValidation)
+					DeferCleanup(func() {
+						_ = k8sClient.Delete(ctx, &etcdclusterv1alpha1.EtcdCluster{
+							ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault},
+						})
+					})
+					var got etcdclusterv1alpha1.EtcdCluster
+					Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: metav1.NamespaceDefault}, &got)).To(Succeed())
+					Expect(got.Spec.Tuning.TLS.MinVersion).To(Equal(effectiveconfig.TLSMinVersion12),
+						"the known field survives the pruning")
+					Expect(got.Spec.Tuning.TLS.CurvePreferences).To(BeEmpty(),
+						"the unknown field is gone: the mode is genuinely in effect")
+					return
+				}
+				Expect(err).To(HaveOccurred(),
+					"the typed required field reaches its rejection under %s, never pruned into silence", fieldValidation)
+				Expect(err.Error()).To(ContainSubstring("curvePreferences"))
+			},
+			Entry("Warn validation prunes an unknown field but rejects the requirement", "Warn", true),
+			Entry("Ignore validation prunes an unknown field but rejects the requirement", "Ignore", true),
+			Entry("Warn validation rejects required curve preferences", "Warn", false),
+			Entry("Ignore validation rejects required curve preferences", "Ignore", false),
+		)
+
+		It("rejects any change of raftTiming after creation", func() {
+			q := quorumWithImage("quorum-tuning-timing")
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				RaftTiming: etcdclusterv1alpha1.RaftTimingSpec{
+					HeartbeatIntervalMillis: 200, ElectionTimeoutMillis: 2000,
+				},
+			}
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, q) })
+
+			q.Spec.Tuning.RaftTiming.ElectionTimeoutMillis = 3000
+			err := k8sClient.Update(ctx, q)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("raftTiming is creation-time and immutable"))
+
+			By("an unchanged pair is of course admitted")
+			q.Spec.Tuning.RaftTiming.ElectionTimeoutMillis = 2000
+			Expect(k8sClient.Update(ctx, q)).To(Succeed())
+
+			By("another tuning field still rolls: only the timing pair is frozen")
+			q.Spec.Tuning.LogLevel = "Debug"
 			Expect(k8sClient.Update(ctx, q)).To(Succeed())
 		})
 	})

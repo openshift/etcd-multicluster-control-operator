@@ -137,7 +137,7 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 				Name: placement.Member, DataPlane: fixtureDP1,
 				ClientEndpoint: "https://10.90.0.1:2379", Health: boolToHealth(false),
 			}}
-			snap := &healthSnapshot{Answering: 1, HasLeader: true, Errors: map[string]string{
+			snap := &healthSnapshot{Answering: 1, AnsweringVoters: 1, HasLeader: true, LeaderID: 1, Errors: map[string]string{
 				"https://10.90.0.1:2379": testHealthUnreachable,
 			}}
 

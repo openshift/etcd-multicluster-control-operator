@@ -26,3 +26,31 @@ spec:
   # The planes themselves are selected by the control operator and
   # reported in status.placement (#42): the spec never names them.
   failureDomain: cluster
+  # Workload tuning (#15), all optional: every omitted field of a fresh
+  # quorum resolves to the production baseline (8Gi backend quota, a Raft
+  # snapshot every 10,000 entries, the 100/1000 ms Raft timing pair,
+  # 300m/600Mi requests with no limits, the etcd-multicluster-member
+  # priority class, normal logging, extensive metrics, a TLS 1.2 minimum).
+  # Changes roll out through data-retaining member replacement, exactly
+  # like image changes; raftTiming is creation-time and immutable; a
+  # quota reduction of a running quorum is rejected. A quorum created
+  # before the tuning contract keeps its legacy render until tuning
+  # explicitly adopts the new settings (status.tuning.adoption).
+  tuning:
+    backendQuota: 8Gi
+    snapshotCount: 10000
+    resources:
+      cpuRequest: 300m
+      memoryRequest: 600Mi
+    # The non-global-default, non-preempting class the member manifests
+    # install on every data plane; a site may name its own.
+    priorityClassName: etcd-multicluster-member
+    logLevel: Normal
+    tls:
+      minVersion: VersionTLS12
+    # Fresh data claims take the largest of the plane template's request,
+    # this floor and twice the effective quota (16Gi per member here).
+    minimumDataVolumeSize: 16Gi
+    # Hub-coordinated defrag of a healthy HA quorum: Automatic for a
+    # fresh quorum, Disabled for a legacy one until tuning adopts.
+    maintenance: Automatic

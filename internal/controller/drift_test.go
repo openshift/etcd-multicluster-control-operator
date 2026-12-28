@@ -414,7 +414,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 			UID:    podUID(quorum, i, gen),
 			Labels: map[string]string{quorumLabel: quorum},
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: memberv1alpha1.GroupVersion.String(), Kind: "Member",
+				APIVersion: memberv1alpha1.GroupVersion.String(), Kind: memberKind,
 				Name: member(quorum, i), UID: uid(quorum, i), Controller: &isController,
 			}},
 		}}
@@ -454,10 +454,10 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 			m.ClientURLs = []string{clientEp(i)}
 			g.members = append(g.members, m)
 			if set[i] {
-				g.statuses[clientEp(i)] = &clientv3.StatusResponse{
-					Version: fixtureVersion, Leader: uint64(leader),
-					Header: &etcdserverpb.ResponseHeader{ClusterId: fakeClusterID, MemberId: uint64(i)},
-				}
+				// voterStatus names fixtureClusterID, which fakeClusterID
+				// aliases: the #68 return proof and the #15 identity
+				// verdicts both bind this answer to the listed cluster.
+				g.statuses[clientEp(i)] = voterStatus(uint64(i), uint64(leader))
 			}
 		}
 		return g
@@ -1304,7 +1304,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		}, &owned)).To(Succeed())
 		isController := true
 		owned.OwnerReferences = []metav1.OwnerReference{{
-			APIVersion: memberv1alpha1.GroupVersion.String(), Kind: "Member",
+			APIVersion: memberv1alpha1.GroupVersion.String(), Kind: memberKind,
 			Name: member(drp, 1), UID: types.UID("someone-elses"), Controller: &isController,
 		}}
 		Expect(pc.Update(ctx, &owned)).To(Succeed())
@@ -1689,6 +1689,73 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		Expect(ok).To(BeFalse(), "the restart is resolved before the shrink")
 	})
 
+	It("drift interlock: a retiree the held passes dropped from current proves the shrink only while its record holds it", func() {
+		const drm = "drm"
+		rr, fake := newOuterDriftQuorum(drm, 2, 1, 2, 3) // member 2 leads; every voter serves
+		reconcile, liveOn := outerHelpers(rr, drm)
+
+		By("the first pass restarts the follower member 1, and the user asks for one member while the majority is lost")
+		reconcile()
+		Expect(podsOn(drm, 1)).To(BeEmpty())
+		memberAway(drm, 1)
+		fake.serving = map[uint64]bool{}
+		fake.listErr = errors.New("etcdserver: no quorum")
+		live := liveOn()
+		live.Spec.Members = 1
+		Expect(rr.Update(ctx, live)).To(Succeed())
+
+		By("the held pass persists the observed placement: the retirees leave current while they are still voters")
+		reconcile()
+		// The observation the shrink must survive: status.placement.current
+		// lists settled members only, and the pending restart skipped the
+		// membership engine, so the retirees are gone from current — and
+		// from the next pass's placements — while raft still lists them.
+		Expect(currentMemberNames(liveOn())).To(Equal([]string{member(drm, 1)}))
+		Expect(fake.members).To(HaveLen(3), "the skipped engine removed nobody")
+		Expect(fake.removed).To(BeEmpty())
+
+		By("two of the still-current three voters serve again: only the wait")
+		fake.listErr = nil
+		fake.serving[2] = true
+		fake.serving[3] = true
+		reconcile()
+		Expect(fake.removed).To(BeEmpty())
+
+		By("retiree 3's Member is gone from its plane, though it still answers: its answer proves nothing")
+		Expect(remote[stsName(drm, 3)].Delete(ctx, memberAt(drm, 3))).To(Succeed())
+		memberBack(drm, 1, false)
+		fake.serving[1] = true
+		res := reconcile()
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0), "the held removal requeues through the backoff")
+		_, ok, perr := parseDriftIntent(liveOn())
+		Expect(perr).NotTo(HaveOccurred())
+		Expect(ok).To(BeFalse(), "the return was proven and released")
+		Expect(fake.removed).To(BeEmpty(),
+			"removing member 2 leaves {1, 3}; with no record holding 3 only one of the two answers counts")
+		Expect(fake.moved).To(BeEmpty(), "the leadership never moves for a removal the evidence holds")
+		scaling := meta.FindStatusCondition(liveOn().Status.Conditions, conditionScaling)
+		Expect(scaling).NotTo(BeNil())
+		Expect(scaling.Status).To(Equal(metav1.ConditionTrue))
+		Expect(scaling.Reason).To(Equal(reasonAwaitingHealthyQuorum))
+		Expect(scaling.Message).To(ContainSubstring("answered distinctly"))
+		Expect(podDeletesOn(drm, 2)).To(BeEmpty())
+		Expect(podDeletesOn(drm, 3)).To(BeEmpty())
+
+		By("the record holds retiree 3 again: the next pass removes both retirees, one proven step at a time")
+		Expect(remote[stsName(drm, 3)].Create(ctx, staleMember(drm, 3, true))).To(Succeed())
+		rr.membershipBackoff.reset(clusterKey(liveOn())) // the backoff's wait has elapsed
+		reconcile()
+		Expect(fake.removed).To(Equal([]uint64{2, 3}),
+			"step one is proven by 1 and the remembered 3; step two by 1, its own majority")
+		Expect(fake.moved).To(Equal([]uint64{1}), "the leadership moved off the retiring leader before its removal")
+		Expect(podDeletesOn(drm, 2)).To(BeEmpty(), "the shrink removes voters, never deletes pods")
+		Expect(podDeletesOn(drm, 3)).To(BeEmpty())
+		Expect(podDeletesOn(drm, 1)).To(Equal([]podDelete{
+			{name: podName(drm, 1), uid: string(podUID(drm, 1, 0))},
+		}), "the retained voter's pod was deleted only by its own committed restart")
+		Expect(podsOn(drm, 1)).To(HaveLen(1), "the retained voter keeps serving")
+	})
+
 	It("never touches a same-name recreated EtcdCluster's record", func() {
 		threeStalePlanes(driftQuorum)
 		intent := &driftIntent{
@@ -1943,10 +2010,7 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		m := voter(1, member(driftQuorumOne, 1), peerURL(1))
 		m.ClientURLs = []string{clientEp(1)}
 		g.members = append(g.members, m)
-		g.statuses[clientEp(1)] = &clientv3.StatusResponse{
-			Version: fixtureVersion, Leader: 1,
-			Header: &etcdserverpb.ResponseHeader{ClusterId: fakeClusterID, MemberId: 1},
-		}
+		g.statuses[clientEp(1)] = voterStatus(1, 1)
 
 		_, res, err := runDrift(driftQuorumOne, g)
 		Expect(err).NotTo(HaveOccurred())

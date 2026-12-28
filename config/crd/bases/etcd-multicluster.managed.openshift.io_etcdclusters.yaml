@@ -449,6 +449,287 @@ spec:
                 - message: url s3:// requires s3.region
                   rule: '!self.url.startsWith(''s3://'') || (has(self.s3) && self.s3.region.size()
                     > 0)'
+              tuning:
+                description: |-
+                  tuning is the quorum's workload tuning (#15): the user's typed
+                  policy for backend quota, Raft snapshots, Raft timing, container
+                  resources, pod priority, log level, TLS policy, storage floor and
+                  maintenance mode, resolved by the control operator into the Member
+                  contract's effective workload configuration. Every omitted field
+                  resolves to the production baseline of a fresh quorum; a quorum that
+                  predates this field keeps its legacy render until tuning explicitly
+                  adopts the new settings (status.tuning.adoption). Changes to every
+                  field except raftTiming roll out through member replacement, exactly
+                  like image changes; raftTiming is creation-time and immutable.
+
+                  It is a small typed policy, never an etcd argument bag: no unsafe
+                  fsync, WAL settings, corruption checks, curve preferences or
+                  free-form flags, environment or feature gates exist anywhere in the
+                  schema, and nothing outside it can reach the operand.
+                minProperties: 1
+                properties:
+                  backendQuota:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      backendQuota is the etcd backend quota of every member, as a
+                      Kubernetes quantity (--quota-backend-bytes, rendered in bytes). When
+                      omitted, the default is 8Gi, which is part of the API contract. The
+                      value must be at least 1Gi and at most 8Gi: 8 GiB is the largest
+                      supported quota. A quota reduction of a running quorum — including
+                      removing an override whose baseline would be lower — is rejected;
+                      raising the quota additionally requires every member's bound data
+                      claim to hold at least twice the new quota.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  logLevel:
+                    description: |-
+                      logLevel selects the etcd log level. When set to Normal, etcd logs
+                      at info. When set to Debug, etcd logs at debug. When omitted, the
+                      default is Normal, which is part of the API contract.
+                    enum:
+                    - Normal
+                    - Debug
+                    type: string
+                  maintenance:
+                    description: |-
+                      maintenance selects whether the hub-coordinated defrag maintenance
+                      runs against this quorum (#15). When set to Automatic, a healthy HA
+                      quorum is checked every ten minutes and defragmented when a voter
+                      passes both thresholds, followers first, the leader last. When set
+                      to Disabled, no maintenance is coordinated. When omitted, the
+                      default follows the quorum's workload adoption: Automatic for a
+                      baseline quorum and for a legacy quorum whose workload settings this
+                      field's siblings have adopted, Disabled for a legacy quorum that
+                      carries no effective configuration. The mode is elected separately
+                      from the workload policy: setting it on a legacy quorum adopts no
+                      workload setting — the members keep their legacy render — and it
+                      never reaches a member's effective configuration. It must be
+                      Automatic or Disabled when set.
+                    enum:
+                    - Automatic
+                    - Disabled
+                    type: string
+                  minimumDataVolumeSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      minimumDataVolumeSize is the per-quorum floor for a member's data
+                      volume: a fresh data claim is sized to the largest of the Dataplane
+                      template's request, this floor and twice the effective backend
+                      quota. It never applies to a claim that already exists — a live
+                      claim is never shrunk or silently resized — and it cannot be
+                      verified for a hostPath member, whose data directory has no bound
+                      claim at all. It must be at least 1Gi when set.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  priorityClassName:
+                    description: |-
+                      priorityClassName names the member pod's PriorityClass. When
+                      omitted, the default is etcd-multicluster-member, which is part of
+                      the API contract: the member manifests install a non-global-default,
+                      non-preempting class of that name on every data plane, and a site
+                      may substitute its own class by name. The class must exist on every
+                      plane hosting a member before a change to it rolls out. It must not
+                      be empty, must be at most 253 characters and must be a DNS
+                      subdomain when set.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: priorityClassName must be a DNS subdomain
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                  raftTiming:
+                    description: |-
+                      raftTiming is the quorum's Raft timing pair, in milliseconds: one
+                      heartbeat and election timeout for the whole quorum, not per member.
+                      It is a creation-time pair — both fields must be set together — and
+                      immutable for the life of the EtcdCluster: a running quorum never
+                      mixes timing domains, so changing the pair means delete and recreate
+                      the EtcdCluster. When omitted, the default is the measured binary
+                      profile of 100 ms heartbeat and 1000 ms election timeout, which is
+                      part of the API contract.
+                    minProperties: 1
+                    properties:
+                      electionTimeoutMillis:
+                        description: |-
+                          electionTimeoutMillis is the Raft election timeout, in milliseconds
+                          (--election-timeout), one value for the whole quorum. It is a
+                          creation-time pair with heartbeatIntervalMillis and immutable for
+                          the life of the EtcdCluster. The value must be between 1000 and
+                          50000, inclusive, and at least ten times heartbeatIntervalMillis;
+                          the default of an omitted pair is 1000.
+                        format: int32
+                        maximum: 50000
+                        minimum: 1000
+                        type: integer
+                      heartbeatIntervalMillis:
+                        description: |-
+                          heartbeatIntervalMillis is the Raft heartbeat interval, in
+                          milliseconds (--heartbeat-interval), one value for the whole quorum.
+                          It is a creation-time pair with electionTimeoutMillis and immutable
+                          for the life of the EtcdCluster. The value must be between 100 and
+                          5000, inclusive; the default of an omitted pair is 100.
+                        format: int32
+                        maximum: 5000
+                        minimum: 100
+                        type: integer
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'heartbeatIntervalMillis and electionTimeoutMillis
+                        are a creation-time pair: set both or neither'
+                      rule: (has(self.heartbeatIntervalMillis) && has(self.electionTimeoutMillis))
+                        || (!has(self.heartbeatIntervalMillis) && !has(self.electionTimeoutMillis))
+                    - message: electionTimeoutMillis must be at least ten times heartbeatIntervalMillis
+                      rule: '!has(self.heartbeatIntervalMillis) || !has(self.electionTimeoutMillis)
+                        || self.electionTimeoutMillis >= 10 * self.heartbeatIntervalMillis'
+                  resources:
+                    description: |-
+                      resources are the etcd container's requests and limits. Requests
+                      must be expressible in whole millicores (CPU) and whole bytes
+                      (memory); limits are optional and must be at least the requests.
+                      When omitted, the defaults are 300m CPU and 600Mi memory requests
+                      with no limits, which is part of the API contract: requests, not
+                      limits, are the production posture, and a Guaranteed QoS class is
+                      not mandated.
+                    minProperties: 1
+                    properties:
+                      cpuLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          cpuLimit is the etcd container's CPU limit. When omitted, the
+                          container carries no CPU limit. When set, it must be expressible in
+                          whole millicores, at least cpuRequest, and at most 32000m.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      cpuRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          cpuRequest is the etcd container's CPU request. It must be
+                          expressible in whole millicores and, when resolved, between 10m and
+                          32000m. When omitted, the default is 300m, which is part of the API
+                          contract.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memoryLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          memoryLimit is the etcd container's memory limit. When omitted, the
+                          container carries no memory limit. When set, it must be expressible
+                          in whole bytes, at least memoryRequest, and at most 64Gi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memoryRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          memoryRequest is the etcd container's memory request. It must be
+                          expressible in whole bytes and, when resolved, between 32Mi and
+                          64Gi. When omitted, the default is 600Mi, which is part of the API
+                          contract.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  snapshotCount:
+                    description: |-
+                      snapshotCount is the number of Raft entries between Raft snapshots
+                      (--snapshot-count). When omitted, the default is 10000, which is
+                      part of the API contract. The value must be between 1000 and 100000,
+                      inclusive. Raft snapshots bound catch-up and disk churn; they are
+                      not backups.
+                    format: int32
+                    maximum: 100000
+                    minimum: 1000
+                    type: integer
+                  tls:
+                    description: |-
+                      tls is the effective TLS policy of the members' client and peer
+                      listeners: a bounded minimum version and, under a TLS 1.2 minimum, a
+                      secure cipher-suite allowlist. Curve preferences are not
+                      configurable: every supported operand binary rejects the curve flag,
+                      so the tls.curvePreferences field exists only to be rejected at
+                      admission with a reason, and any other unknown field is pruned by the
+                      API server before this policy is ever read. When omitted, the default is a TLS 1.2
+                      minimum with the Go runtime's secure cipher defaults, which is part
+                      of the API contract.
+                    minProperties: 1
+                    properties:
+                      cipherSuites:
+                        description: |-
+                          cipherSuites names the TLS 1.2 cipher suites of the members' client
+                          and peer listeners, in order, by IANA name. When omitted, the Go
+                          runtime's secure defaults apply. Each entry must be one of
+                          TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                          TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                          TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                          TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                          TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 or
+                          TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 — AEAD suites with
+                          forward-secret ECDHE key exchange only. The list must contain at
+                          least 1 and at most 6 entries and requires minVersion VersionTLS12.
+                        items:
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                        maxItems: 6
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                        x-kubernetes-validations:
+                        - message: cipherSuites supports only the secure TLS 1.2 AEAD
+                            suites
+                          rule: self.all(x, x in ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256','TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384','TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256','TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384','TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256','TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256'])
+                      curvePreferences:
+                        description: |-
+                          curvePreferences names REQUIRED TLS group preferences (curve
+                          preferences) the policy cannot run without. Every supported operand
+                          binary rejects the curve flag and ignores its environment counterpart
+                          with a warning, so no policy that requires specific groups can be
+                          represented: setting this field is rejected — the quorum keeps its
+                          current TLS policy and the refusal names the remedy. The field exists
+                          in the schema precisely so a required group preference is never
+                          silently pruned by the API server (fieldValidation=Warn or Ignore
+                          drops unknown fields, and a dropped requirement is a silently
+                          approximated one); it reaches this rejection instead, whatever the
+                          client's field validation mode. When omitted — the only supported
+                          value — the Go runtime's negotiated groups apply.
+                        items:
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      minVersion:
+                        description: |-
+                          minVersion is the minimum TLS version of the members' client and
+                          peer listeners. When set to VersionTLS12, the minimum is TLS 1.2.
+                          When set to VersionTLS13, the minimum is TLS 1.3 and cipherSuites
+                          must be unset, because TLS 1.3 suites are not configurable. When
+                          omitted, the default is VersionTLS12, which is part of the API
+                          contract. The floor never lowers below TLS 1.2.
+                        enum:
+                        - VersionTLS12
+                        - VersionTLS13
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'curvePreferences is not supported: every supported
+                        operand binary rejects curve preferences; remove the field
+                        and keep the Go runtime''s negotiated groups, or use a quorum
+                        whose binaries support them'
+                      rule: '!has(self.curvePreferences)'
+                type: object
             required:
             - deliveredVersion
             - endpoint
@@ -524,6 +805,159 @@ spec:
                     maxLength: 128
                     minLength: 1
                     type: string
+                type: object
+              bootstrapTarget:
+                description: |-
+                  bootstrapTarget is the pinned image and canonical effective
+                  configuration a bootstrapping quorum's founders converge on (#15 RC):
+                  persisted once, ahead of the first partial projection, and reused for
+                  every founder this quorum materializes until the bootstrap is earned —
+                  so a spec edit between the first founder and the last, a controller
+                  restart, or a delayed plane cannot leave the founding set running
+                  divergent images or configurations no roll could ever recover (the
+                  bootstrap records only what all voters agree on). Once the applied
+                  state is earned from the serving voters the pin is cleared and the
+                  ordinary roll converges the declaration. For a quorum that already
+                  carries projected founders the pin is derived from what they run:
+                  founders that agree pin their agreed target; founders that diverge are
+                  reported for human remediation and no new founder is projected. When
+                  omitted, either the quorum is bootstrapped or no founder has been
+                  projected yet.
+                minProperties: 1
+                properties:
+                  config:
+                    description: |-
+                      config is the canonical effective workload configuration every
+                      founder carries, in the same applied form status.tuning.appliedConfig
+                      reports. When omitted, the founders carry no effective configuration —
+                      a legacy bootstrap whose members keep the legacy render, which the
+                      ordinary roll adopts once the bootstrap is earned.
+                    minProperties: 1
+                    properties:
+                      backendQuota:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          backendQuota is the etcd backend quota every member runs, in bytes
+                          rendered as a Kubernetes quantity. It must be at least 1Gi and at
+                          most 8Gi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      cpuLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          cpuLimit is the etcd container's CPU limit. When omitted, the
+                          container carries no CPU limit.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      cpuRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: cpuRequest is the etcd container's CPU request.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      electionTimeoutMillis:
+                        description: |-
+                          electionTimeoutMillis is the Raft election timeout, in milliseconds.
+                          The value must be between 1000 and 50000, inclusive.
+                        format: int32
+                        maximum: 50000
+                        minimum: 1000
+                        type: integer
+                      heartbeatIntervalMillis:
+                        description: |-
+                          heartbeatIntervalMillis is the Raft heartbeat interval, in
+                          milliseconds. The value must be between 100 and 5000, inclusive.
+                        format: int32
+                        maximum: 5000
+                        minimum: 100
+                        type: integer
+                      logLevel:
+                        description: 'logLevel is the etcd log level: Normal or Debug.'
+                        enum:
+                        - Normal
+                        - Debug
+                        type: string
+                      memoryLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          memoryLimit is the etcd container's memory limit. When omitted, the
+                          container carries no memory limit.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memoryRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: memoryRequest is the etcd container's memory
+                          request.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      priorityClassName:
+                        description: |-
+                          priorityClassName is the member pod's PriorityClass. It must not be
+                          empty and must be at most 253 characters.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      snapshotCount:
+                        description: |-
+                          snapshotCount is the number of Raft entries between Raft snapshots.
+                          The value must be between 1000 and 100000, inclusive.
+                        format: int32
+                        maximum: 100000
+                        minimum: 1000
+                        type: integer
+                      tlsCipherSuites:
+                        description: |-
+                          tlsCipherSuites names the TLS 1.2 cipher suites of the members'
+                          client and peer listeners, in order, by IANA name. When omitted, the
+                          Go runtime's secure defaults apply. The list must contain at least 1
+                          and at most 6 entries, each at most 64 characters.
+                        items:
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                        maxItems: 6
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      tlsMinVersion:
+                        description: |-
+                          tlsMinVersion is the minimum TLS version of the members' client and
+                          peer listeners: VersionTLS12 or VersionTLS13.
+                        enum:
+                        - VersionTLS12
+                        - VersionTLS13
+                        type: string
+                    required:
+                    - backendQuota
+                    - cpuRequest
+                    - electionTimeoutMillis
+                    - heartbeatIntervalMillis
+                    - logLevel
+                    - memoryRequest
+                    - priorityClassName
+                    - snapshotCount
+                    - tlsMinVersion
+                    type: object
+                  image:
+                    description: |-
+                      image is the image reference every founder of the bootstrapping
+                      quorum carries — spec.image at the moment the pin was established,
+                      or the image the already-materialized founders agree on. It must not
+                      be empty and must be at most 512 characters.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                required:
+                - image
                 type: object
               clientSecretName:
                 description: |-
@@ -729,6 +1163,244 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
+              maintenance:
+                description: |-
+                  maintenance reports the quorum's hub-coordinated defrag maintenance
+                  state (#15): the durable record of the periodic threshold check and
+                  the serialized, leader-last defrag cycle it drives — when the check
+                  last ran, which voters the current cycle still owes, the in-flight
+                  action intent persisted before every dispatch, and the cool-down an
+                  uncertain outcome holds. It is control-plane state only: no part of
+                  it reaches a member's effective configuration, and the MaintenanceDefrag
+                  condition reports the verdicts. When omitted, no maintenance state
+                  has been recorded (the effective mode is Disabled, or the quorum has
+                  not yet run a check).
+                minProperties: 1
+                properties:
+                  action:
+                    description: |-
+                      action is the in-flight defrag intent: written before the
+                      defragment RPC is dispatched and cleared by its recorded outcome,
+                      so a mid-action restart of the control operator cannot lose or
+                      duplicate it. Another pass that finds it waits until its deadline
+                      and then holds a cool-down, never dispatching a second RPC against
+                      the same voter. When omitted, no action is in flight.
+                    minProperties: 1
+                    properties:
+                      clusterID:
+                        description: |-
+                          clusterID is the etcd cluster identity, in lowercase hexadecimal,
+                          that the probe selecting the voter bound every answer to: the
+                          cluster ID the membership listing's own response header named. A
+                          raft member ID alone is not a global identity, so the claim's
+                          outcome — and any recovery hold it leaves — is bound to this
+                          cluster as well. It must match ^[0-9a-f]{1,16}$. When omitted, the
+                          intent was recorded before the cluster identity was, and a recovery
+                          hold it leaves is bound to the voter's raft member ID and name only.
+                        maxLength: 16
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                        - message: clusterID must be lowercase hexadecimal
+                          rule: self.matches('^[0-9a-f]{1,16}$')
+                      deadline:
+                        description: |-
+                          deadline is when the action's outcome stops being waitable: a pass
+                          that finds the intent before this time waits; after it, the
+                          outcome is uncertain and the quorum cools down. It is set whenever
+                          the action is.
+                        format: date-time
+                        type: string
+                      endpoint:
+                        description: |-
+                          endpoint is the voter's client URL the defragment dials. It must
+                          not be empty and must be at most 1024 characters.
+                        maxLength: 1024
+                        minLength: 1
+                        type: string
+                      memberID:
+                        description: |-
+                          memberID is the voter's Raft member ID, in lowercase hexadecimal.
+                          It must match ^[0-9a-f]{1,16}$.
+                        maxLength: 16
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                        - message: memberID must be lowercase hexadecimal
+                          rule: self.matches('^[0-9a-f]{1,16}$')
+                      name:
+                        description: |-
+                          name is the voter's member name (quorumName-dataPlane). It must not
+                          be empty and must be at most 63 characters.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      startedAt:
+                        description: |-
+                          startedAt is when the defragment RPC was dispatched. It is set
+                          whenever the action is.
+                        format: date-time
+                        type: string
+                    required:
+                    - deadline
+                    - endpoint
+                    - memberID
+                    - name
+                    - startedAt
+                    type: object
+                  cooldownUntil:
+                    description: |-
+                      cooldownUntil is when the quorum's maintenance may act again after
+                      a defragment whose outcome stayed uncertain — a timed-out or
+                      failed RPC, or an in-flight intent whose deadline passed with no
+                      recorded outcome. The cool-down is bounded and paces only the
+                      maintenance's own next check; a due backup or any other operation
+                      never waits on it. When omitted, the quorum is not cooling down.
+                    format: date-time
+                    type: string
+                  lastCheckTime:
+                    description: |-
+                      lastCheckTime is when the periodic threshold check last evaluated
+                      every voter of the quorum. The check runs every ten minutes on a
+                      healthy steady HA quorum; a defrag cycle started by a check
+                      continues between checks. When omitted, no check has run yet.
+                    format: date-time
+                    type: string
+                  pendingMembers:
+                    description: |-
+                      pendingMembers are the voters the current check cycle found past
+                      both defrag thresholds and has not defragmented yet, ordered
+                      followers first and the Raft leader last. One voter is
+                      defragmented per pass, behind the full health gate, and a voter
+                      that leaves the quorum, becomes a learner or falls back under the
+                      thresholds leaves the list. When omitted, no cycle is in progress.
+                    items:
+                      description: |-
+                        MaintenancePendingMember is one voter a maintenance check cycle still
+                        owes a defragment (#15). The raft member ID is the identity the cycle
+                        tracks: a voter whose ID left the live membership, or whose observed
+                        fragmentation fell back under the thresholds, leaves the pending list
+                        without a defragment.
+                      minProperties: 1
+                      properties:
+                        endpoint:
+                          description: |-
+                            endpoint is the voter's client URL the check observed. The
+                            defragment always dials the voter's own endpoint, never the VIP.
+                            It must not be empty and must be at most 1024 characters.
+                          maxLength: 1024
+                          minLength: 1
+                          type: string
+                        memberID:
+                          description: |-
+                            memberID is the voter's Raft member ID, in lowercase hexadecimal.
+                            It must match ^[0-9a-f]{1,16}$.
+                          maxLength: 16
+                          minLength: 1
+                          type: string
+                          x-kubernetes-validations:
+                          - message: memberID must be lowercase hexadecimal
+                            rule: self.matches('^[0-9a-f]{1,16}$')
+                        name:
+                          description: |-
+                            name is the voter's member name (quorumName-dataPlane). It must not
+                            be empty and must be at most 63 characters.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                      required:
+                      - endpoint
+                      - memberID
+                      - name
+                      type: object
+                    maxItems: 3
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  recovery:
+                    description: |-
+                      recovery is the durable hold a defragment whose outcome stayed
+                      uncertain leaves behind: the action expired with no recorded
+                      outcome, the RPC returned an answer the server never confirmed, or
+                      the post-action health confirmation did not hold. It carries the
+                      expired claim's exact voter lineage and is written atomically with
+                      the claim's resolution, before any prior lock is removed. While it
+                      is set, no backup, roll or further maintenance may act on the
+                      quorum — the hold survives restarts and maintenance mode changes
+                      and is released ONLY by a fresh, fully attributed observation of
+                      the voting membership answering, the affected voter included;
+                      never by elapsed time alone, and never by the affected voter's
+                      absence. When omitted, no outcome is unrecovered; when present, it
+                      is a complete record — every required field set — and a present but
+                      empty or partial object is refused.
+
+                      Readers hold on MaintenanceRecovery.Held, never on one field: a
+                      record the server never admitted, empty or partial, still holds.
+                      Evidence may release only a record that is Complete.
+                    minProperties: 1
+                    properties:
+                      clusterID:
+                        description: |-
+                          clusterID is the etcd cluster identity, in lowercase hexadecimal,
+                          the expired claim recorded: the release requires the answering
+                          quorum's membership listing to name this same cluster, so evidence
+                          from another cluster whose raft member IDs happen to match is never
+                          credited to the affected voter. It must match ^[0-9a-f]{1,16}$.
+                          When omitted, the claim was recorded before the cluster identity
+                          was; the identity is never filled in afterwards, and the release is
+                          bound to the affected voter's raft member ID and name only, which
+                          the release event states.
+                        maxLength: 16
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                        - message: clusterID must be lowercase hexadecimal
+                          rule: self.matches('^[0-9a-f]{1,16}$')
+                      deadline:
+                        description: |-
+                          deadline is when the unrecovered action's outcome stopped being
+                          waitable, as the expired claim recorded it. It is set whenever the
+                          recovery is.
+                        format: date-time
+                        type: string
+                      endpoint:
+                        description: |-
+                          endpoint is the affected voter's client URL the claim recorded. It
+                          must not be empty and must be at most 1024 characters.
+                        maxLength: 1024
+                        minLength: 1
+                        type: string
+                      memberID:
+                        description: |-
+                          memberID is the affected voter's Raft member ID, in lowercase
+                          hexadecimal. It must match ^[0-9a-f]{1,16}$.
+                        maxLength: 16
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                        - message: memberID must be lowercase hexadecimal
+                          rule: self.matches('^[0-9a-f]{1,16}$')
+                      name:
+                        description: |-
+                          name is the affected voter's member name (quorumName-dataPlane). It
+                          must not be empty and must be at most 63 characters.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      startedAt:
+                        description: |-
+                          startedAt is when the unrecovered defragment was dispatched, as the
+                          expired claim recorded it. It is set whenever the recovery is.
+                        format: date-time
+                        type: string
+                    required:
+                    - deadline
+                    - endpoint
+                    - memberID
+                    - name
+                    - startedAt
+                    type: object
+                type: object
               measuredImage:
                 description: |-
                   measuredImage is the canary's measurement of spec.image (#44,
@@ -994,6 +1666,174 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                type: object
+              tuning:
+                description: |-
+                  tuning reports the quorum's tuning state (#15): the durable adoption
+                  discriminator established at first projection, and the resolved
+                  effective configuration its members ran as of the last completed
+                  roll. When omitted, no tuning state has been recorded yet.
+                minProperties: 1
+                properties:
+                  adoption:
+                    description: |-
+                      adoption is the durable discriminator of how this quorum's members
+                      are projected (#15), established by the control operator at the
+                      quorum's first projection and immutable afterwards. Baseline means
+                      the quorum's members carry a resolved effective workload
+                      configuration — every omitted tuning field of the spec resolves to
+                      the production baseline. Legacy means the quorum predates the tuning
+                      contract: its members keep their legacy render byte for byte until
+                      spec.tuning explicitly adopts the new settings. It must be Baseline
+                      or Legacy when set.
+                    enum:
+                    - Baseline
+                    - Legacy
+                    maxLength: 16
+                    minLength: 1
+                    type: string
+                  appliedConfig:
+                    description: |-
+                      appliedConfig is the resolved effective workload configuration the
+                      quorum's settled members ran as of the last completed roll: the
+                      configuration every projected Member carries in
+                      spec.effectiveConfig, which advances only after a roll's every
+                      member passed its health gate. When omitted, no configuration has
+                      been applied yet — a legacy quorum's members carry none.
+                    minProperties: 1
+                    properties:
+                      backendQuota:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          backendQuota is the etcd backend quota every member runs, in bytes
+                          rendered as a Kubernetes quantity. It must be at least 1Gi and at
+                          most 8Gi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      cpuLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          cpuLimit is the etcd container's CPU limit. When omitted, the
+                          container carries no CPU limit.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      cpuRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: cpuRequest is the etcd container's CPU request.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      electionTimeoutMillis:
+                        description: |-
+                          electionTimeoutMillis is the Raft election timeout, in milliseconds.
+                          The value must be between 1000 and 50000, inclusive.
+                        format: int32
+                        maximum: 50000
+                        minimum: 1000
+                        type: integer
+                      heartbeatIntervalMillis:
+                        description: |-
+                          heartbeatIntervalMillis is the Raft heartbeat interval, in
+                          milliseconds. The value must be between 100 and 5000, inclusive.
+                        format: int32
+                        maximum: 5000
+                        minimum: 100
+                        type: integer
+                      logLevel:
+                        description: 'logLevel is the etcd log level: Normal or Debug.'
+                        enum:
+                        - Normal
+                        - Debug
+                        type: string
+                      memoryLimit:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          memoryLimit is the etcd container's memory limit. When omitted, the
+                          container carries no memory limit.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memoryRequest:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: memoryRequest is the etcd container's memory
+                          request.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      priorityClassName:
+                        description: |-
+                          priorityClassName is the member pod's PriorityClass. It must not be
+                          empty and must be at most 253 characters.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      snapshotCount:
+                        description: |-
+                          snapshotCount is the number of Raft entries between Raft snapshots.
+                          The value must be between 1000 and 100000, inclusive.
+                        format: int32
+                        maximum: 100000
+                        minimum: 1000
+                        type: integer
+                      tlsCipherSuites:
+                        description: |-
+                          tlsCipherSuites names the TLS 1.2 cipher suites of the members'
+                          client and peer listeners, in order, by IANA name. When omitted, the
+                          Go runtime's secure defaults apply. The list must contain at least 1
+                          and at most 6 entries, each at most 64 characters.
+                        items:
+                          maxLength: 64
+                          minLength: 1
+                          type: string
+                        maxItems: 6
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      tlsMinVersion:
+                        description: |-
+                          tlsMinVersion is the minimum TLS version of the members' client and
+                          peer listeners: VersionTLS12 or VersionTLS13.
+                        enum:
+                        - VersionTLS12
+                        - VersionTLS13
+                        type: string
+                    required:
+                    - backendQuota
+                    - cpuRequest
+                    - electionTimeoutMillis
+                    - heartbeatIntervalMillis
+                    - logLevel
+                    - memoryRequest
+                    - priorityClassName
+                    - snapshotCount
+                    - tlsMinVersion
+                    type: object
+                  enrollment:
+                    description: |-
+                      enrollment is the durable record that this quorum's workload
+                      enrollment began (#15 RC): set to Enrolled at the moment a legacy
+                      quorum's first member under the adopted policy is dispatched — before
+                      any voter change — and never cleared afterwards. It closes the window
+                      an uncompleted enrollment has between the user adopting spec.tuning
+                      and the applied configuration recording the finished roll: a spec
+                      that clears partway through the enrollment keeps resolving the
+                      workload baseline, so the nil legacy fast-path and a policy removal
+                      can never undo requirements voters already run. A baseline quorum
+                      never sets it — its adoption stamp already resolves the workload —
+                      and a legacy quorum that never enrolled sets nothing here. It must be
+                      Enrolled when set.
+                    enum:
+                    - Enrolled
+                    maxLength: 16
+                    minLength: 1
+                    type: string
                 type: object
             type: object
         required:

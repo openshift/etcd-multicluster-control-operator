@@ -12,6 +12,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	. "github.com/onsi/gomega"
 
 	"github.com/openshift/etcd-multicluster-control-operator/internal/fleet"
@@ -46,6 +49,10 @@ const (
 	fixtureEndpointIP = "10.0.0.5"
 	// fixtureNamespace is the namespace the fixtures live in.
 	fixtureNamespace = "default"
+	// testOperatorImage is the operator image the backup, maintenance and
+	// recovery fixtures inject: a digest-shaped placeholder whose only
+	// meaning is that the reconciler considers an image configured.
+	testOperatorImage = "registry.example/etcd-multicluster-control-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	// testClusterID is the management-cluster identity plain tests stamp on a
 	// reconciler: they run outside envtest, so no kube-system UID exists to
 	// read, and every fleet-global name is derived from it (#54).
@@ -61,9 +68,42 @@ const (
 	testBackupBucket = "quorum-backups"
 	testBackupRegion = "us-west-2"
 	// testDataplaneReadyReason is the Dataplane Ready condition's reason
-	// in the #24 plane fixtures.
+	// in the #24 plane fixtures; testReachableReason the same for the
+	// plane-registration fixtures that reconcile through a fake STS client.
 	testDataplaneReadyReason = "Ready"
+	testReachableReason      = "Reachable"
+	// testLogLevelNormal and testLogLevelDebug are the log levels the #15
+	// fixtures set and assert on the effective configuration.
+	testLogLevelNormal = "Normal"
+	testLogLevelDebug  = "Debug"
+	// testOwnerAPIVersion and testKindEtcdCluster build the owner
+	// references the fixtures stamp on plane-side claims and Jobs.
+	testOwnerAPIVersion = "etcd-multicluster.managed.openshift.io/v1alpha1"
+	testKindEtcdCluster = "EtcdCluster"
+	// fixtureClusterID is the cluster identity every test status answer
+	// carries in its response header (#15 RC): the identity verdicts compare
+	// it across endpoints, the way a real etcd answers with one cluster ID.
+	fixtureClusterID = uint64(0x51a15c0ffee0001)
+	// testUnqualifiedPlatform is a well-formed `Go OS/Arch: ` report of an
+	// architecture this operator is not qualified to advertise (#15).
+	testUnqualifiedPlatform = "linux/ppc64le"
+	// testPreviousIncarnationUID is the UID of an earlier incarnation of a
+	// Member name: a pod or claim bound to it is not the current Member's.
+	testPreviousIncarnationUID = "uid-previous-incarnation"
 )
+
+// voterStatus is one voter's local Status() answer the way a real etcd
+// serves it (#15 RC): the response header names the answering raft member
+// and the cluster it belongs to, so the identity verdicts can attribute the
+// answer. Fakes that omit the header answer like pre-#15-RC fakes did —
+// no identity — and every identity-checked gate rejects them.
+func voterStatus(id, leader uint64) *clientv3.StatusResponse {
+	return &clientv3.StatusResponse{
+		Header:  &etcdserverpb.ResponseHeader{MemberId: id, ClusterId: fixtureClusterID},
+		Version: fixtureVersion,
+		Leader:  leader,
+	}
+}
 
 // managementClusterID is the envtest management cluster's kube-system
 // Namespace UID: the identity input #53 stamps into Member.spec.owner and #54
