@@ -1,0 +1,244 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/awsbackup"
+	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
+)
+
+// The creation-time snapshot restore of #6 (ADR-0055 amending ADR-0011).
+// A quorum created with spec.restore places and restores ONE founding
+// member: the control operator presigns the snapshot URL on the
+// management cluster (a data plane never sees an AWS credential), projects
+// the URL as a short-lived Secret into the quorum's fleet namespace, and
+// points the founding Member at it — the member pod's gate script
+// downloads the snapshot and restores it into its data directory before
+// etcd starts (the member operator's half of the contract). Once the
+// founding member reports healthy with a leader, the restore is done: the
+// Secret is deleted, SnapshotRestored flips True, and the quorum grows to
+// spec.members through the ordinary learner joins of the membership
+// engine. The restore never spans more than the founding member, so a
+// restore quorum is a 1-member quorum until it is healthy — never
+// auto-replaced, never shrunk, never updated underneath.
+
+const (
+	// restoreSecretName is the name of the restore Secret projected into
+	// the quorum's fleet namespace on the founding member's data plane.
+	// Fixed and namespace-local: the fleet namespace is per-quorum (#54,
+	// ADR-0049), so 16 characters always fit the 63-character DNS budget
+	// even for a maximal member name.
+	restoreSecretName = "restore-snapshot"
+
+	// restorePresignExpiry is the lifetime of the presigned snapshot
+	// download URL: long enough for a founding member to download a
+	// multi-gigabyte snapshot at first start, short enough that the URL is
+	// single-purpose.
+	restorePresignExpiry = 30 * time.Minute
+)
+
+// restorePending reports whether the quorum still owes its creation-time
+// snapshot restore: spec.restore names a snapshot and the restore has not
+// been observed done yet (ConditionSnapshotRestored is not True — absent
+// counts as pending, so a quorum created with a restore starts pending).
+func restorePending(q *etcdclusterv1alpha1.EtcdCluster) bool {
+	if q.Spec.Restore.URL == "" {
+		return false
+	}
+	c := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionSnapshotRestored)
+	return c == nil || c.Status != metav1.ConditionTrue
+}
+
+// effectiveDesiredMembers is the quorum size the placement, membership and
+// failure-response paths converge a restoring quorum on: ONE member while
+// the restore is pending (the founding member must come up restored and
+// healthy before any peer joins its freshly-seeded cluster), spec.members
+// afterwards. Every spec.members reader that drives convergence goes
+// through here; readers that only report or gate on the user's declaration
+// keep reading spec.members.
+func effectiveDesiredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
+	if restorePending(q) {
+		return 1
+	}
+	return q.Spec.Members
+}
+
+// restoreURL resolves the HTTPS download URL of the quorum's restore
+// snapshot: an https:// spec URL is used as-is; an s3:// URL is presigned
+// with the management cluster's credentials (spec.restore.s3.credentials
+// when set, the operator's ambient IRSA otherwise) for
+// restorePresignExpiry. Tests inject r.resolveRestoreURL to fake the
+// presigner. The resolved URL carries a SigV4 signature in its query
+// string — never log it, never put it in a condition or event message.
+func (r *EtcdClusterReconciler) restoreURL(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (string, error) {
+	if r.resolveRestoreURL != nil {
+		return r.resolveRestoreURL(ctx, q)
+	}
+	restore := q.Spec.Restore
+	if !strings.HasPrefix(restore.URL, "s3://") {
+		return restore.URL, nil
+	}
+	var payload []byte
+	if name := restore.S3.Credentials.Name; name != "" {
+		secret := &corev1.Secret{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: name}, secret); err != nil {
+			return "", fmt.Errorf("reading restore credentials secret %s/%s: %w", q.Namespace, name, err)
+		}
+		payload = secret.Data[awsbackup.CredentialsKey()]
+	}
+	uploader, err := awsbackup.NewUploader(ctx, awsbackup.Options{
+		Region:          restore.S3.Region,
+		Endpoint:        restore.S3.Endpoint,
+		CredentialsData: payload,
+	})
+	if err != nil {
+		return "", err
+	}
+	return uploader.PresignGetURL(ctx, restore.URL, restorePresignExpiry)
+}
+
+// projectRestore ensures the restore Secret in the quorum's fleet
+// namespace on the founding member's data plane and returns the
+// MemberRestore pointing the founding Member at it. The Secret carries
+// exactly the memberv1alpha1.RestoreSecretURLKey key — the contract key
+// the member pod's gate script reads — and is updated in place while the
+// restore is pending (a re-presign after an operator restart must reach
+// the member before it first starts).
+func (r *EtcdClusterReconciler) projectRestore(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	remote client.Client, namespace string) (memberv1alpha1.MemberRestore, error) {
+
+	url, err := r.restoreURL(ctx, q)
+	if err != nil {
+		return memberv1alpha1.MemberRestore{}, fmt.Errorf("resolving the restore snapshot URL: %w", err)
+	}
+	desired := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: restoreSecretName, Namespace: namespace},
+		Data:       map[string][]byte{memberv1alpha1.RestoreSecretURLKey: []byte(url)},
+	}
+	var existing corev1.Secret
+	err = remote.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := remote.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
+			return memberv1alpha1.MemberRestore{}, fmt.Errorf("creating restore secret %s/%s: %w", namespace, restoreSecretName, err)
+		}
+	case err != nil:
+		return memberv1alpha1.MemberRestore{}, fmt.Errorf("reading restore secret %s/%s: %w", namespace, restoreSecretName, err)
+	case !equality.Semantic.DeepEqual(existing.Data, desired.Data):
+		existing.Data = desired.Data
+		if err := remote.Update(ctx, &existing); err != nil {
+			return memberv1alpha1.MemberRestore{}, fmt.Errorf("updating restore secret %s/%s: %w", namespace, restoreSecretName, err)
+		}
+	}
+	return memberv1alpha1.MemberRestore{SecretName: restoreSecretName}, nil
+}
+
+// finishSnapshotRestore completes a pending restore on the pass whose
+// health gate the restored founding member cleared, and reports whether
+// the quorum should requeue immediately to grow to spec.members (the
+// growth itself is the ordinary placement and learner flows' — one plane
+// admitted per pass). A quorum without a pending restore passes straight
+// through.
+func (r *EtcdClusterReconciler) finishSnapshotRestore(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (bool, error) {
+
+	if !restorePending(q) {
+		return false, nil
+	}
+	if err := r.completeSnapshotRestore(ctx, q, placements); err != nil {
+		return false, err
+	}
+	return q.Spec.Members > 1, nil
+}
+
+// reportRestoreInProgress marks the restore pending while it runs: every
+// pass that ends before the founding member reports healthy with a leader
+// carries SnapshotRestored=False/Restoring, so the state is visible from
+// the first pass, not only once the member is up.
+func (r *EtcdClusterReconciler) reportRestoreInProgress(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) {
+	if !restorePending(q) {
+		return
+	}
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionSnapshotRestored, metav1.ConditionFalse, "Restoring",
+		fmt.Sprintf("Restoring the quorum from %s onto its founding member; the quorum grows to %d members once the restore is done",
+			redactURL(q.Spec.Restore.URL), q.Spec.Members))
+}
+
+// completeSnapshotRestore runs on the first pass whose health gate the
+// restored founding member cleared: the snapshot is in the member's data
+// directory, etcd is serving with a leader, so the short-lived restore
+// Secret is deleted from the data plane (its absence makes the member
+// pod's optional mount skip the restore on every later restart) and
+// SnapshotRestored flips True. The quorum grows to spec.members on the
+// passes that follow, through the ordinary placement and learner flows.
+func (r *EtcdClusterReconciler) completeSnapshotRestore(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) error {
+
+	var founder *memberPlacement
+	for i := range placements {
+		if !placements[i].Retiring {
+			founder = &placements[i]
+			break
+		}
+	}
+	if founder == nil {
+		// No placement to attribute the restore to: the placement phase
+		// owns that failure; nothing to complete here.
+		return nil
+	}
+	remote, err := r.dataplaneClient(ctx, founder.DataPlane)
+	if err != nil {
+		return fmt.Errorf("resolving the founding member's data plane %s: %w", founder.DataPlane, err)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name:      restoreSecretName,
+		Namespace: r.fleetNamespace(ctx, q),
+	}}
+	if err := remote.Delete(ctx, secret); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("deleting the restore secret from data plane %s: %w", founder.DataPlane, err)
+	}
+	msg := fmt.Sprintf("Restored the quorum from %s onto member %s",
+		redactURL(q.Spec.Restore.URL), founder.Member)
+	r.record(q, "Normal", "SnapshotRestored", msg)
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionSnapshotRestored, metav1.ConditionTrue, "Restored", msg)
+	logf.FromContext(ctx).Info("Snapshot restore complete", "member", founder.Member, "dataPlane", founder.DataPlane)
+	return nil
+}
+
+// redactURL strips a URL's query string: presigned download URLs carry
+// their SigV4 signature there, which must never reach a log, an event or a
+// condition message.
+func redactURL(raw string) string {
+	if raw, _, found := strings.Cut(raw, "?"); found {
+		return raw
+	}
+	return raw
+}

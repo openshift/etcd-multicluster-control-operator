@@ -248,6 +248,36 @@ type EtcdClusterReconciler struct {
 	// is gone and before its successor is created. Tests inject an error to
 	// end the pass inside the #56 window; nil does nothing.
 	afterInPlaceDelete func(ctx context.Context, member string) error
+
+	// OperatorImage is the operator's own image reference (--operator-image,
+	// defaulting to the OPERATOR_IMAGE environment variable): the image the
+	// backup Jobs' upload container runs (#6, ADR-0055) — the operator's
+	// own binary in its backup-upload subcommand mode, so no third-party
+	// backup image enters the fleet. Empty falls back to discovering it
+	// from the operator's own Pod through the Downward API; a quorum with
+	// spec.backup reports BackupRecent=False while neither works.
+	OperatorImage string
+
+	// operatorImageMu guards operatorImageResolved, the image discovered
+	// from the operator's own Pod: the reconciler's workers can reach the
+	// discovery at the same time, and the Pod is read once per process.
+	operatorImageMu       sync.Mutex
+	operatorImageResolved string
+
+	// resolveRestoreURL resolves the HTTPS download URL of a quorum's
+	// restore snapshot (#6): https:// spec URLs pass through, s3:// URLs are
+	// presigned on this cluster. Tests inject a fake; nil runs the
+	// awsbackup presigner against spec.restore.s3's credentials.
+	resolveRestoreURL func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (string, error)
+
+	// BackupNow is the clock the backup phase reads (#6): nil is time.Now;
+	// tests inject a deterministic one.
+	BackupNow func() time.Time
+
+	// backupBackoff paces a failed backup Job's retry (#6): per-quorum
+	// hold, so a misconfigured bucket never spin-loops Jobs. Zero value
+	// works.
+	backupBackoff backupBackoff
 }
 
 // successorPKIEnsure resolves the successor-certificate hook: the
@@ -273,6 +303,9 @@ func (r *EtcdClusterReconciler) successorPKIEnsure(ctx context.Context, q *etcdc
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=namespaces,resourceNames=kube-system,verbs=get
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list
 
 // Reconcile moves the fleet toward the desired quorum, phase-gated:
 // validate → data-plane reachability → PKI → (projection → health →
@@ -306,22 +339,19 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// point of the annotation (scaling the plane's operator down would
 	// disrupt them all). Deletion is still honored above, and removing the
 	// annotation resumes reconciliation.
-	if quorum.Annotations[memberv1alpha1.AnnotationPaused] == "true" {
-		if c := meta.FindStatusCondition(quorum.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c == nil || c.Status != metav1.ConditionTrue {
-			r.record(&quorum, "Normal", "ReconcilePaused", "Reconciliation paused via annotation for operator recovery")
-		}
-		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionTrue, "Paused",
-			"Reconciliation paused via annotation for operator recovery; deletion is still honored, and removing the annotation resumes it")
+	if r.reconcilePause(ctx, &quorum) {
 		return ctrl.Result{}, nil
-	}
-	if c := meta.FindStatusCondition(quorum.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c != nil && c.Status != metav1.ConditionFalse {
-		setCondition(ctx, r, &quorum, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionFalse, "Active",
-			"Reconciliation resumed: the pause annotation is no longer set")
 	}
 
 	if proceed, res, err := r.gate(ctx, &quorum); !proceed {
 		return res, err
 	}
+
+	// Snapshot restore in progress (#6, ADR-0055): while the founding
+	// member has not yet reported healthy with a leader, the restore is
+	// visibly pending — the placement, membership and failure-response
+	// paths below all converge on one member until it does.
+	r.reportRestoreInProgress(ctx, &quorum)
 
 	// Fleet identity (#54, ADR-0049): every fleet-global name this pass may
 	// create — the per-quorum namespace on each plane, the AWS target group,
@@ -448,6 +478,18 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return health.result, nil
 	}
 	status, snap := health.status, health.snap
+
+	// Snapshot restore completion (#6, ADR-0055): the pass reaching here
+	// has a founding member that restored the spec.restore snapshot and
+	// answers the health probe with a leader. The short-lived restore
+	// Secret leaves the data plane, SnapshotRestored flips True, and the
+	// pass requeues immediately so the next one sees a restored quorum and
+	// grows it to spec.members through the ordinary learner flows.
+	if restored, err := r.finishSnapshotRestore(ctx, &quorum, placements); err != nil {
+		return ctrl.Result{}, err
+	} else if restored {
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
 	// Controlled update (#42): classify the distance from the applied
 	// state to the declaration and run the mechanic the classification
 	// selects. A fresh cluster (empty appliedImage) starts directly at
@@ -483,6 +525,16 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	setCondition(ctx, r, &quorum, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
 		fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
 
+	// Backup (#6, ADR-0055): only a healthy quorum with a leader is
+	// snapshotted, so the phase runs here, after the health gate cleared.
+	// A requeue it asks for (a Job still running, a failure backoff)
+	// overrides the steady-state cadence.
+	if requeue, err := r.reconcileBackup(ctx, &quorum); err != nil {
+		return ctrl.Result{}, err
+	} else if requeue > 0 {
+		return ctrl.Result{RequeueAfter: requeue}, nil
+	}
+
 	// Steady state: clean up projections left on retired planes. Removal
 	// skips namespace deletion when a plane is unreachable; a plane that
 	// returns (or a same-size replacement's retired plane) gets cleaned
@@ -490,6 +542,27 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	r.cleanupRetiredPlanes(ctx, &quorum)
 
 	return ctrl.Result{RequeueAfter: requeueSteady}, nil
+}
+
+// reconcilePause implements the #21 recovery-pause gate: while the
+// runbook's per-object annotation is set, the pass reports Paused=True and
+// stops (returns true); once the annotation is gone, a carried-true
+// condition flips back to False/Active. Deletion is honored before this
+// gate (see Reconcile).
+func (r *EtcdClusterReconciler) reconcilePause(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) bool {
+	if q.Annotations[memberv1alpha1.AnnotationPaused] != "true" {
+		if c := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c != nil && c.Status != metav1.ConditionFalse {
+			setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionFalse, "Active",
+				"Reconciliation resumed: the pause annotation is no longer set")
+		}
+		return false
+	}
+	if c := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionPaused); c == nil || c.Status != metav1.ConditionTrue {
+		r.record(q, "Normal", "ReconcilePaused", "Reconciliation paused via annotation for operator recovery")
+	}
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionPaused, metav1.ConditionTrue, "Paused",
+		"Reconciliation paused via annotation for operator recovery; deletion is still honored, and removing the annotation resumes it")
+	return true
 }
 
 // healthPhase is the outcome of the pass's observation, health-gate,

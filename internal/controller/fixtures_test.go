@@ -56,6 +56,10 @@ const (
 	// fixtures).
 	testHealthHealthy     = "Healthy"
 	testHealthUnreachable = "unreachable"
+	// testBackupBucket and testBackupRegion are the S3 destination the #6
+	// backup and restore fixtures share.
+	testBackupBucket = "quorum-backups"
+	testBackupRegion = "us-west-2"
 	// testDataplaneReadyReason is the Dataplane Ready condition's reason
 	// in the #24 plane fixtures.
 	testDataplaneReadyReason = "Ready"
