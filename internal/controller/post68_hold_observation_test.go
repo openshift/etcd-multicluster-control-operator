@@ -514,7 +514,7 @@ var _ = Describe("post68 held quorum observation", func() {
 	}
 	condString := func(c *metav1.Condition) string {
 		if c == nil {
-			return "<absent>"
+			return condAbsent
 		}
 		return fmt.Sprintf("%s/%s (%q)", c.Status, c.Reason, c.Message)
 	}
@@ -552,7 +552,7 @@ var _ = Describe("post68 held quorum observation", func() {
 		var m memberv1alpha1.Member
 		Expect(fx.planes[i].Get(ctx, memberKey(quorum, i), &m)).To(Succeed())
 		m.Status.Conditions = []metav1.Condition{
-			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: "PodStarting", LastTransitionTime: metav1.Now()},
+			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: updPodStarting, LastTransitionTime: metav1.Now()},
 		}
 		Expect(fx.planes[i].Update(ctx, &m)).To(Succeed())
 	}

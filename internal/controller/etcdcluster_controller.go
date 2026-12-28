@@ -537,6 +537,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.resolvePendingDriftRestart(ctx, &quorum); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Whether the membership phase below is skipped behind a drift restart
+	// still pending after the early resolution (#68): a pass that skips it
+	// has not aligned raft with the target, so its retirees may still vote.
+	membershipHeld := driftRestartPending(&quorum)
 
 	// Membership reconciliation (ADR-0019): align live membership with
 	// spec before steady-state projection — a joining member's pod must
@@ -626,13 +630,29 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Backup (#6, ADR-0055) and hub-coordinated defrag maintenance (#15):
 	// the operational phases of a healthy steady quorum, then the steady
-	// state's cleanup and cadence.
-	return r.steadyPass(ctx, &quorum, placements)
+	// state's cleanup and cadence — unless a drift restart released late
+	// defers them (#68), which steadyPass checks first, this pass's
+	// observation already published above.
+	return r.steadyPass(ctx, &quorum, placements, membershipHeld)
 }
 
-// steadyPass finishes a healthy steady pass (#6, #15): the operational
-// phases run — backup first, maintenance second; a backup Job in flight,
-// including one the backup phase just created this pass, holds the
+// steadyPass finishes a healthy steady pass (#6, #15). membershipHeld
+// reports whether this pass skipped the membership phase behind a drift
+// restart still pending after the early resolution (#68).
+//
+// A drift restart released LATE — by the drift phase, after the
+// membership phase was skipped behind it (#68) — ends the pass first,
+// before any operational or cleanup call: the steady phases run only on a
+// pass whose membership phase ran. The retired-plane cleanup reads the
+// placement alone, and the placement a held pass persisted no longer
+// names a queued scale-down's retirees while raft still lists them, so
+// on this pass it would delete a still-voting retiree's namespace. The
+// next pass finds no record standing, removes each retiree one voter at
+// a time behind the membership engine's gates — its namespace with it —
+// and only then reaches the cleanup.
+//
+// Otherwise the operational phases run — backup first, maintenance
+// second; a backup Job in flight, including one the backup phase just created this pass, holds the
 // maintenance, and the maintenance's own in-flight intent holds a due
 // backup, so a defragment and a snapshot never overlap, in either
 // direction — then the pass cleans up projections left on retired planes
@@ -644,7 +664,12 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // (proceed=false): an intent's deadline or a cool-down's remaining minutes
 // must never be re-polled at the steady cadence.
 func (r *EtcdClusterReconciler) steadyPass(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (ctrl.Result, error) {
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement, membershipHeld bool) (ctrl.Result, error) {
+
+	if membershipHeld && !driftRestartPending(q) {
+		logf.FromContext(ctx).V(1).Info("Deferred the steady phases to the pass after a late drift-restart release")
+		return ctrl.Result{RequeueAfter: requeuePKI}, nil
+	}
 
 	res, proceed, err := r.reconcileOperationalPhases(ctx, q, placements)
 	if !proceed {
