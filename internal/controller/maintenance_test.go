@@ -1137,7 +1137,7 @@ var _ = Describe("hub-coordinated defrag maintenance (#15)", func() {
 		l.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{}
 		l.Status.Conditions = append(l.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionSnapshotRestored, Status: metav1.ConditionTrue,
-			Reason: "Restored", LastTransitionTime: metav1.Now(),
+			Reason: reasonRestored, LastTransitionTime: metav1.Now(),
 		})
 		l.Status.Placement.Target = l.Status.Placement.Target[:2]
 		Expect(k8sClient.Update(ctx, l)).To(Succeed())

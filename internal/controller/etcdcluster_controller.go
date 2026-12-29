@@ -586,8 +586,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// has a founding member that restored the spec.restore snapshot and
 	// answers the health probe with a leader. The short-lived restore
 	// Secret leaves the data plane, SnapshotRestored flips True, and the
-	// pass requeues immediately so the next one sees a restored quorum and
-	// grows it to spec.members through the ordinary learner flows.
+	// pass requeues immediately: the next one still converges on the
+	// founder alone (restoreFounderOnly) and earns its applied state in the
+	// update phase below, and only the passes after that grow the quorum
+	// to spec.members through the ordinary learner flows.
 	if restored, err := r.finishSnapshotRestore(ctx, &quorum, placements); err != nil {
 		return ctrl.Result{}, err
 	} else if restored {

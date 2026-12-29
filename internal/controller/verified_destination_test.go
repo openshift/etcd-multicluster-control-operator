@@ -1962,6 +1962,360 @@ var _ = Describe("verified destination (#15)", func() {
 		})
 	})
 
+	// A restored founder's growth (#6, #15). A quorum created from a
+	// snapshot places ONE founder, which restores the snapshot and comes up
+	// healthy with a leader; SnapshotRestored flips True and the quorum grows
+	// to spec.members through the membership engine's learner joins. Those
+	// joins run behind the destination enforcement gate, which acts on an
+	// APPLIED quorum only — and a fresh quorum's applied state is earned by
+	// the update phase's fresh-bootstrap path, which a pass reaches only
+	// after the membership phase. A real KIND restore stalled exactly there:
+	// the pass that completed the restore returned before the update phase,
+	// the next pass admitted a joiner, and every pass after it had the gate
+	// refuse that joiner ("the destination enforcement gate does not project
+	// founding shells") ahead of the only phase that could earn the state.
+	//
+	// The specs drive whole Reconcile passes over a tuned (Baseline) restore
+	// quorum on two planes — the founder's and one spare — with the planes'
+	// probe canaries settling the way a kubelet would (planeClient) and
+	// cert-manager's leaves issued between passes (satisfyPKI). Every pass is
+	// driven explicitly and the bound is a pass count, never a timeout.
+	Describe("a restored founder's growth to spec.members (#6, #15)", func() {
+		const (
+			rgSnapshot   = "s3://" + testBackupBucket + "/restore-growth/1712345678.db"
+			rgPresigned  = "https://s3.example/restore-growth/1712345678.db?X-Amz-Signature=fixture"
+			rgFounderPod = "vd-pod-uid-dp1"
+			rgClass      = "etcd-multicluster-member"
+			// rgStall is the refusal the KIND run logged on every pass.
+			rgStall = "the destination enforcement gate does not project founding shells"
+		)
+		// joiner is the member the selector mints on the spare plane 2.
+		joiner := func() string { return vdQuorum + "-" + plane(2) + memberSuffixA }
+
+		var (
+			founderPlane *planeClient
+			sparePlane   *planeClient
+			membership   *gateProbe
+		)
+
+		// rgSeed shapes the durable state the specs start from.
+		type rgSeed struct {
+			// restored: the restore-completing pass already ran
+			// (SnapshotRestored=True); otherwise the restore is pending and
+			// the founder has just come up restored and healthy.
+			restored bool
+			// target overrides status.placement.target (nil: the founder alone).
+			target []etcdclusterv1alpha1.PlacementMember
+			// founder bends the founder's Member before it is stored.
+			founder func(*memberv1alpha1.Member)
+			// status bends the persisted status before it is stored.
+			status func(*etcdclusterv1alpha1.EtcdClusterStatus)
+		}
+
+		// seed persists a restore quorum created from nothing (the Baseline
+		// adoption stamp and the founder pin both landed before the founder
+		// was first projected), its founder on plane 1 — restored, ready,
+		// proving the configuration it runs — and a Ready spare plane 2 that
+		// carries the target priority class and hosts nothing. The founder's
+		// one-member raft answers both the membership listing and the health
+		// probe. It returns the quorum's canonical effective target.
+		seed := func(s rgSeed) *memberv1alpha1.MemberEffectiveConfig {
+			ensureCertManagerAPI()
+			// The same cross-spec purge bootstrap performs: envtest runs no
+			// garbage collector.
+			for _, name := range []string{member(1), joiner(), q.Name + "-client", q.Name + "-ca-tls"} {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &certmanagerv1.Certificate{
+					ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: name},
+				}))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: name + "-tls"},
+				}))).To(Succeed())
+			}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: q.Name + "-ca-tls"},
+			}))).To(Succeed())
+
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+				URL: rgSnapshot, S3: etcdclusterv1alpha1.RestoreS3Options{Region: testBackupRegion},
+			}
+			q.Status.Tuning.Adoption = etcdclusterv1alpha1.TuningAdoptionBaseline
+			target := mustTarget(q)
+			q.Status.BootstrapTarget = etcdclusterv1alpha1.BootstrapTarget{Image: vdImage, Config: tuning.AppliedOf(target)}
+			founderEntry := etcdclusterv1alpha1.PlacementMember{Name: plane(1), Member: member(1)}
+			q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{founderEntry}
+			q.Status.Placement.Target = []etcdclusterv1alpha1.PlacementMember{founderEntry}
+			if s.target != nil {
+				q.Status.Placement.Target = s.target
+			}
+			restore := metav1.Condition{
+				Type: etcdclusterv1alpha1.ConditionSnapshotRestored, Status: metav1.ConditionFalse, Reason: "Restoring",
+				Message:            "Restoring the quorum from " + rgSnapshot + " onto its founding member",
+				ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
+			}
+			if s.restored {
+				restore.Status, restore.Reason = metav1.ConditionTrue, reasonRestored
+				restore.Message = "Restored the quorum from " + rgSnapshot + " onto member " + member(1)
+			}
+			q.Status.Conditions = []metav1.Condition{restore}
+			if s.status != nil {
+				s.status(&q.Status)
+			}
+			st := q.Status.DeepCopy()
+			Expect(k8sClient.Create(ctx, q)).To(Succeed())
+			DeferCleanup(func() { remove(ctx, q) })
+			q.Status = *st
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+			founder := liveMember(1, target)
+			founder.Spec.InitialClusterState = clusterStateNew
+			founder.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: restoreSecretName}
+			founder.Status.PodName = member(1)
+			founder.Status.PodUID = rgFounderPod
+			if s.founder != nil {
+				s.founder(founder)
+			}
+			founderPlane = newPlane(1, founder, priorityClass(rgClass))
+			sparePlane = newPlane(2, priorityClass(rgClass))
+
+			membership = &gateProbe{fakeCluster: &fakeCluster{nextLearnr: 9}, statuses: map[string]*clientv3.StatusResponse{}}
+			v := voter(1, member(1), peerURL(1))
+			v.ClientURLs = []string{clientEp(1)}
+			membership.members = append(membership.members, v)
+			membership.statuses[clientEp(1)] = voterStatus(1, 1)
+			r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+				return membership, nil
+			}
+			r.buildMembershipProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster,
+				[]memberPlacement) (quorumProbe, error) {
+				return membership, nil
+			}
+			// The presigner is faked: no AWS call is made from a spec.
+			r.resolveRestoreURL = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (string, error) {
+				return rgPresigned, nil
+			}
+			return target
+		}
+
+		// rgPass is what one outer pass returned and left persisted.
+		type rgPass struct {
+			err     error
+			applied string
+			planes  []string
+		}
+
+		// drive runs up to limit outer Reconcile passes, issuing cert-manager's
+		// leaves after each, and stops early once done reports true.
+		drive := func(limit int, done func() bool) []rgPass {
+			var out []rgPass
+			for range limit {
+				_, err := reconcileOnce()
+				var live etcdclusterv1alpha1.EtcdCluster
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+				planes := make([]string, 0, len(live.Status.Placement.Target))
+				for _, pm := range live.Status.Placement.Target {
+					planes = append(planes, pm.Name)
+				}
+				out = append(out, rgPass{err: err, applied: live.Status.AppliedImage, planes: planes})
+				satisfyPKI()
+				if done != nil && done() {
+					break
+				}
+			}
+			return out
+		}
+
+		passErrors := func(passes []rgPass) []string {
+			var out []string
+			for i, p := range passes {
+				if p.err != nil {
+					out = append(out, fmt.Sprintf("pass %d: %v", i+1, p.err))
+				}
+			}
+			return out
+		}
+
+		liveQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
+			var live etcdclusterv1alpha1.EtcdCluster
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+			return &live
+		}
+
+		shellOnSpare := func() *memberv1alpha1.Member {
+			var m memberv1alpha1.Member
+			err := sparePlane.Get(ctx, client.ObjectKey{Namespace: nsName(), Name: joiner()}, &m)
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			Expect(err).NotTo(HaveOccurred())
+			return &m
+		}
+
+		// expectEarnedBeforeGrowth: no pass ever published a target beyond
+		// the founder while the applied state was unearned.
+		expectEarnedBeforeGrowth := func(passes []rgPass) {
+			for i, p := range passes {
+				if len(p.planes) > 1 {
+					Expect(p.applied).To(Equal(vdImage),
+						"pass %d published target %v while the founder's applied state was unearned", i+1, p.planes)
+				}
+			}
+		}
+
+		// expectAdmittedBehindTheGate: the joiner's destination was probed for
+		// the exact workload, its shell is pinned to what the probe reported,
+		// and no learner reached raft before the gate observes its render.
+		expectAdmittedBehindTheGate := func(target *memberv1alpha1.MemberEffectiveConfig, passes []rgPass) {
+			shell := shellOnSpare()
+			Expect(shell).NotTo(BeNil(),
+				"RESTORE_GROWTH_STALL: no joiner shell on %s after %d passes (errors: %v)", plane(2), len(passes), passErrors(passes))
+			Expect(shell.Spec.VerifiedArchitectures).To(Equal([]string{memberv1alpha1.ArchAMD64}),
+				"the shell carries exactly the architecture its destination probe reported")
+			Expect(shell.Spec.InitialClusterState).To(Equal(clusterStateExisting))
+			Expect(shell.Spec.Image).To(Equal(vdImage))
+			Expect(equality.Semantic.DeepEqual(shell.Spec.EffectiveConfig, target)).To(BeTrue())
+			Expect(shell.Spec.Restore).To(BeZero(), "a joiner replicates over raft; it never restores the snapshot")
+			key := canaryTuningKey(vdImage, effectiveconfig.Resolve(target).EtcdArgs())
+			probed := false
+			probes := probePodsOn(sparePlane, canaryTuningFlags)
+			for i := range probes {
+				probed = probed || probes[i].Annotations[canaryImageAnnotation] == key
+			}
+			Expect(probed).To(BeTrue(), "the destination was probed for the image and args the joiner runs")
+			Expect(membership.added).To(BeEmpty(),
+				"no learner is registered before the destination proves the joiner's constraint enforceable")
+			Expect(membership.members).To(HaveLen(1), "raft still holds the founder alone")
+			sc := conditionOf(conditionScaling)
+			Expect(sc).NotTo(BeNil())
+			Expect(sc.Status).To(Equal(metav1.ConditionTrue))
+			Expect(sc.Reason).To(Equal("AwaitingDestinationEnforcement"))
+		}
+
+		It("completes the restore, earns the founder's applied state, then admits the first joiner behind the destination gate", func() {
+			target := seed(rgSeed{})
+
+			passes := drive(8, func() bool { return shellOnSpare() != nil })
+
+			Expect(passErrors(passes)).To(BeEmpty(),
+				"RESTORE_GROWTH_STALL: a pass failed — the membership phase refused the restored quorum's joiner ahead of the phase that earns the applied state")
+			live := liveQuorum()
+			restored := meta.FindStatusCondition(live.Status.Conditions, etcdclusterv1alpha1.ConditionSnapshotRestored)
+			Expect(restored).NotTo(BeNil())
+			Expect(restored.Status).To(Equal(metav1.ConditionTrue), "the restore completed")
+
+			By("the founder earned the applied state from what it proves running, before any plane was admitted")
+			Expect(live.Status.AppliedImage).To(Equal(vdImage))
+			Expect(tuning.Equal(live.Status.Tuning.AppliedConfig, tuning.AppliedOf(target))).To(BeTrue())
+			Expect(live.Status.BootstrapTarget.Pinned()).To(BeFalse(), "earning releases the founder pin")
+			expectEarnedBeforeGrowth(passes)
+
+			By("the joiner is admitted through the ordinary gates")
+			expectAdmittedBehindTheGate(target, passes)
+
+			By("the founder keeps the restore it was born with; the short-lived Secret left its plane")
+			f := liveMemberOn(founderPlane, member(1))
+			Expect(f.Spec.Restore).To(Equal(memberv1alpha1.MemberRestore{SecretName: restoreSecretName}))
+			Expect(f.Spec.Image).To(Equal(vdImage))
+			Expect(equality.Semantic.DeepEqual(f.Spec.EffectiveConfig, target)).To(BeTrue())
+			var secret corev1.Secret
+			Expect(apierrors.IsNotFound(founderPlane.Get(ctx,
+				client.ObjectKey{Namespace: nsName(), Name: restoreSecretName}, &secret))).To(BeTrue())
+		})
+
+		It("recovers the state an earlier operator stranded: the unrealized admission is withdrawn, the founder earns, then growth resumes", func() {
+			// The durable evidence the stalled run left: the restore done, no
+			// applied state, the joiner admitted into target but never
+			// projected (the gate refused before any shell), and the refusal
+			// standing on Scaling.
+			stranded := fmt.Sprintf("member %s is absent on Dataplane %s while the quorum has not earned its applied state: %s",
+				joiner(), plane(2), rgStall)
+			target := seed(rgSeed{
+				restored: true,
+				target: []etcdclusterv1alpha1.PlacementMember{
+					{Name: plane(1), Member: member(1)},
+					{Name: plane(2), Member: joiner()},
+				},
+				status: func(st *etcdclusterv1alpha1.EtcdClusterStatus) {
+					st.Conditions = append(st.Conditions, metav1.Condition{
+						Type: conditionScaling, Status: metav1.ConditionFalse, Reason: "MembershipError",
+						Message: stranded, ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
+					})
+				},
+			})
+			Expect(membersOn(sparePlane)).To(BeEmpty(), "premise: the stranded admission never reached its plane")
+
+			passes := drive(8, func() bool { return shellOnSpare() != nil })
+
+			Expect(passErrors(passes)).To(BeEmpty(),
+				"RESTORE_GROWTH_STALL: the stranded restore quorum still fails its passes")
+			Expect(passes[0].planes).To(Equal([]string{plane(1)}),
+				"the first pass withdraws the admission an unearned founder cannot take")
+			expectEarnedBeforeGrowth(passes)
+			Expect(liveQuorum().Status.AppliedImage).To(Equal(vdImage))
+			expectAdmittedBehindTheGate(target, passes)
+		})
+
+		It("holds the restored quorum at its founder while the founder does not prove the configuration it runs", func() {
+			target := seed(rgSeed{restored: true, founder: func(m *memberv1alpha1.Member) {
+				// An older member operator, or a pod not running the current
+				// render: no appliedConfigHash proof.
+				m.Status.AppliedConfigHash = ""
+			}})
+
+			passes := drive(6, nil)
+
+			Expect(passErrors(passes)).To(BeEmpty())
+			for i, p := range passes {
+				Expect(p.planes).To(Equal([]string{plane(1)}),
+					"pass %d: no plane is admitted while the founder's applied state is unearned", i+1)
+				Expect(p.applied).To(BeEmpty(), "pass %d: the applied state is never claimed without the founder's proof", i+1)
+			}
+			live := liveQuorum()
+			Expect(live.Status.BootstrapTarget.Pinned()).To(BeTrue(), "the founder pin stands until the bootstrap is earned")
+			up := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(up).NotTo(BeNil())
+			Expect(up.Status).To(Equal(metav1.ConditionFalse))
+			Expect(up.Reason).To(Equal(reasonAppliedUnproven))
+			Expect(membersOn(sparePlane)).To(BeEmpty(), "no shell is projected for growth that is not due")
+			Expect(probePodsOn(sparePlane, canaryTuningFlags)).To(BeEmpty(), "no destination is probed for growth that is not due")
+			Expect(membership.added).To(BeEmpty())
+
+			By("the destination gate itself still refuses to found a shell on the unearned quorum")
+			_, err := r.dataplaneClient(ctx, plane(2))
+			Expect(err).NotTo(HaveOccurred())
+			r.flagChecks.record(planeFlagKey(plane(2), vdImage, effectiveconfig.Resolve(target).EtcdArgs()),
+				flagEvidence{accepted: true, arch: canaryArchAMD64, planeID: r.planeIdentity(plane(2))})
+			err = r.enforceableDestination(ctx, live, memberPlacement{Quorum: vdQuorum, Member: joiner(), DataPlane: plane(2)})
+			Expect(err).To(HaveOccurred())
+			Expect(err).NotTo(MatchError(errDestinationEnforcement))
+			Expect(err.Error()).To(ContainSubstring(rgStall))
+			Expect(membersOn(sparePlane)).To(BeEmpty(), "the gate projects nothing onto an unapplied quorum")
+		})
+
+		It("neither earns nor grows on a restored founder without a serving majority", func() {
+			seed(rgSeed{restored: true})
+			// The founder answers no listing and no status: there is no
+			// serving majority to earn from or to grow.
+			membership.listErr = fmt.Errorf("context deadline exceeded: no serving majority answered")
+			delete(membership.statuses, clientEp(1))
+
+			passes := drive(4, nil)
+
+			for i, p := range passes {
+				if p.err != nil {
+					Expect(p.err.Error()).NotTo(ContainSubstring(rgStall), "pass %d", i+1)
+				}
+				Expect(p.planes).To(Equal([]string{plane(1)}), "pass %d: no plane is admitted without a serving majority", i+1)
+				Expect(p.applied).To(BeEmpty(), "pass %d: nothing is earned without a serving majority", i+1)
+			}
+			hc := conditionOf(conditionQuorumHealthy)
+			Expect(hc).NotTo(BeNil(), "the health phase reported the outage")
+			Expect(hc.Status).To(Equal(metav1.ConditionFalse))
+			Expect(membersOn(sparePlane)).To(BeEmpty())
+			Expect(probePodsOn(sparePlane, canaryTuningFlags)).To(BeEmpty())
+			Expect(membership.added).To(BeEmpty())
+		})
+	})
+
 	Describe("the pin itself", func() {
 		It("preserves the exact verified architectures on republish", func() {
 			desired := memberv1alpha1.MemberSpec{QuorumName: "q", MemberName: "m", Image: vdImage}
