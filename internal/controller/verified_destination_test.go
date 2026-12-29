@@ -2010,6 +2010,14 @@ var _ = Describe("verified destination (#15)", func() {
 			founder func(*memberv1alpha1.Member)
 			// status bends the persisted status before it is stored.
 			status func(*etcdclusterv1alpha1.EtcdClusterStatus)
+			// ordinary seeds an ordinary bootstrap instead of a restore: no
+			// spec.restore, no SnapshotRestored condition, and a founder
+			// that carries no restore (#15 siblings of the restore stall).
+			ordinary bool
+			// founders seeds that many founders on planes 1..founders (0: one),
+			// each bootstrapped with the whole founding set's list, the spare
+			// on the plane after them; placement and raft name them all.
+			founders int
 		}
 
 		// seed persists a restore quorum created from nothing (the Baseline
@@ -2018,12 +2026,13 @@ var _ = Describe("verified destination (#15)", func() {
 		// proving the configuration it runs — and a Ready spare plane 2 that
 		// carries the target priority class and hosts nothing. The founder's
 		// one-member raft answers both the membership listing and the health
-		// probe. It returns the quorum's canonical effective target.
+		// probe. It returns the quorum's canonical effective target. With
+		// ordinary, the same founder stands for an ordinary bootstrap.
 		seed := func(s rgSeed) *memberv1alpha1.MemberEffectiveConfig {
 			ensureCertManagerAPI()
 			// The same cross-spec purge bootstrap performs: envtest runs no
 			// garbage collector.
-			for _, name := range []string{member(1), joiner(), q.Name + "-client", q.Name + "-ca-tls"} {
+			for _, name := range []string{member(1), member(2), member(3), joiner(), q.Name + "-client", q.Name + "-ca-tls"} {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &certmanagerv1.Certificate{
 					ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: name},
 				}))).To(Succeed())
@@ -2035,15 +2044,21 @@ var _ = Describe("verified destination (#15)", func() {
 				ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: q.Name + "-ca-tls"},
 			}))).To(Succeed())
 
-			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
-				URL: rgSnapshot, S3: etcdclusterv1alpha1.RestoreS3Options{Region: testBackupRegion},
+			if !s.ordinary {
+				q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{
+					URL: rgSnapshot, S3: etcdclusterv1alpha1.RestoreS3Options{Region: testBackupRegion},
+				}
 			}
 			q.Status.Tuning.Adoption = etcdclusterv1alpha1.TuningAdoptionBaseline
 			target := mustTarget(q)
 			q.Status.BootstrapTarget = etcdclusterv1alpha1.BootstrapTarget{Image: vdImage, Config: tuning.AppliedOf(target)}
-			founderEntry := etcdclusterv1alpha1.PlacementMember{Name: plane(1), Member: member(1)}
-			q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{founderEntry}
-			q.Status.Placement.Target = []etcdclusterv1alpha1.PlacementMember{founderEntry}
+			founders := max(s.founders, 1)
+			var founding []etcdclusterv1alpha1.PlacementMember
+			for i := 1; i <= founders; i++ {
+				founding = append(founding, etcdclusterv1alpha1.PlacementMember{Name: plane(i), Member: member(i)})
+			}
+			q.Status.Placement.Current = founding
+			q.Status.Placement.Target = append([]etcdclusterv1alpha1.PlacementMember{}, founding...)
 			if s.target != nil {
 				q.Status.Placement.Target = s.target
 			}
@@ -2057,6 +2072,9 @@ var _ = Describe("verified destination (#15)", func() {
 				restore.Message = "Restored the quorum from " + rgSnapshot + " onto member " + member(1)
 			}
 			q.Status.Conditions = []metav1.Condition{restore}
+			if s.ordinary {
+				q.Status.Conditions = nil
+			}
 			if s.status != nil {
 				s.status(&q.Status)
 			}
@@ -2068,20 +2086,39 @@ var _ = Describe("verified destination (#15)", func() {
 
 			founder := liveMember(1, target)
 			founder.Spec.InitialClusterState = clusterStateNew
-			founder.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: restoreSecretName}
+			if !s.ordinary {
+				founder.Spec.Restore = memberv1alpha1.MemberRestore{SecretName: restoreSecretName}
+			}
 			founder.Status.PodName = member(1)
 			founder.Status.PodUID = rgFounderPod
 			if s.founder != nil {
 				s.founder(founder)
 			}
+			var list []memberv1alpha1.MemberPeer
+			if founders > 1 {
+				for i := 1; i <= founders; i++ {
+					list = append(list, memberv1alpha1.MemberPeer{Name: member(i), PeerURL: peerURL(i)})
+				}
+				founder.Spec.InitialCluster = list
+			}
 			founderPlane = newPlane(1, founder, priorityClass(rgClass))
-			sparePlane = newPlane(2, priorityClass(rgClass))
+			for i := 2; i <= founders; i++ {
+				peer := liveMember(i, target)
+				peer.Spec.InitialClusterState = clusterStateNew
+				peer.Spec.InitialCluster = list
+				peer.Status.PodName = member(i)
+				peer.Status.PodUID = fmt.Sprintf("vd-pod-uid-dp%d", i)
+				newPlane(i, peer, priorityClass(rgClass))
+			}
+			sparePlane = newPlane(founders+1, priorityClass(rgClass))
 
 			membership = &gateProbe{fakeCluster: &fakeCluster{nextLearnr: 9}, statuses: map[string]*clientv3.StatusResponse{}}
-			v := voter(1, member(1), peerURL(1))
-			v.ClientURLs = []string{clientEp(1)}
-			membership.members = append(membership.members, v)
-			membership.statuses[clientEp(1)] = voterStatus(1, 1)
+			for i := 1; i <= founders; i++ {
+				v := voter(uint64(i), member(i), peerURL(i))
+				v.ClientURLs = []string{clientEp(i)}
+				membership.members = append(membership.members, v)
+				membership.statuses[clientEp(i)] = voterStatus(uint64(i), 1)
+			}
 			r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
 				return membership, nil
 			}
@@ -2313,6 +2350,213 @@ var _ = Describe("verified destination (#15)", func() {
 			Expect(membersOn(sparePlane)).To(BeEmpty())
 			Expect(probePodsOn(sparePlane, canaryTuningFlags)).To(BeEmpty())
 			Expect(membership.added).To(BeEmpty())
+		})
+
+		Describe("an ordinary founder before its bootstrap is earned (#15 siblings)", func() {
+			// recordScaling routes the reconciler's management client through
+			// the recording boundary (wsMgmt): every EtcdCluster status write
+			// is logged with the Scaling condition it carried.
+			recordScaling := func() *retireeLog {
+				log := &retireeLog{}
+				r.Client = &wsMgmt{Client: k8sClient, log: log}
+				return log
+			}
+			// scalingValues are the distinct consecutive Scaling values the
+			// logged status writes carried, an absent condition skipped.
+			scalingValues := func(log *retireeLog) []string {
+				var out []string
+				for _, e := range log.all() {
+					v, ok := strings.CutPrefix(e, "status-write|scaling=")
+					if !ok || v == condAbsent {
+						continue
+					}
+					if len(out) == 0 || out[len(out)-1] != v {
+						out = append(out, v)
+					}
+				}
+				return out
+			}
+
+			It("holds a raised quorum's growth as one visible hold while the founder has not earned its applied state, then grows once it does", func() {
+				// Sibling (a): a tuned quorum founded at one member whose founder
+				// runs but does not prove the configuration it runs (an older
+				// member operator, a pod not running the current render), then
+				// raised to three members.
+				q.Spec.Members = 1
+				target := seed(rgSeed{ordinary: true, founder: func(m *memberv1alpha1.Member) {
+					m.Status.AppliedConfigHash = ""
+				}})
+				raised := liveQuorum()
+				raised.Spec.Members = 3
+				Expect(k8sClient.Update(ctx, raised)).To(Succeed())
+				log := recordScaling()
+
+				passes := drive(5, nil)
+
+				Expect(passErrors(passes)).To(BeEmpty(),
+					"UNEARNED_GROWTH_HOT_LOOP: a pass failed — the membership phase refused a joiner ahead of the phase that earns the applied state")
+				for i, p := range passes {
+					Expect(p.planes).To(Equal([]string{plane(1)}),
+						"pass %d: no growth plane is admitted while the founder's applied state is unearned", i+1)
+					Expect(p.applied).To(BeEmpty(), "pass %d: the applied state is never claimed without the founder's proof", i+1)
+				}
+				sc := conditionOf(conditionScaling)
+				Expect(sc).NotTo(BeNil(), "the hold is visible")
+				Expect(sc.Status).To(Equal(metav1.ConditionTrue), "the hold reads as a membership change in flight")
+				Expect(sc.Reason).To(Equal(reasonAwaitingEarnedBootstrap))
+				Expect(sc.Message).To(ContainSubstring("converges on 3 members"))
+				Expect(scalingValues(log)).To(Equal([]string{wsCondition(sc)}),
+					"the hold is written once and never oscillates; log:\n%s", log.dump())
+				up := conditionOf(conditionUpdating)
+				Expect(up).NotTo(BeNil(), "the held passes reach the update phase")
+				Expect(up.Status).To(Equal(metav1.ConditionFalse))
+				Expect(up.Reason).To(Equal(reasonAppliedUnproven), "the update phase names what the earning waits for")
+				Expect(membersOn(sparePlane)).To(BeEmpty(), "no shell is projected for growth that is not due")
+				Expect(probePodsOn(sparePlane, canaryTuningFlags)).To(BeEmpty(), "no destination is probed for growth that is not due")
+				Expect(membership.added).To(BeEmpty())
+				Expect(membership.members).To(HaveLen(1))
+
+				By("the founder proves the configuration it runs: the bootstrap is earned, then the first joiner is admitted behind the destination gate")
+				f := liveMemberOn(founderPlane, member(1))
+				f.Status.AppliedConfigHash = effectiveconfig.Resolve(target).Identity()
+				Expect(founderPlane.Update(ctx, &f)).To(Succeed())
+
+				passes = drive(8, func() bool { return shellOnSpare() != nil })
+
+				Expect(passErrors(passes)).To(BeEmpty(),
+					"UNEARNED_GROWTH_HOT_LOOP: a pass failed after the founder earned its applied state")
+				Expect(liveQuorum().Status.AppliedImage).To(Equal(vdImage))
+				expectEarnedBeforeGrowth(passes)
+				expectAdmittedBehindTheGate(target, passes)
+			})
+
+			It("holds a gapped founder's replacement visibly before the earned bootstrap — and the hold never resolves (documented deadlock)", func() {
+				// Sibling (b): a one-member tuned quorum whose founder's plane goes
+				// not-Ready before the bootstrap is earned; the founder itself still
+				// answers and proves what it runs. A gap's replacement is not
+				// growth, so the selector admits one onto the spare. The membership
+				// phase holds it (no hot loop, a named condition), and the
+				// projection can project the replacement's shell but never adopt
+				// it: the pass never reaches the update phase, whose earning needs
+				// every settled placement — the replacement included — to be a
+				// readable, serving member. So the applied state is never earned
+				// and the replacement never joins while the plane stays gapped.
+				// This spec records that deadlock as it stands; it is reported,
+				// not fixed.
+				q.Spec.Members = 1
+				seed(rgSeed{ordinary: true})
+				sparePlane.canaryVersion = "" // the destination probe settles only when the spec says so
+				gapPlane(1)
+				log := recordScaling()
+
+				passes := drive(4, nil)
+
+				By("the replacement is admitted and held visibly: no refusal loop, nothing removed, nothing added")
+				for i, p := range passes {
+					if p.err != nil {
+						Expect(p.err.Error()).NotTo(ContainSubstring(rgStall),
+							"UNEARNED_REPLACEMENT_HOT_LOOP: pass %d failed on the unapplied refusal", i+1)
+					}
+					Expect(p.applied).To(BeEmpty(), "pass %d", i+1)
+				}
+				Expect(passes[len(passes)-1].planes).To(Equal([]string{plane(2)}),
+					"premise: the selector admitted the replacement for the gapped founder")
+				sc := conditionOf(conditionScaling)
+				Expect(sc).NotTo(BeNil())
+				Expect(sc.Status).To(Equal(metav1.ConditionTrue))
+				Expect(sc.Reason).To(Equal(reasonAwaitingEarnedBootstrap), "the hold is named: %s", wsCondition(sc))
+				Expect(scalingValues(log)).To(Equal([]string{wsCondition(sc)}),
+					"the hold is written once and never oscillates; log:\n%s", log.dump())
+				Expect(membership.added).To(BeEmpty(), "no learner is registered")
+				Expect(membership.members).To(HaveLen(1), "raft holds the founder alone: it is never removed")
+				Expect(membersOn(sparePlane)).To(BeEmpty(), "no shell lands while the destination probe is pending")
+				Expect(probePodsOn(sparePlane, canaryTuningFlags)).To(HaveLen(1),
+					"the projection probed the replacement's destination itself")
+
+				By("the destination proves itself: still nothing joins, nothing leaves, nothing is earned")
+				settleTuningProbe(sparePlane, canaryTuningKey(vdImage, effectiveconfig.Resolve(mustTarget(q)).EtcdArgs()),
+					versionOutput(fixtureVersion))
+				passes = drive(4, nil)
+
+				for i, p := range passes {
+					if p.err != nil {
+						Expect(p.err.Error()).NotTo(ContainSubstring(rgStall),
+							"UNEARNED_REPLACEMENT_HOT_LOOP: pass %d failed on the unapplied refusal", i+1)
+					}
+				}
+				if shell := shellOnSpare(); shell != nil {
+					// Whatever the projection landed is a pinned joiner, never a
+					// founding shell.
+					Expect(shell.Spec.InitialClusterState).To(Equal(clusterStateExisting))
+					Expect(shell.Spec.VerifiedArchitectures).To(Equal([]string{memberv1alpha1.ArchAMD64}))
+				}
+				By("DEADLOCK (documented, not fixed): the applied state is never earned and the replacement never joins")
+				live := liveQuorum()
+				Expect(live.Status.AppliedImage).To(BeEmpty())
+				Expect(passes[len(passes)-1].planes).To(Equal([]string{plane(2)}), "the replacement stays admitted")
+				Expect(membership.added).To(BeEmpty())
+				Expect(membership.members).To(HaveLen(1), "the founder still votes alone")
+				sc = conditionOf(conditionScaling)
+				Expect(sc).NotTo(BeNil())
+				Expect(sc.Reason).To(Equal(reasonAwaitingEarnedBootstrap), "the hold still stands: %s", wsCondition(sc))
+				Expect(scalingValues(log)).To(Equal([]string{wsCondition(sc)}), "still written once; log:\n%s", log.dump())
+			})
+
+			It("keeps a fresh three-founder tuned quorum at its declared size through founding, then earns normally", func() {
+				// OD-5: a fresh tuned quorum's founders are unearned while they
+				// bootstrap too; the quorum still converges on spec.members at
+				// every founding stage, founding is never held, and the founders
+				// earn the applied state on their first healthy pass.
+				threePlanes := []etcdclusterv1alpha1.Dataplane{
+					dpWith(plane(1), metav1.ConditionTrue, false),
+					dpWith(plane(2), metav1.ConditionTrue, false),
+					dpWith(plane(3), metav1.ConditionTrue, false),
+				}
+				By("selection: the founding set is selected at once, at spec.members")
+				fresh := q.DeepCopy()
+				fresh.Status.Tuning.Adoption = etcdclusterv1alpha1.TuningAdoptionBaseline
+				Expect(fresh.Status.AppliedImage).To(BeEmpty(), "premise: a fresh tuned quorum has not earned its applied state")
+				Expect(effectiveDesiredMembers(fresh)).To(Equal(int32(3)), "no target yet: the declaration")
+				founding, note, err := selectTarget(fresh, threePlanes, nil)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(founding).To(HaveLen(3), "the founding set is selected at once")
+				Expect(note).To(ContainSubstring("founding"))
+
+				By("founding: the expected size stays three while the founders come up")
+				fresh.Status.Placement.Target = founding
+				Expect(effectiveDesiredMembers(fresh)).To(Equal(int32(3)), "the published founding set, no founder yet")
+				Expect(placementSettled(fresh, threePlanes)).To(BeFalse(), "no founder exists yet")
+				fresh.Status.Placement.Current = founding[:2]
+				Expect(effectiveDesiredMembers(fresh)).To(Equal(int32(3)), "two founders exist, the third is still founding")
+				Expect(placementSettled(fresh, threePlanes)).To(BeFalse())
+				fresh.Status.Placement.Current = founding
+				Expect(effectiveDesiredMembers(fresh)).To(Equal(int32(3)))
+				Expect(placementSettled(fresh, threePlanes)).To(BeTrue(), "every founder exists: settled at three")
+
+				By("the founders bootstrapped and prove what they run: full passes earn the applied state at three, with no hold")
+				target := seed(rgSeed{ordinary: true, founders: 3})
+				Expect(effectiveDesiredMembers(liveQuorum())).To(Equal(int32(3)), "premise: the unearned founding set is the declaration")
+				log := recordScaling()
+
+				passes := drive(4, func() bool { return liveQuorum().Status.AppliedImage != "" })
+
+				Expect(passErrors(passes)).To(BeEmpty())
+				live := liveQuorum()
+				Expect(live.Status.AppliedImage).To(Equal(vdImage), "the founders earned the applied state")
+				Expect(tuning.Equal(live.Status.Tuning.AppliedConfig, tuning.AppliedOf(target))).To(BeTrue())
+				for i, p := range passes {
+					Expect(p.planes).To(HaveLen(3), "pass %d: the founding set stands", i+1)
+				}
+				Expect(effectiveDesiredMembers(live)).To(Equal(int32(3)))
+				hc := conditionOf(conditionQuorumHealthy)
+				if hc != nil {
+					Expect(hc.Status).NotTo(Equal(metav1.ConditionFalse),
+						"the health floor expects the three founders it has: %s/%s", hc.Reason, hc.Message)
+				}
+				Expect(scalingValues(log)).To(BeEmpty(), "founding is never held: no Scaling condition is written; log:\n%s", log.dump())
+				Expect(membership.added).To(BeEmpty())
+				Expect(membership.members).To(HaveLen(3))
+			})
 		})
 	})
 

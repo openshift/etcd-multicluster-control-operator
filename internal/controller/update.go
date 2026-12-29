@@ -723,7 +723,7 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 
 	switch mech {
 	case noUpdate:
-		return r.settleNoUpdate(ctx, q, placements, status, target)
+		return r.settleNoUpdate(ctx, q, placements, status, target, converged)
 	case inPlace:
 		aborted, err := r.abortSuccessors(ctx, q, placements)
 		if err != nil {
@@ -784,12 +784,37 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	return ctrl.Result{}, nil
 }
 
+// settledRefusalReasons are the Updating=False reasons written BEFORE any
+// member is disturbed, each a refusal whose premise is the distance
+// between the declaration and what the members run (#15): an unsafe
+// tuning target (a quota reduction, a TLS lowering, disjoint required
+// allowlists), a capacity the storage cannot prove, a priority class a
+// plane lacks, and an applied state the founders had not proven yet. A
+// settled, converged noUpdate pass disproves every one of them — the
+// applied state is recorded, equals the declaration, and every settled
+// member runs it — so the refusal no longer applies and must not stand.
+// The verdicts of a step that already ran are not here: RollbackUnsafe
+// and RollbackUnproven stay until their own remedy, HealthGateFailed is
+// a failed roll's record, the ambiguous step has its own resolution, and
+// SpareDataplaneRequired is about planes, not the declaration.
+var settledRefusalReasons = map[string]bool{
+	reasonQuotaReductionRejected: true,
+	reasonTLSDowngradeRejected:   true,
+	reasonTLSRequirementConflict: true,
+	reasonCapacityUnverified:     true,
+	reasonInsufficientCapacity:   true,
+	reasonPriorityClassMissing:   true,
+	reasonAppliedUnproven:        true,
+}
+
 // settleNoUpdate is reconcileUpdate's noUpdate outcome: the classifier
 // found nothing to roll. It runs inside reconcileUpdate, so the caller's
 // deferred status mirroring still applies to everything it writes.
+// converged is the pass's live convergence: noUpdate is only selected on a
+// converged pass, and the settled outcome below is claimed only then.
 func (r *EtcdClusterReconciler) settleNoUpdate(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus,
-	target *memberv1alpha1.MemberEffectiveConfig) (ctrl.Result, error) {
+	target *memberv1alpha1.MemberEffectiveConfig, converged bool) (ctrl.Result, error) {
 
 	// A successor left over from a roll the classifier no longer
 	// selects (a re-classified move) is aborted before the invariant
@@ -816,6 +841,15 @@ func (r *EtcdClusterReconciler) settleNoUpdate(ctx context.Context, q *etcdclust
 		// the durable ambiguity is replaced by the proven outcome.
 		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
 			"The stalled in-place step resolved and the quorum runs the declaration; no update is in flight")
+	} else if c != nil && converged && settledRefusalReasons[c.Reason] {
+		// A refusal the declaration no longer earns (#15): the spec was
+		// reverted, or the plane or the members were remedied, and the
+		// quorum runs the declaration with nothing due. The one settled
+		// outcome replaces it; a refusal that still applies never reaches
+		// here — its guard refuses again first, and a partially rolled
+		// member is a live distance that keeps the pass out of noUpdate.
+		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "Completed",
+			fmt.Sprintf("The %s refusal no longer applies: the quorum runs the declaration and no update is in flight", c.Reason))
 	}
 	// The invariant this asserts: the applied state equals the
 	// declaration (the values written here are the equal ones).

@@ -1048,7 +1048,21 @@ func (r *EtcdClusterReconciler) pvcDebounce() time.Duration {
 // wait is held as Scaling=True/AwaitingHealthyQuorum (written once per
 // hold, never oscillated to False), and a refusal reschedules with the
 // next ladder delay instead of erroring into the retry storm a failed
-// membership write used to cause. handled=true carries the pass's result.
+// membership write used to cause. Any other failure stands as
+// Scaling=False/MembershipError and is returned for controller-runtime's
+// rate-limited retry; the attempt is announced as Scaling=True/Scaling
+// only when no outcome of the change already stands, and an identical
+// error is never rewritten, so a repeated failure writes no status at all
+// and Scaling never oscillates (announceMembershipAttempt, #15).
+// handled=true carries the pass's result.
+//
+// The entry check answers whether membership may grow before the
+// bootstrap is earned (growthAwaitsEarnedBootstrap, #15): a tuned quorum
+// without an applied state holds every admission as
+// Scaling=True/AwaitingEarnedBootstrap and returns handled=false, so the
+// pass reaches the update phase that earns the state. The destination
+// enforcement gate's refusal of an unapplied quorum is therefore never
+// reached from this phase; it stays as a defense.
 //
 // A pending drift restart (#68) skips the whole phase — a shrink would
 // remove the voter whose return the restart is still waiting to prove,
@@ -1072,6 +1086,13 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 		// phase can no longer project a spare shell onto an unproven plane
 		// and let its existence count as permission on the next pass.
 		log.V(1).Info("membership probe unavailable; skipping scale phase", "error", err)
+		return false, ctrl.Result{}, nil
+	}
+	// Growth waits for the earned bootstrap (#15): a tuned quorum whose
+	// applied state is not recorded yet admits no voter. The hold is a
+	// named condition written once, and the pass falls through to the
+	// update phase — the one phase that can earn the state.
+	if r.holdUnearnedGrowth(ctx, q, placements, drift) {
 		return false, ctrl.Result{}, nil
 	}
 	if !drift.needsChange() {
@@ -1107,7 +1128,7 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 		holdMembershipBackoff(ctx, r, q, wait)
 		return true, ctrl.Result{RequeueAfter: wait}, nil
 	}
-	setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "Scaling",
+	announceMembershipAttempt(ctx, r, q,
 		fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
 			len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
 	if err := r.reconcileMembership(ctx, q, placements, activePlacements(placements)); err != nil {
@@ -1133,7 +1154,13 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 			return true, ctrl.Result{RequeueAfter: delay}, nil
 		}
 		log.Error(err, "Membership change failed")
-		setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "MembershipError", err.Error())
+		// One standing outcome per error (#15): a repeated identical
+		// failure writes nothing, so no resourceVersion bump re-enqueues
+		// the watch and the returned error's rate-limited retry is the
+		// only pacing — the same rule holdMembershipBackoff follows.
+		if !conditionStands(q, conditionScaling, metav1.ConditionFalse, reasonMembershipError, err.Error()) {
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, reasonMembershipError, err.Error())
+		}
 		return true, ctrl.Result{}, err
 	}
 	r.membershipBackoff.reset(key)
@@ -1141,6 +1168,19 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 		"membership matches the target placement")
 	return false, ctrl.Result{}, nil
 }
+
+// reasonMembershipError is the Scaling=False reason of a membership change
+// that failed with an unclassified error. It is False on purpose: the
+// failed change is not in flight, so it holds neither an evacuation
+// (notEvacuable) nor the automatic replacement (autoReplacementHeld).
+const reasonMembershipError = "MembershipError"
+
+// reasonAwaitingEarnedBootstrap is the Scaling=True reason of a tuned
+// quorum whose membership would admit a voter before its bootstrap is
+// earned (#15): no learner is registered or promoted until the serving
+// voters prove the configuration they run and the update phase records
+// the applied state.
+const reasonAwaitingEarnedBootstrap = "AwaitingEarnedBootstrap"
 
 // membershipScalingReasons are the Scaling=True reasons only the
 // membership phase writes: the holds it leaves standing while a membership
@@ -1151,6 +1191,105 @@ var membershipScalingReasons = map[string]bool{
 	"AwaitingDestinationProbe":       true,
 	"AwaitingDestinationEnforcement": true,
 	reasonAwaitingHealthyQuorum:      true,
+	reasonAwaitingEarnedBootstrap:    true,
+}
+
+// growthAwaitsEarnedBootstrap is the one answer to "may this quorum's
+// membership grow before its bootstrap is earned?" (#15): no, for a tuned
+// quorum whose applied state (status.appliedImage) is not recorded yet.
+// The joiner path — the destination enforcement gate, the joiner shell,
+// the learner — acts only on an applied quorum, and the applied state is
+// earned by the update phase, which a pass reaches only after the
+// membership phase; growing first hands the membership phase a joiner it
+// must refuse on every pass ahead of the one phase that could earn the
+// state. effectiveDesiredMembers reads it to converge such a quorum on its
+// founding set — so the health floor expects the founders it has, and the
+// selector's size never asks for growth — and the membership phase's entry
+// reads it to report the held growth; the selector's growth branch reads
+// it as a defense for a quorum without a published target. A legacy
+// quorum (no tuning target) is exempt:
+// the destination gate passes its joiners untouched and its growth runs
+// as it always has. Founders are never held (OD-5): founding is the
+// projection phase's own path, and a replacement of a gapped plane is not
+// growth. Durable evidence only: the applied image and the tuning
+// adoption, never an observation that could flip.
+func growthAwaitsEarnedBootstrap(q *etcdclusterv1alpha1.EtcdCluster) bool {
+	return q.Status.AppliedImage == "" && tuningSpecAdopted(q)
+}
+
+// holdUnearnedGrowth holds the membership phase of a quorum whose growth
+// awaits its earned bootstrap (growthAwaitsEarnedBootstrap) whenever there
+// is a voter to admit — a member to add or a learner to promote — or the
+// declaration (declaredMembers) asks for more members than the founders
+// the quorum converges on until it earns the state
+// (effectiveDesiredMembers). The hold
+// is Scaling=True/AwaitingEarnedBootstrap, written only when it does not
+// already stand exactly, and the pass goes on without an error: the
+// projection and update phases still run, so the founders earn the state
+// and the next pass grows. A pure removal is never held — a member that is
+// gone still leaves — and a removal that comes with an admission waits
+// with it, as a join-first replacement does. held reports the hold.
+func (r *EtcdClusterReconciler) holdUnearnedGrowth(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, drift membershipDrift) (held bool) {
+
+	if !growthAwaitsEarnedBootstrap(q) {
+		return false
+	}
+	// The declaration, not the effective size: while the bootstrap is
+	// unearned the effective size is the founding set
+	// (effectiveDesiredMembers), and the growth past it is what is held.
+	want := int(declaredMembers(q))
+	admitting := len(drift.toAdd) > 0 || len(drift.toPromote) > 0
+	if !admitting && want <= len(activePlacements(placements)) {
+		return false // nothing to grow
+	}
+	msg := fmt.Sprintf(
+		"holding every voter admission until the quorum earns its applied state (the founders serve alone until then; the quorum converges on %d members after): no learner is registered or promoted and no voter is removed for one before its serving voters prove the configuration they run (see Updating)",
+		want)
+	if !conditionStands(q, conditionScaling, metav1.ConditionTrue, reasonAwaitingEarnedBootstrap, msg) {
+		setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reasonAwaitingEarnedBootstrap, msg)
+	}
+	return true
+}
+
+// announceMembershipAttempt writes Scaling=True/Scaling ahead of a
+// membership attempt, unless an outcome of the same change already stands
+// (#15): a Scaling=True membership hold (the readers see True either way;
+// only a different True/Scaling message is rewritten) or a
+// Scaling=False/MembershipError a previous attempt left. Rewriting True
+// over a standing error and the error back over it on every failed pass
+// was the oscillation: two resourceVersion bumps per pass, each one a
+// watch event that re-enqueued the quorum ahead of the error's
+// rate-limited retry. Over a standing error the readers keep the False
+// they read before the attempt: notEvacuable and autoReplacementHeld are
+// evaluated by the quorum's own reconcile at the start of a pass (the
+// selector) and after this phase (the failure response), never during the
+// attempt, so neither changes a decision.
+func announceMembershipAttempt(ctx context.Context, r *EtcdClusterReconciler,
+	q *etcdclusterv1alpha1.EtcdCluster, msg string) {
+
+	if cond := meta.FindStatusCondition(q.Status.Conditions, conditionScaling); cond != nil {
+		if cond.Status == metav1.ConditionTrue && membershipScalingReasons[cond.Reason] &&
+			(cond.Reason != "Scaling" || cond.Message == msg) {
+			return
+		}
+		if cond.Status == metav1.ConditionFalse && cond.Reason == reasonMembershipError {
+			return
+		}
+	}
+	setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "Scaling", msg)
+}
+
+// conditionStands reports whether q already carries exactly this
+// condition — status, reason, message and the current generation — so a
+// writer that would only repeat it can skip the status write and the
+// resourceVersion bump that re-enqueues the watch.
+func conditionStands(q *etcdclusterv1alpha1.EtcdCluster, t string, status metav1.ConditionStatus,
+	reason, message string) bool {
+
+	c := meta.FindStatusCondition(q.Status.Conditions, t)
+	return c != nil && c.Status == status && c.Reason == reason && c.Message == message &&
+		c.ObservedGeneration == q.Generation
 }
 
 // withdrawSettledScaling clears a Scaling=True hold the membership phase
@@ -1788,7 +1927,8 @@ func (r *EtcdClusterReconciler) record(q *etcdclusterv1alpha1.EtcdCluster, t, re
 // Scaling=True/AwaitingHealthyQuorum, writing status only on the first
 // pass of the hold: every additional write would bump the resourceVersion
 // and re-enqueue the watch, the very oscillation the backoff exists to
-// stop.
+// stop. The earned-bootstrap hold and the MembershipError outcome follow
+// the same rule (holdUnearnedGrowth, announceMembershipAttempt).
 func holdMembershipBackoff(ctx context.Context, r *EtcdClusterReconciler,
 	q *etcdclusterv1alpha1.EtcdCluster, wait time.Duration) {
 

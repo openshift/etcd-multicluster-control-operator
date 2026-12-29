@@ -96,24 +96,59 @@ func restorePending(q *etcdclusterv1alpha1.EtcdCluster) bool {
 // would hand the membership phase a joiner it must refuse on every pass,
 // ahead of the one phase that could earn the state, so the quorum would
 // never grow. Durable evidence only: the restore condition and the applied
-// image, never an observation that could flip.
+// image, never an observation that could flip. The earned-bootstrap rule
+// of effectiveDesiredMembers (growthAwaitsEarnedBootstrap) now converges
+// every unearned tuned quorum — a restored one always is — on its
+// published founding set; this rule stays because it pins a restore at ONE
+// member whatever target it published, and while the restore is pending.
 func restoreFounderOnly(q *etcdclusterv1alpha1.EtcdCluster) bool {
 	return restorePending(q) || (q.Spec.Restore.URL != "" && q.Status.AppliedImage == "")
 }
 
-// effectiveDesiredMembers is the quorum size the placement, membership and
-// failure-response paths converge a restoring quorum on: ONE member while
-// the restore is pending (the founding member must come up restored and
-// healthy before any peer joins its freshly-seeded cluster) and until the
-// restored founder has earned the quorum's applied state (restoreFounderOnly),
-// spec.members afterwards. Every spec.members reader that drives
-// convergence goes through here; readers that only report or gate on the
-// user's declaration keep reading spec.members.
-func effectiveDesiredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
+// declaredMembers is the size the quorum is declared to grow to before
+// the earned-bootstrap rule applies: ONE member while a restoring quorum
+// converges on its founder (restoreFounderOnly), spec.members otherwise.
+// The membership phase's earned-bootstrap hold reports against it.
+func declaredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
 	if restoreFounderOnly(q) {
 		return 1
 	}
 	return q.Spec.Members
+}
+
+// effectiveDesiredMembers is the quorum size the placement, membership,
+// health and failure-response paths converge on — one rule for all of
+// them:
+//
+//   - a restoring quorum converges on ONE member while the restore is
+//     pending (the founding member must come up restored and healthy
+//     before any peer joins its freshly-seeded cluster) and until the
+//     restored founder has earned the quorum's applied state
+//     (restoreFounderOnly);
+//   - a tuned quorum whose growth awaits its earned bootstrap
+//     (growthAwaitsEarnedBootstrap, #15) converges on the founding set it
+//     already selected — status.placement.target, which the selector
+//     publishes whole before any founder is projected and never grows
+//     while the bootstrap is unearned — when that is smaller than the
+//     declaration. A quorum raised past its founding set before earning
+//     its applied state is a quorum of its founders until it earns it: the
+//     health floor expects them, a settled placement is theirs, and a lone
+//     founder is protected from the failure response. A fresh quorum with
+//     no target yet, and every founding set at the declared size, keep
+//     spec.members, so founding is never held (OD-5);
+//   - spec.members otherwise.
+//
+// Every spec.members reader that drives convergence goes through here;
+// readers that only report or gate on the user's declaration keep reading
+// spec.members. Durable evidence only: the restore condition, the applied
+// image, the tuning adoption and the published target, never an
+// observation that could flip.
+func effectiveDesiredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
+	want := declaredMembers(q)
+	if founded := int32(len(q.Status.Placement.Target)); growthAwaitsEarnedBootstrap(q) && founded > 0 && founded < want {
+		return founded
+	}
+	return want
 }
 
 // restoreURL resolves the HTTPS download URL of the quorum's restore

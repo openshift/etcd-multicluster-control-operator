@@ -38,7 +38,10 @@ import (
 // The Updating=False reasons a tuning roll is blocked with (#15). Each
 // names a distinct refusal: the requested policy is unsafe, the storage
 // cannot prove room for it, or the plane lacks the class it names. A
-// blocked roll touches no member; the spec or the plane must change.
+// blocked roll touches no member; the spec or the plane must change, and
+// the first settled pass after the change — the quorum running the
+// declaration with nothing due — replaces the refusal with Completed
+// (settleNoUpdate). A refusal that still applies is written again.
 const (
 	// reasonQuotaReductionRejected: the target quota is below what the
 	// quorum's members run — including removing an override whose

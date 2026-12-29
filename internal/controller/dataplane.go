@@ -1158,9 +1158,10 @@ func (r *EtcdClusterReconciler) retirementOwed(ctx context.Context, q *etcdclust
 }
 
 // expectedMemberCount is the quorum size the health gate expects in the
-// raft member list: the effective desired members (spec.members, or the
+// raft member list: the effective desired members (spec.members, the
 // single founding member of a restore whose founder has not earned the
-// applied state yet, #6), plus one per in-flight
+// applied state yet, #6, or a tuned quorum's founding set until it earns
+// that state, #15), plus one per in-flight
 // successor — a same-plane replacement deliberately holds the successor
 // and its predecessor together until the roll retires the predecessor
 // (#42, ND8), and that overlap is the mechanic working, not a membership

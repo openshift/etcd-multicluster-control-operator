@@ -1333,7 +1333,10 @@ func boundNodeEligible(ctx context.Context, remote client.Client, ns string,
 // no raft seat and no data, so it is reversible — and the action waits for
 // the next pass to observe the member operator's render. Founding is never
 // reached through this gate: an unapplied quorum's members are the
-// projection phase's own path.
+// projection phase's own path. The membership phase holds every admission
+// of an unapplied tuned quorum at its entry (growthAwaitsEarnedBootstrap),
+// so for a tuned quorum the unapplied refusal below is a defense that
+// phase no longer reaches.
 //
 // An EXISTING shell's pin is immutable, while the probe evidence the pin
 // was derived from lives in process memory: after a restart, an
@@ -1391,6 +1394,9 @@ func (r *EtcdClusterReconciler) enforceableDestination(ctx context.Context,
 			// An unapplied quorum founds through the projection phase's own
 			// path; a failed membership list on an applied quorum is never
 			// a new bootstrap, and this gate never bootstraps one either.
+			// The membership phase's earned-bootstrap hold keeps a tuned
+			// quorum from getting here (#15); the refusal stays as the
+			// defense behind it.
 			return fmt.Errorf(
 				"member %s is absent on Dataplane %s while the quorum has not earned its applied state: the destination enforcement gate does not project founding shells",
 				p.Member, p.DataPlane)

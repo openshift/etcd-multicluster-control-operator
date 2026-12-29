@@ -43,6 +43,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -733,5 +734,69 @@ var _ = Describe("withdrawn scaling hold after a healed destination", func() {
 			Expect(w).To(Equal(wsCondition(completed)), "every status write carried the same Scaling value; log:\n%s", fx.log.dump())
 		}
 		expectNoMembershipMutation(fx, "completed")
+	})
+
+	It("keeps one standing outcome across a repeated identical membership error: Scaling never oscillates", func() {
+		// The membership listing names a stray voter no placement expects, so
+		// every pass has a removal to make; the engine's own client fails the
+		// same way on every attempt. The membership phase used to write
+		// Scaling=True/Scaling ahead of each attempt and
+		// Scaling=False/MembershipError after it — two resourceVersion bumps
+		// per pass, each a watch event that re-enqueued the quorum ahead of
+		// the error's rate-limited retry.
+		const q = "wse1"
+		const passes = 5
+		fx := newFixture(q, nil, false)
+		rr := reconcilerFor(fx)
+		stray := voter(7, q+"-stray", fmt.Sprintf("https://10.18.0.7:%d", wsPeerPort))
+		fx.view.roster = append(slices.Clone(fx.etcd.members), stray)
+		errDial := errors.New("dialing the membership engine's client: connection refused")
+		builds := 0
+		rr.buildMembershipProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster, []memberPlacement) (quorumProbe, error) {
+			builds++
+			fx.log.add("membership-probe|build=%d", builds)
+			if builds%2 == 0 {
+				return nil, errDial // the engine's client: every attempt fails identically
+			}
+			return fx.view, nil // the phase's listing: the stray voter is still there
+		}
+
+		starts := make([]int, 0, passes)
+		for i := 1; i <= passes; i++ {
+			start, _, err := pass(fx, rr, fmt.Sprintf("attempt %d", i))
+			starts = append(starts, start)
+			Expect(err).To(HaveOccurred(), "attempt %d: the error is returned for the rate-limited retry; log:\n%s", i, fx.log.dump())
+			Expect(err.Error()).To(ContainSubstring(errDial.Error()), "attempt %d", i)
+		}
+		Expect(builds).To(Equal(2*passes), "premise: every pass listed the membership and attempted the change")
+
+		standing := condOn(fx, conditionScaling)
+		Expect(standing).NotTo(BeNil())
+		Expect(standing.Status).To(Equal(metav1.ConditionFalse))
+		Expect(standing.Reason).To(Equal(reasonMembershipError))
+		Expect(standing.Message).To(ContainSubstring(errDial.Error()))
+
+		writes := statusWritesSince(fx, 0)
+		var transitions []string
+		prev := condAbsent
+		for _, w := range writes {
+			if w != prev {
+				transitions = append(transitions, w)
+				prev = w
+			}
+		}
+		Expect(len(transitions)).To(BeNumerically("<=", 2),
+			"SCALING_OSCILLATION: %d Scaling transitions across %d identical failures (want at most absent -> True/Scaling -> False/MembershipError): %v; log:\n%s",
+			len(transitions), passes, transitions, fx.log.dump())
+		for _, w := range statusWritesSince(fx, starts[1]) {
+			Expect(w).To(Equal(wsCondition(standing)),
+				"SCALING_OSCILLATION: a status write after the first failure carried another Scaling value; log:\n%s", fx.log.dump())
+		}
+
+		By("MembershipError is False: it holds neither an evacuation nor the automatic replacement, as before")
+		live := liveOn(fx)
+		Expect(notEvacuable(live)).To(BeEmpty(), "a failed change is not in flight")
+		Expect(fx.etcd.removed).To(BeEmpty(), "nothing reached raft through the failing client")
+		Expect(fx.etcd.added).To(BeEmpty())
 	})
 })

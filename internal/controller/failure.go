@@ -382,7 +382,9 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	// includes a 3-member quorum still restoring (#6): until the snapshot
 	// is restored onto the founding member and the quorum has grown, the
 	// founding member is a 1-member quorum and replacing it would discard
-	// the only copy of the restored data.
+	// the only copy of the restored data. A tuned quorum raised past a lone
+	// founder before earning its applied state is the same 1-member quorum
+	// (effectiveDesiredMembers, #15).
 	if effectiveDesiredMembers(q) < 3 {
 		verdict(metav1.ConditionFalse, reasonSingleMemberProtected,
 			"the automatic failure response refuses to replace the only member of a 1-member quorum: it holds the sole copy of the data")

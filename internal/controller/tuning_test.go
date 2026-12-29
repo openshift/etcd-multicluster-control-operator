@@ -716,6 +716,42 @@ var _ = Describe("quorum tuning (#15)", func() {
 			Expect(c.Message).To(ContainSubstring("appliedConfigHash"))
 		})
 
+		It("clears AppliedUnproven on the first settled pass after the founders proved and earned the state", func() {
+			target := mustTarget(q)
+			provingMembers(target, false)
+
+			_, st, err := runUpdate()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(BeEmpty(), "premise: nothing is claimed without the proof")
+
+			By("the member operator reports the proof: the bootstrap is earned")
+			for i := 1; i <= 3; i++ {
+				m := memberAt(i)
+				m.Status.AppliedConfigHash = effectiveconfig.Resolve(target).Identity()
+				Expect(remote["eqo-"+plane(i)].Update(ctx, m)).To(Succeed())
+			}
+			_, st, err = runUpdate()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.AppliedImage).To(Equal(tunImage), "premise: the proven bootstrap is earned")
+			q.Status.AppliedImage = st.AppliedImage
+			q.Status.AppliedVersion = st.AppliedVersion
+			q.Status.Tuning.AppliedConfig = st.Tuning.AppliedConfig
+			q.Status.BootstrapTarget = st.BootstrapTarget
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+			By("the next pass is settled and converged: the unproven verdict no longer applies")
+			_, _, err = runUpdate()
+			Expect(err).NotTo(HaveOccurred())
+			var live etcdclusterv1alpha1.EtcdCluster
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+			c := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(c).NotTo(BeNil())
+			Expect(c.Status).To(Equal(metav1.ConditionFalse))
+			Expect(c.Reason).To(Equal("Completed"),
+				"STALE_REFUSAL: Updating=False/%s still stands on an earned, converged quorum (%s)", c.Reason, c.Message)
+			Expect(c.Message).To(ContainSubstring(reasonAppliedUnproven))
+		})
+
 		// legacyFounders seeds a fresh, never-applied LEGACY quorum — no
 		// workload fields, no enrollment, so the members render legacy —
 		// whose three founders run the given image, ready and reporting it.
@@ -935,6 +971,32 @@ var _ = Describe("quorum tuning (#15)", func() {
 			return meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
 		}
 
+		// refusedThenSettled runs the refusal's own pass, applies the remedy
+		// the way a user's revert (or a fixed plane) reaches the reconciler,
+		// and runs the next pass (#15): the quorum runs the declaration with
+		// nothing due, so the settled outcome replaces the refusal — and no
+		// member is disturbed by either pass.
+		refusedThenSettled := func(reason string, remedy func()) {
+			_, _, err := runUpdate()
+			Expect(err).NotTo(HaveOccurred())
+			refused := updatingCondition()
+			Expect(refused).NotTo(BeNil())
+			Expect(refused.Reason).To(Equal(reason), "premise: the edit is refused")
+
+			remedy()
+			_, _, err = runUpdate()
+			Expect(err).NotTo(HaveOccurred())
+			cond := updatingCondition()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal("Completed"),
+				"STALE_REFUSAL: Updating=False/%s still stands after the quorum settled on the declaration (%s)", reason, cond.Message)
+			Expect(cond.Message).To(ContainSubstring(reason), "the settled outcome names the refusal it replaced")
+			for i := 1; i <= 3; i++ {
+				Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(), "no member is disturbed")
+			}
+		}
+
 		It("rejects a quota reduction, including adopting below the legacy default, touching no member", func() {
 			planes(hostPath, nil)
 			setQuota("1Gi")
@@ -1068,6 +1130,145 @@ var _ = Describe("quorum tuning (#15)", func() {
 			for i := 1; i <= 3; i++ {
 				Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(), "no member is disturbed")
 			}
+		})
+
+		Describe("a refusal the declaration no longer earns (#15)", func() {
+			It("clears a reverted quota reduction (QuotaReductionRejected) on the next settled pass", func() {
+				planes(hostPath, nil)
+				setQuota("1Gi")
+				refusedThenSettled(reasonQuotaReductionRejected, func() {
+					adopt(etcdclusterv1alpha1.TuningSpec{}) // the user reverts the edit
+				})
+			})
+
+			It("clears a reverted TLS lowering (TLSDowngradeRejected) on the next settled pass", func() {
+				planes(pvcMember, func(i int) []client.Object {
+					return []client.Object{boundClaim(i, "16Gi"), priorityClass("etcd-multicluster-member")}
+				})
+				tight, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{
+					TLS: etcdclusterv1alpha1.TLSTuningSpec{MinVersion: effectiveconfig.TLSMinVersion13},
+				})
+				Expect(err).NotTo(HaveOccurred())
+				for i := 1; i <= 3; i++ {
+					m := memberAt(i)
+					m.Spec.EffectiveConfig = tight
+					Expect(remote["eqo-"+plane(i)].Update(ctx, m)).To(Succeed())
+				}
+				q.Status.Tuning.AppliedConfig = tuning.AppliedOf(tight)
+				Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+				adopt(etcdclusterv1alpha1.TuningSpec{}) // the baseline's TLS 1.2 floor: a lowering
+				refusedThenSettled(reasonTLSDowngradeRejected, func() {
+					adopt(etcdclusterv1alpha1.TuningSpec{
+						TLS: etcdclusterv1alpha1.TLSTuningSpec{MinVersion: effectiveconfig.TLSMinVersion13},
+					})
+				})
+			})
+
+			It("clears a reverted raise an undersized claim refused (InsufficientCapacity) on the next settled pass", func() {
+				planes(pvcMember, func(i int) []client.Object { return []client.Object{boundClaim(i, "8Gi")} })
+				setQuota("8Gi")
+				refusedThenSettled(reasonInsufficientCapacity, func() {
+					adopt(etcdclusterv1alpha1.TuningSpec{})
+				})
+			})
+
+			It("clears a reverted raise no owned claim could prove (CapacityUnverified) on the next settled pass", func() {
+				planes(pvcMember, func(i int) []client.Object {
+					claim := boundClaim(i, "32Gi")
+					claim.OwnerReferences[0].UID = "someone-elses-uid"
+					return []client.Object{claim, priorityClass("etcd-multicluster-member")}
+				})
+				setQuota("8Gi")
+				refusedThenSettled(reasonCapacityUnverified, func() {
+					adopt(etcdclusterv1alpha1.TuningSpec{})
+				})
+			})
+
+			It("clears a reverted priority class a plane did not carry (PriorityClassMissing) on the next settled pass", func() {
+				planes(pvcMember, func(i int) []client.Object {
+					return []client.Object{boundClaim(i, "16Gi")}
+				})
+				adopt(etcdclusterv1alpha1.TuningSpec{
+					PriorityClassName: "site-etcd-class",
+					BackendQuota:      ptrQuantity("2Gi"),
+				})
+				refusedThenSettled(reasonPriorityClassMissing, func() {
+					adopt(etcdclusterv1alpha1.TuningSpec{})
+				})
+			})
+
+			It("keeps a quota reduction that still applies after an unrelated spec edit", func() {
+				planes(hostPath, nil)
+				setQuota("1Gi")
+				_, _, err := runUpdate()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatingCondition().Reason).To(Equal(reasonQuotaReductionRejected), "premise: the reduction is refused")
+
+				// An unrelated edit: the log level moves, the reduction stays.
+				adopt(etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("1Gi"), LogLevel: testLogLevelDebug})
+				res, _, err := runUpdate()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeueSteady}), "the roll is still blocked")
+				cond := updatingCondition()
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(cond.Reason).To(Equal(reasonQuotaReductionRejected), "the refusal still applies and stands")
+				// No member is disturbed. The edit changes the tuning-flag
+				// canary's args, so the superseded canary pod (etcd-tuning-*)
+				// may be retired; that is the only delete allowed. planeClient
+				// records every delete as actDelete but every pod delete also
+				// in podDeletes, so a delete beyond the canary pods — a Member
+				// or any other object — leaves more actDelete entries than pod
+				// deletes. Member creates and patches are never allowed.
+				for i := 1; i <= 3; i++ {
+					pc := remote["eqo-"+plane(i)].(*planeClient)
+					deletes := 0
+					for _, a := range pc.actions {
+						Expect(a).To(Equal(actDelete), "plane %d: no member is created or patched: %v", i, pc.actions)
+						deletes++
+					}
+					Expect(deletes).To(Equal(len(pc.podDeletes)),
+						"plane %d: every delete is a pod delete, never a Member: actions %v, pod deletes %v", i, pc.actions, pc.podDeletes)
+					for _, d := range pc.podDeletes {
+						Expect(d.name).To(HavePrefix(canaryTuningPrefix),
+							"plane %d: only a superseded tuning-flag canary pod is retired, never a member pod", i)
+					}
+				}
+			})
+
+			It("keeps the refusal of a revert under a partially rolled member's higher quota on every pass", func() {
+				// The tuning_test partial-roll premise: the applied state and the
+				// reverted spec agree on 2 GiB, one member runs 4 GiB. The live
+				// distance keeps the pass out of noUpdate, so the refusal is never
+				// replaced by a completion the members do not run.
+				planes(pvcMember, func(i int) []client.Object {
+					return []client.Object{boundClaim(i, "32Gi"), priorityClass("etcd-multicluster-member")}
+				})
+				raised, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("4Gi")})
+				Expect(err).NotTo(HaveOccurred())
+				m := memberAt(1)
+				m.Spec.EffectiveConfig = raised
+				Expect(remote["eqo-"+plane(1)].Update(ctx, m)).To(Succeed())
+				lower, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{})
+				Expect(err).NotTo(HaveOccurred())
+				applied := tuning.AppliedOf(lower)
+				applied.BackendQuota = ptrQuantity("2Gi")
+				q.Status.Tuning.AppliedConfig = applied
+				Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+				adopt(etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("2Gi")})
+
+				for pass := 1; pass <= 3; pass++ {
+					_, _, err = runUpdate()
+					Expect(err).NotTo(HaveOccurred())
+					cond := updatingCondition()
+					Expect(cond).NotTo(BeNil())
+					Expect(cond.Reason).To(Equal(reasonQuotaReductionRejected),
+						"pass %d: the refusal stands while a member runs the higher quota", pass)
+				}
+				for i := 1; i <= 3; i++ {
+					Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(), "no member is disturbed")
+				}
+			})
 		})
 
 		It("blocks a roll onto a priority class a plane does not carry", func() {
@@ -2353,6 +2554,41 @@ var _ = Describe("quorum tuning (#15)", func() {
 				for i := 1; i <= 3; i++ {
 					Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(), "no member is disturbed")
 				}
+			})
+
+			It("keeps the disjoint-allowlist refusal (TLSRequirementConflict) while it applies and clears it once the members run one allowlist", func() {
+				// The conflict is about the members, not the spec: no revert can
+				// remove it, so it stands on every pass while a member requires
+				// the disjoint list, and the remedy is the member realigned.
+				running, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion: effectiveconfig.TLSMinVersion12, CipherSuites: []string{suite128},
+				}})
+				Expect(err).NotTo(HaveOccurred())
+				seedRunning(running)
+				other, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion: effectiveconfig.TLSMinVersion12, CipherSuites: []string{suite256},
+				}})
+				Expect(err).NotTo(HaveOccurred())
+				strayed := memberAt(1)
+				strayed.Spec.EffectiveConfig = other
+				settle(strayed)
+				Expect(remote["eqo-"+plane(1)].Update(ctx, strayed)).To(Succeed())
+				adopt(etcdclusterv1alpha1.TuningSpec{TLS: etcdclusterv1alpha1.TLSTuningSpec{
+					MinVersion: effectiveconfig.TLSMinVersion12, CipherSuites: []string{suite128},
+				}})
+
+				By("the conflict is refused")
+				_, _, err = runUpdate()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatingCondition().Reason).To(Equal(reasonTLSRequirementConflict), "premise: the conflict is refused")
+
+				By("a second pass while it still applies keeps it; once the member runs the quorum's allowlist again, the next settled pass clears it")
+				refusedThenSettled(reasonTLSRequirementConflict, func() {
+					realigned := memberAt(1)
+					realigned.Spec.EffectiveConfig = running
+					settle(realigned)
+					Expect(remote["eqo-"+plane(1)].Update(ctx, realigned)).To(Succeed())
+				})
 			})
 
 			It("permits adding a first validated explicit allowlist to a baseline that runs none (Act B)", func() {

@@ -626,6 +626,12 @@ func pickReplacement(dps []etcdclusterv1alpha1.Dataplane, clusters []etcdcluster
 // cannot be completed; the target returned alongside it keeps every
 // unreplaced plane, so a settled quorum keeps serving on it while the
 // refusal is reported.
+//
+// Growth — a plane admitted with no gap to replace — waits for the
+// quorum's earned bootstrap (growthAwaitsEarnedBootstrap, #15): a tuned
+// quorum without an applied state converges on its founding set
+// (effectiveDesiredMembers) and admits no growth plane. The founding set
+// and a gap's replacement are selected as before (OD-5).
 func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.Dataplane,
 	clusters []etcdclusterv1alpha1.EtcdCluster) (
 	[]etcdclusterv1alpha1.PlacementMember, string, error) {
@@ -634,8 +640,9 @@ func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.
 	target := q.Status.Placement.Target
 	// A restoring quorum (#6, ADR-0055) converges on its founding member
 	// alone until the snapshot is restored and healthy and the founder has
-	// earned the quorum's applied state (restoreFounderOnly); only then does
-	// the growth to spec.members admit its first plane.
+	// earned the quorum's applied state (restoreFounderOnly), and any tuned
+	// quorum converges on its founding set until it earns that state (#15);
+	// only then does the growth to spec.members admit its first plane.
 	want := int(effectiveDesiredMembers(q))
 
 	// A fresh quorum selects its founding set at once: the members must
@@ -698,6 +705,16 @@ func selectTarget(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha1.
 			// only runs from a healthy settled quorum: hold the
 			// admission this pass and keep the member where it serves.
 			note = fmt.Sprintf("holding the replacement of %s: %s", retiring, notEvacuable(q))
+		} else if retiring == "" && growthAwaitsEarnedBootstrap(q) {
+			// Growth waits for the earned bootstrap (#15): a joiner admitted
+			// now would be a target member the membership phase must hold
+			// and the projection can never adopt, so the pass would never
+			// reach the update phase that earns the state. The membership
+			// phase reports the hold (AwaitingEarnedBootstrap). With a
+			// published target, want is already the founding set
+			// (effectiveDesiredMembers) and growth is never asked for; this
+			// branch is the defense for a quorum without one.
+			note = fmt.Sprintf("holding the growth to %d members: the quorum has not earned its applied state", want)
 		} else {
 			choice := pickReplacement(dps, clusters, q, retiring)
 			if choice.name != "" {
@@ -770,8 +787,9 @@ func selectFounding(q *etcdclusterv1alpha1.EtcdCluster, dps []etcdclusterv1alpha
 
 // placementSettled reports whether the quorum's placement needs no
 // selection pass at all: it holds the effective desired members
-// (spec.members, or the single founding member of a restore whose founder
-// has not earned the applied state yet, #6),
+// (spec.members, the single founding member of a restore whose founder
+// has not earned the applied state yet, #6, or a tuned quorum's founding
+// set until it earns that state, #15),
 // the target equals the current, and no current plane is a gap. A settled
 // quorum never runs the selector — no placement mutex, no EtcdCluster
 // list, no status write (stability is absolute).
