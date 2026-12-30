@@ -30,10 +30,13 @@ import (
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -43,6 +46,7 @@ import (
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awssts"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/tuning"
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -171,7 +175,7 @@ func TestGateSatisfied(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if ok := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.expected); ok != tt.wantOK {
+			if ok := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, tt.expected, nil); ok != tt.wantOK {
 				t.Errorf("gateSatisfied() ok = %v, want %v", ok, tt.wantOK)
 			}
 		})
@@ -218,7 +222,7 @@ func TestGateUnmet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := gateUnmet(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion)
+			got := gateUnmet(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion, nil)
 			if tt.want == "" {
 				if got != "" {
 					t.Fatalf("gateUnmet() = %q, want satisfied", got)
@@ -226,7 +230,7 @@ func TestGateUnmet(t *testing.T) {
 			} else if !strings.Contains(got, tt.want) {
 				t.Fatalf("gateUnmet() = %q, want it to contain %q", got, tt.want)
 			}
-			if sat := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion); sat != (got == "") {
+			if sat := gateSatisfied(tt.member, tt.raft, tt.snap, tt.ids, baseline, target, fixtureVersion, nil); sat != (got == "") {
 				t.Fatalf("gateSatisfied() = %v disagrees with gateUnmet() = %q", sat, got)
 			}
 		})
@@ -259,6 +263,39 @@ func TestStepDeadlinePassed(t *testing.T) {
 		return q
 	}
 
+	// resolveTuning resolves a spec with the plain-Go discipline a table
+	// test needs (#15 RC): the same resolution the engine computes.
+	resolveTuning := func(t *testing.T, s etcdclusterv1alpha1.TuningSpec) *memberv1alpha1.MemberEffectiveConfig {
+		t.Helper()
+		cfg, err := tuning.Resolve(s)
+		if err != nil {
+			t.Fatalf("resolving the tuning spec: %v", err)
+		}
+		return cfg
+	}
+	// configStep builds the reverted same-image config step (#15 RC): the
+	// quorum's spec and applied state agree (the user restored the previous
+	// spec), while the successor was born carrying the superseded config.
+	appliedCfg := resolveTuning(t, etcdclusterv1alpha1.TuningSpec{
+		Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("400m")},
+	})
+	bornCfg := resolveTuning(t, etcdclusterv1alpha1.TuningSpec{
+		Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("600m")},
+	})
+	revertedQuorum := func() *etcdclusterv1alpha1.EtcdCluster {
+		reverted := quorum(applied, applied)
+		reverted.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+			Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("400m")},
+		}
+		reverted.Status.Tuning.AppliedConfig = tuning.AppliedOf(appliedCfg)
+		return reverted
+	}
+	configSuccessor := func(cfg *memberv1alpha1.MemberEffectiveConfig, age time.Duration) *memberv1alpha1.Member {
+		m := successor(applied, age, true)
+		m.Spec.EffectiveConfig = cfg
+		return m
+	}
+
 	tests := []struct {
 		name string
 		q    *etcdclusterv1alpha1.EtcdCluster
@@ -276,6 +313,12 @@ func TestStepDeadlinePassed(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{memberv1alpha1.AnnotationReplacedFrom: "uid"}},
 			Spec:       memberv1alpha1.MemberSpec{Image: spec},
 		}, false},
+		{"spec reverted to the applied image mid-step: the birth image still stalls (#15 RC)",
+			quorum(applied, applied), successor(spec, time.Hour, true), true},
+		{"a same-image successor born of a reverted config step stalls (#15 RC)",
+			revertedQuorum(), configSuccessor(bornCfg, time.Hour), true},
+		{"a successor resolved onto the applied configuration never stalls (#15 RC)",
+			revertedQuorum(), configSuccessor(appliedCfg, time.Hour), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -353,13 +396,15 @@ func TestObservedOf(t *testing.T) {
 
 	got := observedOf(q, status)
 	want := observed{Delivered: oldDelivered, Image: "img-old", Etcd: updEtcdOld}
-	if got != want {
+	if got.Delivered != want.Delivered || got.Image != want.Image || got.Etcd != want.Etcd ||
+		!tuning.Equal(got.Config, want.Config) {
 		t.Errorf("observedOf() = %+v, want %+v", got, want)
 	}
 
-	dec := declaredOf(q)
+	dec := declaredOf(q, nil)
 	wantDec := declared{Delivered: fixtureDeliveredVersion, Image: "img-new"}
-	if dec != wantDec {
+	if dec.Delivered != wantDec.Delivered || dec.Image != wantDec.Image ||
+		!tuning.Equal(dec.Config, wantDec.Config) {
 		t.Errorf("declaredOf() = %+v, want %+v", dec, wantDec)
 	}
 }
@@ -412,14 +457,28 @@ func TestOrderLeaderLast(t *testing.T) {
 }
 
 func TestMemberAtTarget(t *testing.T) {
+	const (
+		oldImage = "img-old"
+		newImage = "img-new"
+	)
 	member := func(image string) *memberv1alpha1.Member {
 		return &memberv1alpha1.Member{Spec: memberv1alpha1.MemberSpec{Image: image}}
 	}
-	if memberAtTarget(member("img-old"), "img-new") {
+	if memberAtTarget(member(oldImage), newImage, nil) {
 		t.Error("a member on another image needs replacement")
 	}
-	if !memberAtTarget(member("img-new"), "img-new") {
+	if !memberAtTarget(member(newImage), newImage, nil) {
 		t.Error("a member on the target image needs no replacement (it is gated, not replaced)")
+	}
+	config := &memberv1alpha1.MemberEffectiveConfig{LogLevel: testLogLevelNormal}
+	if memberAtTarget(member(newImage), newImage, config) {
+		t.Error("a member without the target configuration needs replacement (#15)")
+	}
+	withConfig := &memberv1alpha1.Member{Spec: memberv1alpha1.MemberSpec{
+		Image: newImage, EffectiveConfig: config,
+	}}
+	if !memberAtTarget(withConfig, newImage, config) {
+		t.Error("a member on the target image and configuration is at target (#15)")
 	}
 }
 
@@ -485,8 +544,27 @@ type planeClient struct {
 	onCreate func()
 	// canaryVersion settles a created canary pod as succeeded with this
 	// etcd version's --version output, the way a plane's kubelet would;
-	// empty leaves the pod pending.
+	// empty leaves the pod pending. A tuning-flag canary settles the same
+	// way — accepted, or rejected with tuningFlagRejected's flag error
+	// (#15 RC).
 	canaryVersion string
+	// canaryOutput, when set, is the EXACT termination message both canary
+	// kinds settle with instead of versionOutput(canaryVersion): a release
+	// capture read verbatim from testdata (#15), so a spec proves the real
+	// binary's output reaches the caller through the pod, not a parser call
+	// alone. canaryVersion must still be non-empty for a pod to settle.
+	canaryOutput string
+	// tuningFlagRejected settles a created tuning-flag canary as the
+	// binary refusing a flag: exit code 1 with the parser's message.
+	tuningFlagRejected bool
+}
+
+// canaryMessage is the termination message a settling canary carries.
+func (p *planeClient) canaryMessage() string {
+	if p.canaryOutput != "" {
+		return p.canaryOutput
+	}
+	return versionOutput(p.canaryVersion)
 }
 
 func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -552,7 +630,11 @@ func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...cli
 func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	// The fake client stamps no creationTimestamp; the API server always
 	// does, and the canary's controller-enforced deadline reads it.
-	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[canaryLabel] == canaryEtcdVersion && pod.CreationTimestamp.IsZero() {
+	// Both canary kinds carry the stamp the API server always would and
+	// the controller-enforced deadline reads (#15 RC).
+	if pod, ok := obj.(*corev1.Pod); ok &&
+		(pod.Labels[canaryLabel] == canaryEtcdVersion || pod.Labels[canaryLabel] == canaryTuningFlags) &&
+		pod.CreationTimestamp.IsZero() {
 		pod.CreationTimestamp = metav1.Now()
 	}
 	// A real API server assigns the UID; the fake client does not, and
@@ -587,21 +669,43 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 	}
 	// A canary pod settles the moment it is created when the plane
 	// simulates the binary executing (#44): the next pass reads a
-	// terminated container with the version output as its message. The
-	// fake client stamps no creationTimestamp; the API server always
-	// does, and the controller-enforced deadline reads it.
+	// terminated container with the version output as its message.
 	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[canaryLabel] == canaryEtcdVersion && p.canaryVersion != "" {
 		pod.Status = corev1.PodStatus{
 			Phase: corev1.PodSucceeded,
 			ContainerStatuses: []corev1.ContainerStatus{{
 				Name: canaryContainer,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-					ExitCode: 0, Message: versionOutput(p.canaryVersion),
+					ExitCode: 0, Message: p.canaryMessage(),
 				}},
 			}},
 		}
 		// Pod status is a subresource (the fake client enforces it for
 		// in-tree kinds), so the settle writes through it.
+		if err := p.Status().Update(ctx, pod); err != nil {
+			return err
+		}
+	}
+	// A tuning-flag canary settles the moment it is created when the plane
+	// simulates the binary's answer to the flags (#15 RC): accepted, or
+	// rejected with the parser's own message.
+	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[canaryLabel] == canaryTuningFlags && p.canaryVersion != "" {
+		terminated := &corev1.ContainerStateTerminated{
+			ExitCode: 0, Message: p.canaryMessage(),
+		}
+		phase := corev1.PodSucceeded
+		if p.tuningFlagRejected {
+			terminated = &corev1.ContainerStateTerminated{
+				ExitCode: 1, Message: "flag provided but not defined: -bogus-tuning-flag",
+			}
+			phase = corev1.PodFailed
+		}
+		pod.Status = corev1.PodStatus{
+			Phase: phase,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: canaryContainer, State: corev1.ContainerState{Terminated: terminated},
+			}},
+		}
 		if err := p.Status().Update(ctx, pod); err != nil {
 			return err
 		}
@@ -619,6 +723,25 @@ func countEventsFor(recorded []string, reason, text string) int {
 		}
 	}
 	return n
+}
+
+// forbiddenReads denies the remote control identity's least-privilege reads
+// (#15 RC): the get on priority classes and data claims answers Forbidden —
+// the provisioning contract broken — and every other call passes through,
+// so a spec can prove the roll is HELD with the error rather than passing
+// silently on an unreadable class or claim.
+type forbiddenReads struct {
+	client.Client
+}
+
+func (f *forbiddenReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *schedulingv1.PriorityClass, *corev1.PersistentVolumeClaim:
+		return apierrors.NewForbidden(
+			schema.GroupResource{Group: "rbac.authorization.k8s.io", Resource: "not-granted"}, key.Name,
+			errors.New("the remote control identity lacks the get verb"))
+	}
+	return f.Client.Get(ctx, key, obj, opts...)
 }
 
 // unlistable answers every etcd read but the membership, which fails: a
@@ -709,6 +832,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 		return &EtcdClusterReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(), dataplane: cache, Recorder: events,
 			updateGateTimeout: 300 * time.Millisecond, updateGateInterval: 20 * time.Millisecond,
+			flagChecks: newFlagCache(),
 		}
 	}
 
@@ -754,6 +878,19 @@ var _ = Describe("in-place update engine (#42)", func() {
 		}
 		pc := &planeClient{Client: builder.Build(), settle: settle}
 		remote["eqo-"+plane(i)] = pc
+		if m != nil {
+			// The fixture hand-sets MeasuredImage — the fiction that the
+			// roll gate's canaries already measured the image (#15). The
+			// destination credit binds to the exact image, and the per-plane
+			// evidence of that same measurement is what it reads, so the
+			// fixture records it for the planes hosting members — the
+			// settled planes the roll gate measures — bound to the plane's
+			// resolved identity, resolved here first.
+			_, err := r.dataplaneClient(ctx, plane(i))
+			Expect(err).NotTo(HaveOccurred())
+			r.flagChecks.record(planeFlagKey(plane(i), q.Spec.Image, nil),
+				flagEvidence{accepted: true, arch: canaryArchAMD64, planeID: r.planeIdentity(plane(i))})
+		}
 		return pc
 	}
 
@@ -806,7 +943,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			m := voter(uint64(i), member(i), peerURL(i))
 			m.ClientURLs = []string{clientEp(i)}
 			g.members = append(g.members, m)
-			g.statuses[clientEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: uint64(leader)}
+			g.statuses[clientEp(i)] = voterStatus(uint64(i), uint64(leader))
 		}
 		return g
 	}
@@ -1099,7 +1236,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			solo.ClientURLs = []string{clientEp(1)}
 			probe := &gateProbe{
 				fakeCluster: &fakeCluster{members: []*etcdserverpb.Member{solo}},
-				statuses:    map[string]*clientv3.StatusResponse{clientEp(1): {Version: fixtureVersion, Leader: 1}},
+				statuses:    map[string]*clientv3.StatusResponse{clientEp(1): voterStatus(1, 1)},
 			}
 
 			st, res, err := runUpdate(probe)
@@ -1375,7 +1512,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			persistApplied(oldImage, oldDelivered)
 			probe := healthyProbe(3)
 			for i := 1; i <= 3; i++ {
-				probe.statuses[movedEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: 3}
+				probe.statuses[movedEp(i)] = voterStatus(uint64(i), 3)
 			}
 			for pass := 1; pass <= 3; pass++ {
 				_, res, err := runUpdate(probe)
@@ -1669,6 +1806,21 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(ok).To(BeFalse())
 			Expect(why).To(ContainSubstring("quorum is not healthy"))
 		})
+
+		It("reports a quorum whose answers contradict each other as unmet, and dispatches nothing", func() {
+			newPlane(1, nil, liveMember(1, newImage, true))
+			persistApplied(oldImage, oldDelivered)
+
+			// Member 2's endpoint answers as member 1: the gate cannot
+			// attribute the answers and fails closed instead of advancing
+			// the roll (#15 RC).
+			probe := healthyProbe(3)
+			probe.statuses[clientEp(2)] = voterStatus(1, 3)
+			ok, why := observe(1, probe)
+			Expect(ok).To(BeFalse())
+			Expect(why).To(ContainSubstring("endpoint answers are not consistent"))
+			Expect(why).To(ContainSubstring("answered as raft member 1"))
+		})
 	})
 
 	Context("placementEndpoints (#43)", func() {
@@ -1716,7 +1868,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			pc := newPlane(1, nil, m)
 			persistApplied("", "") // the step's intent is persisted on the quorum (#56)
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(Succeed())
 
 			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
 			Expect(pc.retained).To(Equal([]bool{true}))
@@ -1746,7 +1898,7 @@ var _ = Describe("in-place update engine (#42)", func() {
 			pc := newPlane(1, nil, m)
 			persistApplied("", "")
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(Succeed())
 
 			var kubeSystem corev1.Namespace
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &kubeSystem)).To(Succeed())
@@ -1783,6 +1935,56 @@ var _ = Describe("in-place update engine (#42)", func() {
 			Expect(meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)).To(BeNil(),
 				"the fresh short circuit must not report an update")
 			Expect(memberAt(1).UID).To(Equal(uid(1)), "no member is replaced on a fresh cluster")
+		})
+
+		It("earns the founders' applied state A before a future B no canary has approved", func() {
+			// Healthy founders run image A; the spec already names a future
+			// B that no canary has measured — no measurement is planted at
+			// all. The earned applied state A is recorded FIRST, before
+			// future-B's canary approval can hold the pass: A is measured
+			// from what the voters run, B is never claimed, and no founder
+			// is mutated (#15 CY). Once B is later verified, normal
+			// sequencing resumes.
+			for i := 1; i <= 3; i++ {
+				newPlane(i, nil, liveMember(i, oldImage, true))
+			}
+			persistApplied("", "") // fresh: no applied state
+			// No canary ran for B: the measurement is empty, and none is
+			// planted. The gate's Measuring hold must not strand the
+			// earning behind B's approval.
+			q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{}
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+			st, res, err := runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{}))
+
+			Expect(st.AppliedImage).To(Equal(oldImage),
+				"the earned state is what the founders run, recorded before future-B's gate")
+			Expect(st.AppliedVersion).To(Equal(oldDelivered))
+			Expect(st.MeasuredImage.Image).To(BeEmpty(), "B is never claimed measured")
+			for i := 1; i <= 3; i++ {
+				Expect(memberAt(i).UID).To(Equal(uid(i)), "no founder is mutated")
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage))
+			}
+			live := liveQuorum()
+			Expect(meta.FindStatusCondition(live.Status.Conditions, conditionImageVerified)).To(BeNil(),
+				"the fresh pass reports no verdict for a future image it never measured")
+
+			By("when B is later verified, normal sequencing resumes")
+			q.Status = live.Status
+			q.Status.AppliedImage = st.AppliedImage
+			q.Status.AppliedVersion = st.AppliedVersion
+			q.Status.MeasuredImage = etcdclusterv1alpha1.MeasuredImage{Image: newImage, EtcdVersion: fixtureVersion}
+			Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+			_, res, err = runUpdate(healthyProbe(3))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the ordinary roll toward B runs")
+			Expect(memberAt(1).Spec.Image).To(Equal(newImage), "the first member's successor carries B")
+			for _, i := range []int{2, 3} {
+				Expect(memberAt(i).Spec.Image).To(Equal(oldImage), "one member per pass")
+			}
 		})
 
 		It("routes an etcd line-crossing move to the replacement engine, one member per pass", func() {

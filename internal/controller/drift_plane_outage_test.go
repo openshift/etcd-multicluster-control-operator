@@ -45,6 +45,10 @@ import (
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
+// condAbsent is how the #68 specs' condition diagnostics render a
+// condition the live object does not carry.
+const condAbsent = "<absent>"
+
 // errPendingHealthPlaneDown is what a data plane's Kubernetes API answers
 // while it is not answering at all: a transport failure, never a NotFound
 // and never a NoMatch, so no caller can read it as the object's absence.
@@ -474,7 +478,7 @@ var _ = Describe("drift restart plane outage (#68)", func() {
 	}
 	condString := func(c *metav1.Condition) string {
 		if c == nil {
-			return "<absent>"
+			return condAbsent
 		}
 		return fmt.Sprintf("%s/%s (%q)", c.Status, c.Reason, c.Message)
 	}
@@ -489,7 +493,7 @@ var _ = Describe("drift restart plane outage (#68)", func() {
 		var m memberv1alpha1.Member
 		Expect(fx.planes[i].Get(ctx, client.ObjectKey{Namespace: planeNS(fixtureNamespace, quorum), Name: member(quorum, i)}, &m)).To(Succeed())
 		m.Status.Conditions = []metav1.Condition{
-			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: "PodStarting", LastTransitionTime: metav1.Now()},
+			{Type: updPodRunning, Status: metav1.ConditionFalse, Reason: updPodStarting, LastTransitionTime: metav1.Now()},
 		}
 		Expect(fx.planes[i].Update(ctx, &m)).To(Succeed())
 	}

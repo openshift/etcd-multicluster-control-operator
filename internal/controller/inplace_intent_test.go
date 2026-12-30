@@ -42,6 +42,7 @@ import (
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awssts"
+	"github.com/openshift/etcd-multicluster-control-operator/internal/tuning"
 	memberv1alpha1 "github.com/openshift/etcd-multicluster-member-operator/api/v1alpha1"
 )
 
@@ -58,8 +59,11 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 		ipiClientPort = int32(30101)
 		ipiPeerPort   = int32(30102)
 		ipiZone       = "us-east-2b"
-		oldImage      = "quay.io/openshift/origin-etcd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
-		newImage      = "quay.io/openshift/origin-etcd@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		// ipiOriginalUID is the replaced-from UID the stalled-successor
+		// fixtures carry.
+		ipiOriginalUID = "ipi-uid-original"
+		oldImage       = "quay.io/openshift/origin-etcd@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+		newImage       = "quay.io/openshift/origin-etcd@sha256:4444444444444444444444444444444444444444444444444444444444444444"
 	)
 
 	plane := func(i int) string { return fmt.Sprintf("ipi-dp%d", i) }
@@ -104,7 +108,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: ipiQuorum, Namespace: fixtureNamespace},
 			Spec: etcdclusterv1alpha1.EtcdClusterSpec{
 				Members: 3, Image: newImage, DeliveredVersion: oldDelivered,
-				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: "127.0.0.1"},
+				Endpoint: etcdclusterv1alpha1.EndpointSpec{Host: vipHost},
 			},
 		}
 	})
@@ -127,7 +131,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 		Expect(k8sClient.Create(ctx, dp)).To(Succeed())
 		dp.Status.Conditions = []metav1.Condition{{
 			Type: etcdclusterv1alpha1.ConditionDataplaneReady, Status: metav1.ConditionTrue,
-			Reason: "Reachable", LastTransitionTime: metav1.Now(),
+			Reason: testReachableReason, LastTransitionTime: metav1.Now(),
 		}}
 		Expect(k8sClient.Status().Update(ctx, dp)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dp) })
@@ -253,7 +257,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			m := voter(uint64(i), member(i), peerURL(i))
 			m.ClientURLs = []string{clientEp(i)}
 			g.members = append(g.members, m)
-			g.statuses[clientEp(i)] = &clientv3.StatusResponse{Version: fixtureVersion, Leader: uint64(leader)}
+			g.statuses[clientEp(i)] = voterStatus(uint64(i), uint64(leader))
 		}
 		return g
 	}
@@ -282,7 +286,9 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 
 	// intentFor is the intent the step on member i to image would persist.
 	intentFor := func(m *memberv1alpha1.Member, i int, image string) *inPlaceIntent {
-		return newInPlaceIntent(plane(i), m, image, r.ownerOf(ctx, q))
+		target, err := effectiveTargetOf(q)
+		Expect(err).NotTo(HaveOccurred())
+		return newInPlaceIntent(plane(i), m, image, target, r.ownerOf(ctx, q))
 	}
 
 	// crashInWindow makes the next in-place step end the pass right after
@@ -327,7 +333,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			pc := newPlane(1, nil, funcs, nil, pred)
 			persist(oldImage)
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(Succeed())
 
 			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
 			Expect(intentAtLatch).NotTo(BeNil(), "the quorum carried the intent when the latch went on")
@@ -346,7 +352,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			pc := newPlane(1, nil, nil, nil, hostPathMember(1, oldImage, true))
 			// The quorum is never created: the intent has nowhere to go.
 
-			err := r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)
+			err := r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(inPlaceIntentAnnotation))
 			Expect(pc.actions).To(BeEmpty(), "no latch, no delete, no create")
@@ -361,7 +367,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			pc := newPlane(1, nil, nil, nil, pred)
 			persist(oldImage)
 
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(Succeed())
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(Succeed())
 			Expect(pc.actions).To(Equal([]string{actDelete, actCreate}))
 		})
 
@@ -504,7 +510,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			persist(oldImage)
 			crashInWindow()
 
-			err := r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)
+			err := r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))
 			Expect(err).To(MatchError(errKilled))
 			_, err = memberAt(1)
 			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "precondition: the predecessor is gone, no successor")
@@ -532,7 +538,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			pc := newPlane(1, nil, nil, templates, pred)
 			persist(oldImage)
 			crashInWindow()
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(MatchError(errKilled))
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(MatchError(errKilled))
 
 			By("the plane's templates are removed while the operator is down")
 			var dp etcdclusterv1alpha1.Dataplane
@@ -576,9 +582,41 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			Expect(actions(3)).To(BeEmpty())
 		})
 
+		It("recovers a successor with the exact non-nil target configuration the intent carried", func() {
+			// A tuned step (#15): the intent carries the resolved target
+			// configuration, and the recovery's reconstruction preserves it
+			// — a crash between the delete and the create cannot lose it.
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("400m")},
+			}
+			cfg, err := tuning.Resolve(q.Spec.Tuning)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg).NotTo(BeNil())
+			pred := hostPathMember(1, oldImage, true)
+			pc := newPlane(1, settled, nil, nil, pred)
+			newPlane(2, nil, nil, nil, hostPathMember(2, oldImage, true))
+			newPlane(3, nil, nil, nil, hostPathMember(3, oldImage, true))
+			persist(oldImage)
+			restart()
+			crashInWindow()
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, cfg)).To(MatchError(errKilled))
+
+			intent, ok := persistedIntent()
+			Expect(ok).To(BeTrue())
+			Expect(intent.TargetConfig).To(Equal(cfg), "the stored intent carries the non-nil target configuration")
+
+			restart()
+			requeue, err := r.recoverInPlaceIntent(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(requeue).To(BeFalse())
+			got := expectSuccessorOf(1, pred, newImage)
+			Expect(got.Spec.EffectiveConfig).To(Equal(cfg),
+				"the reconstructed successor carries the intent's target configuration")
+		})
+
 		It("recovers a rollback the watchdog was killed in, on status.appliedImage — never spec.image", func() {
 			stalled := hostPathMember(1, newImage, false)
-			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "ipi-uid-original"}
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
 			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 			newPlane(1, settled, nil, nil, stalled)
 			newPlane(2, nil, nil, nil, hostPathMember(2, oldImage, true))
@@ -615,7 +653,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			pc := newPlane(1, settled, nil, nil, pred)
 			persist(oldImage)
 			crashInWindow()
-			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage)).To(MatchError(errKilled))
+			Expect(r.replaceMemberForPatch(ctx, q, pc, plane(1), member(1), newImage, mustTarget(q))).To(MatchError(errKilled))
 
 			restart()
 			requeue, err := r.recoverInPlaceIntent(ctx, q)
@@ -633,6 +671,170 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 			Expect(got.Spec.InitialClusterState).To(Equal(clusterStateExisting), "its state is kept")
 			Expect(ps[0].Bootstrapped).To(BeTrue(), "projection must not take it for a founder")
 			Expect(countEventsOf("MemberBootstrapRefreshed", member(1))).To(Equal(1))
+		})
+
+		It("rolls a dead lone voter's stalled successor back without a member list", func() {
+			// The lone voter is down: nothing answers a member list or a
+			// status probe, and its successor is past the step deadline.
+			// The watchdog recognizes the persisted deadline without the
+			// member list and rolls the step back (#15 RC).
+			stalled := pvcMember(1, newImage, false)
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
+			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+			newPlane(1, settled, nil, nil, stalled)
+			persist(oldImage) // spec.image is newImage: the roll is under way
+			restart()
+			withProbe(&unlistable{gateProbe: &gateProbe{
+				fakeCluster: &fakeCluster{}, statuses: map[string]*clientv3.StatusResponse{},
+			}})
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = r.reconcileInPlaceHook(ctx, q, ps)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(err.Error()).To(ContainSubstring("cannot be listed"))
+			got := expectSuccessorOf(1, stalled, oldImage)
+			Expect(got.Spec.EffectiveConfig).To(BeNil(), "the rollback restores the legacy applied configuration")
+			Expect(countEventsOf("MemberRolledBack", member(1))).To(Equal(1))
+		})
+
+		It("rolls a dead lone voter's reverted config step back without a member list", func() {
+			// The same-image config step on the quorum's only voter (#15 RC):
+			// the successor was born carrying the superseded configuration,
+			// the user restored the applied spec, and the lone voter is down
+			// — nothing answers a member list or a status probe, and the
+			// declaration names nothing in flight. The step is identified by
+			// durable evidence — the successor's replaced-from record against
+			// the applied state — and rolled back on the retained data.
+			applied, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("400m")},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			born, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("600m")},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			stalled := pvcMember(1, newImage, false)
+			stalled.Spec.EffectiveConfig = born
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
+			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+			newPlane(1, settled, nil, nil, stalled)
+			// The user restored the previous (applied) spec: the declaration
+			// and the applied state agree, whatever the successor runs.
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{
+				Resources: etcdclusterv1alpha1.TuningResourcesSpec{CPURequest: ptrQuantity("400m")},
+			}
+			q.Status.Tuning.AppliedConfig = tuning.AppliedOf(applied)
+			persist(newImage) // the same-image step: spec.image equals the applied one
+			restart()
+			withProbe(&unlistable{gateProbe: &gateProbe{
+				fakeCluster: &fakeCluster{}, statuses: map[string]*clientv3.StatusResponse{},
+			}})
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = r.reconcileInPlaceHook(ctx, q, ps)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(err.Error()).To(ContainSubstring("cannot be listed"))
+			got := expectSuccessorOf(1, stalled, newImage)
+			Expect(got.Spec.EffectiveConfig).To(Equal(applied),
+				"the rollback restores the applied configuration the spec was reverted to")
+			Expect(got.Spec.Image).To(Equal(newImage), "the same-image step never moved the image")
+			Expect(countEventsOf("MemberRolledBack", member(1))).To(Equal(1))
+		})
+
+		It("leaves a lone voter alone whose endpoint still answers without a member list", func() {
+			// An answering endpoint is a healthy quorum whose listing is
+			// transiently unavailable: nothing is rolled back (#15 RC).
+			stalled := pvcMember(1, newImage, true)
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
+			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+			newPlane(1, settled, nil, nil, stalled)
+			persist(oldImage)
+			restart()
+			probe := &unlistable{gateProbe: &gateProbe{
+				fakeCluster: &fakeCluster{}, statuses: map[string]*clientv3.StatusResponse{},
+			}}
+			probe.statuses[clientEp(1)] = voterStatus(1, 1)
+			withProbe(probe)
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(r.reconcileInPlaceHook(ctx, q, ps)).To(Succeed())
+			Expect(actions(1)).To(BeEmpty(), "an answering lone voter is not stalled")
+		})
+
+		It("rolls a lone voter's stalled successor back when no endpoint was ever advertised", func() {
+			// The successor's Service never published its client NodePort:
+			// nothing can answer for the lone voter, so a hook that waited
+			// for a probe would strand the quorum forever. The durable
+			// record — the replaced-from annotation and the successor's age
+			// against the gate budget — judges the step BEFORE any endpoint
+			// is required, through the production path that builds no probe
+			// at all (#15 CY).
+			stalled := pvcMember(1, newImage, false)
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
+			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+			stalled.Status.ClientNodePort, stalled.Status.PeerNodePort = 0, 0
+			newPlane(1, settled, nil, nil, stalled)
+			persist(oldImage) // spec.image is newImage: the roll is under way
+			restart()
+			r.buildQuorumProbe = nil // the production path: no convenient endpoint is injected
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = r.reconcileInPlaceHook(ctx, q, ps)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("health gate failed for " + member(1)))
+			Expect(err.Error()).To(ContainSubstring("no advertised endpoint"))
+			got := expectSuccessorOf(1, stalled, oldImage)
+			Expect(got.Spec.EffectiveConfig).To(BeNil(), "the rollback restores the legacy applied configuration")
+			Expect(countEventsOf("MemberRolledBack", member(1))).To(Equal(1))
+		})
+
+		It("freezes the no-endpoint rollback that would lower the quota floor", func() {
+			// Policy floors hold even with no endpoint (#15 CY): the stalled
+			// successor runs a raised quota, and restoring the applied
+			// configuration would lower it below what the live member runs.
+			// The rollback is refused, the member freezes on its target and
+			// nothing is disturbed — the durable safe retained-data path is
+			// evaluated, not assumed.
+			applied, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("2Gi")})
+			Expect(err).NotTo(HaveOccurred())
+			born, err := tuning.Resolve(etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("8Gi")})
+			Expect(err).NotTo(HaveOccurred())
+			stalled := pvcMember(1, newImage, false)
+			stalled.Spec.EffectiveConfig = born
+			stalled.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
+			stalled.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+			stalled.Status.ClientNodePort, stalled.Status.PeerNodePort = 0, 0
+			newPlane(1, settled, nil, nil, stalled)
+			// The user restored the previous (applied) spec; the step was
+			// same-image, so spec.image equals the applied one.
+			q.Spec.Tuning = etcdclusterv1alpha1.TuningSpec{BackendQuota: ptrQuantity("2Gi")}
+			q.Status.Tuning.AppliedConfig = tuning.AppliedOf(applied)
+			persist(newImage)
+			restart()
+			r.buildQuorumProbe = nil
+			ps, err := r.resolvePlacements(ctx, q)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = r.reconcileInPlaceHook(ctx, q, ps)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("the rollback is refused"))
+			m := mustMember(1)
+			Expect(m.UID).To(Equal(stalled.UID), "the member freezes on its target; nothing is disturbed")
+			Expect(m.Spec.EffectiveConfig.BackendQuotaBytes).To(Equal(int64(8589934592)))
+			var live etcdclusterv1alpha1.EtcdCluster
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(q), &live)).To(Succeed())
+			_, ok, ierr := parseInPlaceIntent(&live)
+			Expect(ierr).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse(), "no recovery intent is constructed for an unsafe rollback")
+			cond := meta.FindStatusCondition(live.Status.Conditions, conditionUpdating)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal(reasonRollbackUnsafe))
 		})
 
 		It("leaves a fresh single-member bootstrap to projection", func() {
@@ -653,7 +855,7 @@ var _ = Describe("in-place intent recovery (#56)", func() {
 		It("leaves a three-member quorum's successor to the online refresh", func() {
 			q.Spec.Members = 3
 			stranded := hostPathMember(1, newImage, false)
-			stranded.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: "ipi-uid-original"}
+			stranded.Annotations = map[string]string{memberv1alpha1.AnnotationReplacedFrom: ipiOriginalUID}
 			stranded.Spec.InitialCluster = nil
 			newPlane(1, nil, nil, nil, stranded)
 			newPlane(2, nil, nil, nil, hostPathMember(2, newImage, true))

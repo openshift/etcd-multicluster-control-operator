@@ -29,6 +29,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -129,9 +131,16 @@ type failProbe struct {
 	names    map[string]string // peer URL -> member name, once the pod started
 	clientOf func(peer string) string
 	nextID   uint64
+	// listErr, when set, fails the authenticated MemberList the way a
+	// degraded majority or a slow RPC does (#15 RC): the per-endpoint
+	// answers stand alone.
+	listErr error
 }
 
 func (f *failProbe) MemberList(context.Context, ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	for _, m := range f.members {
 		if m.Name != "" || len(m.PeerURLs) == 0 {
 			continue
@@ -141,7 +150,13 @@ func (f *failProbe) MemberList(context.Context, ...clientv3.OpOption) (*clientv3
 			m.ClientURLs = []string{f.clientOf(m.PeerURLs[0])}
 		}
 	}
-	return &clientv3.MemberListResponse{Members: f.members}, nil
+	// A real etcd names the cluster in the listing's response header (#15
+	// CY): the identity every per-endpoint answer is then bound to. The
+	// fake answers with the fixture's cluster the same way.
+	return &clientv3.MemberListResponse{
+		Header:  &etcdserverpb.ResponseHeader{ClusterId: fixtureClusterID},
+		Members: f.members,
+	}, nil
 }
 
 func (f *failProbe) Status(_ context.Context, ep string) (*clientv3.StatusResponse, error) {
@@ -224,6 +239,10 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		status := &etcdclusterv1alpha1.EtcdClusterStatus{}
 		snap := &healthSnapshot{
 			Versions: map[string]string{}, Errors: map[string]string{}, Details: map[string]*statusEpi{},
+			// The verified roster a real snapshot would attribute through
+			// (#15 CY): three voters — RosterMembers below is the verified
+			// listing that names their raft identities.
+			VotingRoster: []uint64{1, 2, 3},
 		}
 		dead := map[string]bool{}
 		for _, n := range unhealthy {
@@ -231,6 +250,12 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		}
 		for i, suffix := range []string{"a", "b", "c"} {
 			member := "mode-m" + suffix
+			// The verified listing names each placement's raft identity
+			// (#15 CY) — the roster the dispatch binds a placement through.
+			snap.RosterMembers = append(snap.RosterMembers, &etcdserverpb.Member{
+				ID: uint64(i + 1), Name: member,
+				PeerURLs: []string{fmt.Sprintf("https://10.90.0.%d:32002", i+1)},
+			})
 			plane := fixtureDP1
 			p := memberPlacement{
 				Quorum: modeQuorum, Member: member, DataPlane: plane,
@@ -249,10 +274,22 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 				continue
 			}
 			snap.Versions[ep] = fixtureVersion
-			snap.Details[ep] = &statusEpi{Version: fixtureVersion, Leader: 1}
+			// Every answering endpoint answers as a distinct identified
+			// voter, the way a real snapshot attributes through the
+			// response header (#15 RC).
+			snap.Details[ep] = &statusEpi{
+				Version: fixtureVersion, Leader: 1,
+				MemberID: uint64(i + 1), ClusterID: fixtureClusterID,
+			}
 			snap.Answering++
+			snap.AnsweringVoters++
+			snap.AnsweringVoterIDs = append(snap.AnsweringVoterIDs, uint64(i+1))
 		}
 		snap.HasLeader = len(snap.Details) > 0
+		// A credible common leader: every answer names voter 1 (#15 CY).
+		if snap.HasLeader {
+			snap.LeaderID = 1
+		}
 		return placements, status, snap
 	}
 
@@ -299,11 +336,61 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		Expect(cond.Reason).To(Equal(reasonPausedQuorumLost))
 	})
 
+	It("refuses to act on answers it cannot attribute, with the Unknown verdict of its own", func() {
+		// Two of three endpoints answer but carry no member identity: the
+		// evidence is ambiguous — never a known loss, never permission to
+		// replace (#15 CY). The response pauses with its own reason.
+		q := clsQ("")
+		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: record.NewFakeRecorder(64)}
+		placements, status, snap := modeSetup(nil, "mode-mb")
+		// The survivor's answer loses its member identity: unattributable.
+		for _, d := range snap.Details {
+			d.MemberID = 0
+		}
+		snap.AnsweringVoters = 0
+		snap.AttributionErr = errors.New("the answer carries no member identity")
+		snap.IdentityErr = snap.AttributionErr
+		snap.QuorumUnknown = true
+
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+
+		cond := autoReplacement(q)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumUnknown))
+		Expect(cond.Message).To(ContainSubstring("cannot be decided"))
+		Expect(cond.Message).To(ContainSubstring("no member identity"))
+	})
+
+	It("refuses to act while the answers disagree on the leader, however many answer", func() {
+		// A split-brain signature: every endpoint answers, every answer is
+		// attributable, and they still name different leaders. The old gate
+		// read "not lost, leader visible" and let the response proceed on
+		// contested evidence; the Unknown verdict pauses it (#15 CY).
+		q := clsQ("")
+		r := &EtcdClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: record.NewFakeRecorder(64)}
+		placements, status, snap := modeSetup(nil) // every member answers
+		for ep, d := range snap.Details {
+			if ep == "https://10.90.0.2:2379" {
+				d.Leader = 2 // one answer names another leader
+			}
+		}
+		snap.IdentityErr = errors.New("the answers disagree on the current leader: 1 and 2")
+		snap.QuorumUnknown = true
+
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+
+		cond := autoReplacement(q)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumUnknown))
+		Expect(cond.Message).To(ContainSubstring("cannot be decided"))
+		Expect(cond.Message).To(ContainSubstring("disagree on the current leader"))
+	})
+
 	It("refuses to act without a serving majority, a nil snapshot included", func() {
 		q := clsQ("")
 		r, clock := newModeReconciler()
-		placements, status, _ := modeSetup(nil, "mode-ma", "mode-mb") // two of three dead
-		snap := &healthSnapshot{Answering: 1, HasLeader: true}        // a majority is still short
+		placements, status, _ := modeSetup(nil, "mode-ma", "mode-mb")              // two of three dead
+		snap := &healthSnapshot{Answering: 1, AnsweringVoters: 1, HasLeader: true} // a majority is still short
 
 		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
 		Expect(autoReplacement(q).Reason).To(Equal(reasonPausedQuorumLost))
@@ -318,7 +405,8 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		q.Spec.Members = 1
 		r, _ := newModeReconciler()
 		placements, status, snap := modeSetup(nil, "mode-mb")
-		snap.Answering, snap.HasLeader = 1, true // the lone voter's own majority
+		snap.Answering, snap.AnsweringVoters, snap.HasLeader = 1, 1, true // the lone voter's own majority
+		snap.LeaderID = 1
 
 		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
 
@@ -332,7 +420,8 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		// endpoints' answers are observed states the classification reads
 		// independently of each other.
 		placements, status, snap := modeSetup(nil, "mode-ma", "mode-mb")
-		snap.Answering = 2
+		snap.Answering, snap.AnsweringVoters = 2, 2
+		snap.AnsweringVoterIDs = []uint64{1, 2} // two distinct voters answer: the evidence holds
 
 		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
 
@@ -403,6 +492,117 @@ var _ = Describe("failure classification and policy modes (#24)", func() {
 		Expect(countEventsFor(recordedEventsFor(r), "ReplacementRecommended", "mode-mb")).To(BeZero())
 	})
 
+	It("holds the dispatch when the failing member is missing from the verified roster", func() {
+		// The generic pre-selection gate passes — the two survivors answer
+		// distinctly with a common leader — but the failing member is
+		// bound to no listed voter: its raft entry left out-of-band, or
+		// the listing belongs to another incarnation of the quorum. A
+		// replacement is never dispatched for a member the verified
+		// roster does not vouch for (#15 CY): the response holds with the
+		// evidence reason — never a consensus loss, never permission to
+		// act.
+		q := clsQ("")
+		r, clock := newModeReconciler()
+		placements, status, snap := modeSetup(nil, "mode-mb")
+		// The verified listing holds only the two survivors.
+		snap.RosterMembers = []*etcdserverpb.Member{snap.RosterMembers[0], snap.RosterMembers[2]}
+		snap.VotingRoster = []uint64{1, 3}
+
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		Expect(autoReplacement(q).Reason).To(Equal(reasonAutoReplaceDebouncing), "the streak starts")
+
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		cond := autoReplacement(q)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumEvidence))
+		Expect(cond.Message).To(ContainSubstring("mode-mb"))
+		Expect(cond.Message).To(ContainSubstring("no listed member"))
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero(),
+			"no successor is dispatched for a member the roster does not vouch for")
+	})
+
+	It("holds the dispatch when the failing member is a listed learner", func() {
+		// The failing member's raft entry exists but is a LEARNER — an
+		// interrupted promotion left it short of a vote. A learner serves
+		// reads but never votes, so the response never replaces it as
+		// though it were a voter: the dispatch binding holds it (#15 CY).
+		q := clsQ("")
+		r, clock := newModeReconciler()
+		placements, status, snap := modeSetup(nil, "mode-mb")
+		snap.RosterMembers[1].IsLearner = true
+		snap.VotingRoster = []uint64{1, 3}
+
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		Expect(autoReplacement(q).Reason).To(Equal(reasonAutoReplaceDebouncing), "the streak starts")
+
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		cond := autoReplacement(q)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumEvidence))
+		Expect(cond.Message).To(ContainSubstring("learner"))
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero())
+	})
+
+	It("counts only the expected peers at dispatch, never the failing member's alias", func() {
+		// The shape the generic pre-selection gate misread (#15 CY): the
+		// failing member's own endpoint is dead, but a stale URL a
+		// previous pass remembered answers as its raft ID, and one
+		// survivor answers — two distinct answering voters, so the
+		// generic gate passes. The dispatch binds the failing member to
+		// its raft ID, excludes it, and judges the expected peers alone:
+		// one answering survivor of two is not a majority, so the
+		// response holds. The same scenario proceeds once the expected
+		// survivor answers.
+		q := clsQ("")
+		r, clock := newModeReconciler()
+		placements, status, snap := modeSetup(nil, "mode-mb")
+		alias := "https://10.90.0.22:2379" // the stale URL a previous pass remembered for mode-mb
+		mcEp := "https://10.90.0.3:2379"
+		delete(snap.Details, mcEp)
+		delete(snap.Versions, mcEp)
+		status.MemberStatuses[2].Health = "Unknown" // mode-mc: never probed, so never failing
+		snap.Details[alias] = &statusEpi{
+			Version: fixtureVersion, Leader: 1, MemberID: 2, ClusterID: fixtureClusterID,
+		}
+		snap.Versions[alias] = fixtureVersion
+		snap.Answering, snap.AnsweringVoters = 2, 2
+		snap.AnsweringVoterIDs = []uint64{1, 2} // mode-ma, and mode-mb's alias — two voters, one is the failing member
+
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		Expect(autoReplacement(q).Reason).To(Equal(reasonAutoReplaceDebouncing), "the streak starts")
+
+		By("past the debounce the alias does not carry the proof of the quorum it leaves")
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		cond := autoReplacement(q)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumEvidence))
+		Expect(cond.Message).To(ContainSubstring("mode-mb"))
+		Expect(cond.Message).To(ContainSubstring("answered distinctly"))
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero(),
+			"no successor is dispatched on the failing member's alias")
+
+		By("the expected distinct survivor returns: the same scenario proceeds")
+		status.MemberStatuses[2].Health = testHealthHealthy
+		snap.Details[mcEp] = &statusEpi{
+			Version: fixtureVersion, Leader: 1, MemberID: 3, ClusterID: fixtureClusterID,
+		}
+		snap.Versions[mcEp] = fixtureVersion
+		snap.Answering, snap.AnsweringVoters = 3, 3
+		snap.AnsweringVoterIDs = []uint64{1, 2, 3}
+		// SuggestOnly keeps the progress observable without a data plane:
+		// the recommendation is the dispatch verdict minus the mutation.
+		q.Spec.AutoReplace = etcdclusterv1alpha1.AutoReplaceSuggestOnly
+		r.reconcileAutoReplacement(ctx, q, placements, status, snap)
+		suggested := autoReplacement(q)
+		Expect(suggested.Status).To(Equal(metav1.ConditionTrue))
+		Expect(suggested.Reason).To(Equal(reasonAutoReplaceSuggested))
+		Expect(suggested.Message).To(ContainSubstring("mode-mb"))
+		Expect(countEventsFor(recordedEventsFor(r), "ReplacementRecommended", "mode-mb")).To(Equal(1))
+	})
+
 	It("reports Idle on a healthy quorum and clears its streaks", func() {
 		q := clsQ("")
 		r, _ := newModeReconciler()
@@ -470,6 +670,9 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		// different node than its dead predecessor's, the shape a hostPath
 		// node loss has.
 		succNodeIP = "10.70.0.9"
+		// failGateTimeout is the fixture's shrunken gate cadence, so a
+		// failing health gate returns quickly.
+		failGateTimeout = 300 * time.Millisecond
 	)
 
 	plane := func(i int) string { return fmt.Sprintf("fdp%d", i) }
@@ -618,12 +821,113 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		return cond
 	}
 
+	// The destination proof of a same-plane replacement (#15): the failed
+	// member's pod is gone, so its presence no longer credits its plane, and
+	// the gate runs the image's own binary there — the etcd-version canary
+	// pod production creates on one pass and reads on a later one. envtest
+	// runs no kubelet: these helpers stand in for the plane's kubelet ONLY,
+	// moving the pod production created through its phases on the status
+	// subresource; every verdict is production's own read of the pod
+	// (canaryObservation), never a seeded cache or a readied member.
+	canaryKey := func() client.ObjectKey {
+		return client.ObjectKey{Namespace: planeNS(fixtureNamespace, failQuorum), Name: canaryPodName(fixtureImage)}
+	}
+	destinationCanary := func(i int) *corev1.Pod {
+		var pod corev1.Pod
+		Expect(remote["eqo-"+plane(i)].Get(ctx, canaryKey(), &pod)).To(Succeed(),
+			"the destination gate created its canary on plane %d", i)
+		return &pod
+	}
+	canaryAbsent := func(i int) bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(remote["eqo-"+plane(i)].Get(ctx, canaryKey(), &pod))
+	}
+	kubeletSetsCanary := func(i int, phase corev1.PodPhase, state corev1.ContainerState) {
+		pod := destinationCanary(i)
+		pod.Status = corev1.PodStatus{
+			Phase:             phase,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: canaryContainer, State: state}},
+		}
+		Expect(remote["eqo-"+plane(i)].Status().Update(ctx, pod)).To(Succeed())
+	}
+	kubeletRunsCanary := func(i int) {
+		kubeletSetsCanary(i, corev1.PodRunning, corev1.ContainerState{
+			Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}})
+	}
+	kubeletEndsCanary := func(i int, phase corev1.PodPhase, exit int32, message string) {
+		kubeletSetsCanary(i, phase, corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Message: message}})
+	}
+
+	// canaryRound gives the probe round the production canary budget: the
+	// canary's deadline is the gate cadence, and the fixture's 300ms is
+	// shorter than the API server's one-second creationTimestamp
+	// granularity, so it would expire any canary it reads. The budget is a
+	// deadline, never a wait — the canary read does not poll — and the
+	// returned restore puts the fixture's gate cadence back for the passes
+	// after the round.
+	canaryRound := func() (restore func()) {
+		r.updateGateTimeout = updateGateTimeout
+		return func() { r.updateGateTimeout = failGateTimeout }
+	}
+
+	var runPass func() (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error)
+
+	// probePass is the first pass past the debounce on a dead member of
+	// plane i: the destination canary is created and NOTHING else happens —
+	// no Member anywhere, no raft change, no started replacement announced.
+	probePass := func(i int) {
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		for j := 1; j <= 3; j++ {
+			Expect(memberNamesOnPlane(j)).To(HaveLen(1),
+				"plane %d: nothing is projected before the destination proves the image", j)
+			if j != i {
+				Expect(canaryAbsent(j)).To(BeTrue(), "only the destination plane is probed")
+			}
+		}
+		canary := destinationCanary(i)
+		Expect(canary.Labels).To(HaveKeyWithValue(canaryLabel, canaryEtcdVersion))
+		Expect(canary.Annotations).To(HaveKeyWithValue(canaryImageAnnotation, fixtureImage),
+			"the canary runs the image the successor would run")
+		Expect(canary.Status.ContainerStatuses).To(BeEmpty(), "the canary has not run yet")
+		Expect(probe.members).To(HaveLen(3), "raft is untouched before the proof")
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero(),
+			"no replacement is announced while only a probe exists")
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Reason).To(Equal(reasonAutoReplaceReplacing))
+		Expect(cond.Message).To(ContainSubstring("nothing is projected"))
+	}
+
+	// proveDestination drives the whole probe round on plane i: the probe
+	// pass, a running canary that has printed nothing (still no proof), and
+	// the canary's exit with the real binary's `etcd --version` output (the
+	// release capture versionOutput renders) — the pass that reads it
+	// dispatches the successor. The read canary is deleted.
+	proveDestination := func(i int) {
+		restore := canaryRound()
+		defer restore()
+		probePass(i)
+
+		kubeletRunsCanary(i)
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(memberNamesOnPlane(i)).To(ConsistOf(pred(i)), "a running canary is not proof")
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero())
+
+		kubeletEndsCanary(i, corev1.PodSucceeded, 0, versionOutput(fixtureVersion))
+		_, _, err = runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(canaryAbsent(i)).To(BeTrue(), "the read canary is deleted")
+	}
+
 	// runPass is Reconcile's tail from placement selection onward, over the
 	// injected probe and plane clients: the pass order production keeps
 	// (selection, resolution, membership, projection, observation, the
 	// health gate with the #21 floor and the #24 response, and the update
 	// engine only past the healthy gate).
-	runPass := func() (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
+	runPass = func() (*etcdclusterv1alpha1.EtcdClusterStatus, ctrl.Result, error) {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: failQuorum, Namespace: fixtureNamespace}, q)).To(Succeed())
 		if _, _, err := r.selectPlacement(ctx, q); err != nil {
 			return nil, ctrl.Result{}, err
@@ -684,10 +988,14 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		r = &EtcdClusterReconciler{
 			Client: k8sClient, Scheme: k8sClient.Scheme(), APIReader: k8sClient,
 			dataplane: cache, Recorder: events,
-			updateGateTimeout: 300 * time.Millisecond, updateGateInterval: 20 * time.Millisecond,
+			updateGateTimeout: failGateTimeout, updateGateInterval: 20 * time.Millisecond,
 			AutoReplaceHostPathDebounce: 150 * time.Millisecond,
 			AutoReplacePVCDebounce:      400 * time.Millisecond,
 			failures:                    &failureTracker{firstSeen: map[string]time.Time{}, now: func() time.Time { return clock.t }},
+			// The canary caches SetupWithManager always wires, empty: the
+			// destination gate's evidence is recorded only by a canary this
+			// spec actually drives through its pod.
+			measurements: newMeasurementCache(), flagChecks: newFlagCache(),
 		}
 		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
 			return probe, nil
@@ -736,10 +1044,11 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		probe = &failProbe{
 			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
 			statuses: map[string]*clientv3.StatusResponse{
-				clientEp(ip(2)): survivorStatus(2),
-				clientEp(ip(3)): survivorStatus(2),
-				// The successor answers once its pod is up (pass 3 onward).
-				clientEp(succNodeIP): survivorStatus(2),
+				clientEp(ip(2)): survivorStatus(2, 2),
+				clientEp(ip(3)): survivorStatus(3, 2),
+				// The successor answers once its pod is up (pass 3 onward),
+				// as the raft member the join minted (nextID 10 -> 11).
+				clientEp(succNodeIP): survivorStatus(11, 2),
 			},
 			names: map[string]string{peerURL(succNodeIP): succ(1)},
 			clientOf: func(peer string) string {
@@ -776,10 +1085,9 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		Expect(*survivor.RaftIndex).To(Equal(int64(777)))
 		Expect(*survivor.Revision).To(Equal(int64(4242)))
 
-		By("pass 2 — past the hostPath debounce the successor is created on the same plane")
+		By("pass 2 — past the hostPath debounce the destination is proven, then the successor is created on the same plane")
 		clock.t = clock.t.Add(r.hostPathDebounce())
-		_, _, err = runPass()
-		Expect(err).NotTo(HaveOccurred())
+		proveDestination(1)
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)), "the successor coexists with its dead predecessor")
 		var shell memberv1alpha1.Member
 		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
@@ -845,6 +1153,58 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		}
 	})
 
+	It("reports an Unknown quorum and holds the pass while the answers disagree on the leader", func() {
+		// Every voter answers and is positively identified, but two name
+		// different leaders: a split-brain signature (#15 CY). The pass
+		// reports ConditionQuorumLost=Unknown/QuorumUnknown with the
+		// disagreement preserved, holds before the update phase, and the
+		// response consumes the same evidence with its own pause reason —
+		// never a known loss, never permission to act. A consistent probe
+		// clears it and the pass proceeds.
+		newFailPlane(1, failMemberCR(pred(1), 1, true, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(1)): survivorStatus(1, 2),
+				clientEp(ip(2)): survivorStatus(2, 3), // names voter 3: the disagreement
+				clientEp(ip(3)): survivorStatus(3, 2),
+			},
+		}
+
+		_, res, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueSteady), "the pass holds at the floor")
+
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionUnknown))
+		Expect(ql.Reason).To(Equal(reasonQuorumUnknown))
+		Expect(ql.Message).To(ContainSubstring("disagree on the quorum's leadership"))
+		Expect(ql.Message).To(ContainSubstring("disagree on the current leader"),
+			"the identity evidence is preserved in the report")
+		Expect(countEventsFor(recordedEventsFor(r), reasonQuorumUnknown, "")).To(Equal(1),
+			"the incident is announced once")
+		ar := autoReplacement()
+		Expect(ar.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ar.Reason).To(Equal(reasonPausedQuorumUnknown),
+			"the response consumes the same evidence and pauses with its own reason")
+		for i := 1; i <= 3; i++ {
+			Expect(remote["eqo-"+plane(i)].(*planeClient).actions).To(BeEmpty(),
+				"plane %d is untouched behind an unattributable quorum", i)
+		}
+
+		By("a consistent probe clears the verdict and the pass proceeds")
+		probe.statuses[clientEp(ip(2))] = survivorStatus(2, 2)
+		_, res, err = runPass()
+		Expect(err).NotTo(HaveOccurred())
+		ql = metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ql.Reason).To(Equal("QuorumIntact"))
+	})
+
 	It("holds the response while a PVC-backed member rides out the re-advertise window", func() {
 		// The PVC shape: the member's plane and node are fine — its data
 		// claim is detached and the pod is rescheduling — so the response
@@ -857,8 +1217,8 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		probe = &failProbe{
 			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
 			statuses: map[string]*clientv3.StatusResponse{
-				clientEp(ip(2)): survivorStatus(2),
-				clientEp(ip(3)): survivorStatus(2),
+				clientEp(ip(2)): survivorStatus(2, 2),
+				clientEp(ip(3)): survivorStatus(3, 2),
 			},
 			names: map[string]string{peerURL(succNodeIP): succ(1)},
 			clientOf: func(peer string) string {
@@ -880,7 +1240,7 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 			"a PVC-backed member is owed the long debounce, not the hostPath one")
 
 		By("the member returns inside the window: the streak clears, no mutation happened")
-		probe.statuses[clientEp(ip(1))] = survivorStatus(2)
+		probe.statuses[clientEp(ip(1))] = survivorStatus(1, 2)
 		// Its pod came back too: the member operator reports it ready again.
 		var back memberv1alpha1.Member
 		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
@@ -911,7 +1271,7 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		probe = &failProbe{
 			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
 			statuses: map[string]*clientv3.StatusResponse{
-				clientEp(ip(3)): survivorStatus(0), // the last survivor sees no leader
+				clientEp(ip(3)): survivorStatus(3, 0), // the last survivor sees no leader
 			},
 			clientOf: func(peer string) string {
 				return clientEp(strings.TrimSuffix(strings.TrimPrefix(peer, "https://"), fmt.Sprintf(":%d", failPeerPort)))
@@ -947,5 +1307,373 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		}
 		Expect(survivor).NotTo(BeNil())
 		Expect(survivor.RaftTerm).NotTo(BeNil(), "the survivor's telemetry surfaces for the runbook")
+	})
+
+	It("treats one voter answering through two aliases as unattributable, never a majority (#15 RC, #15 CY)", func() {
+		// The authenticated MemberList failed, and the probe saw TWO
+		// answering endpoints — member pred(1)'s dead URL and member
+		// pred(3)'s live one — both returning the SAME voter: the stale
+		// NodePort aliasing the live one. Without the listing there is no
+		// roster to attribute either answer through (#15 CY): two answers
+		// are never a majority and never a known loss — the verdict is
+		// Unknown, the response pauses with its own reason, and no
+		// replacement is ever dispatched on the aliased evidence.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, false, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				// Both endpoints answer as voter 3, one cluster, one leader.
+				clientEp(ip(1)): survivorStatus(3, 3),
+				clientEp(ip(3)): survivorStatus(3, 3),
+			},
+			clientOf: func(peer string) string {
+				return clientEp(strings.TrimSuffix(strings.TrimPrefix(peer, "https://"), fmt.Sprintf(":%d", failPeerPort)))
+			},
+			nextID:  10,
+			listErr: errors.New("etcdserver: request timed out"),
+		}
+
+		clock.t = clock.t.Add(time.Hour) // any debounce is long past: only the floor can hold this
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionUnknown),
+			"one voter answering twice through a failed listing is neither a majority nor a known loss")
+		Expect(ql.Reason).To(Equal(reasonQuorumUnknown))
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumUnknown),
+			"a replacement is never dispatched on aliased evidence")
+		Expect(probe.members).To(HaveLen(3), "the raft was never touched")
+		for i := 1; i <= 3; i++ {
+			Expect(memberNamesOnPlane(i)).To(HaveLen(1), "no Member was created or deleted anywhere")
+		}
+	})
+
+	It("pauses on nonzero answers when the listing failed, and acts once the roster vouches for them (#15 CY)", func() {
+		// Two DISTINCT voters answer with a leader through a FAILED listing.
+		// Their member and cluster IDs are nonzero, but no roster vouches
+		// for them: a learner mid-promotion, a removed member still running
+		// and a stale alias answer exactly the same way. The verdict is
+		// Unknown — never a known loss, never permission to replace — the
+		// pass holds, and no Member is created anywhere. Once the listing
+		// answers again, the very same evidence is attributed through the
+		// verified roster and the response proceeds: the valid control.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3), succ(1))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(2)): survivorStatus(2, 2),
+				clientEp(ip(3)): survivorStatus(3, 2),
+				// The successor answers once its pod is up, as the raft
+				// member the join minted (nextID 10 -> 11).
+				clientEp(succNodeIP): survivorStatus(11, 2),
+			},
+			names: map[string]string{peerURL(succNodeIP): succ(1)},
+			clientOf: func(peer string) string {
+				return clientEp(strings.TrimSuffix(strings.TrimPrefix(peer, "https://"), fmt.Sprintf(":%d", failPeerPort)))
+			},
+			nextID:  10,
+			listErr: errors.New("etcdserver: request timed out"),
+		}
+
+		By("pass 1 — the failed listing leaves the answers unattributable: Unknown, no mutation")
+		_, res, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueSteady), "the pass holds at the floor")
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionUnknown),
+			"nonzero answers through a failed listing are never affirmative proof")
+		Expect(ql.Reason).To(Equal(reasonQuorumUnknown))
+		Expect(ql.Message).To(ContainSubstring("could not be listed"),
+			"the missing roster is named in the report")
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumUnknown),
+			"the response pauses: the debounce never even starts on evidence it cannot attribute")
+		Expect(cond.Message).To(ContainSubstring("no replacement runs on evidence it cannot attribute"))
+		Expect(probe.members).To(HaveLen(3), "the raft was never touched")
+		for i := 1; i <= 3; i++ {
+			Expect(remote["eqo-"+plane(i)].(*planeClient).created).To(BeZero(),
+				"plane %d creates no Member behind an unattributable quorum", i)
+			Expect(memberNamesOnPlane(i)).To(HaveLen(1), "no Member was created or deleted anywhere")
+		}
+
+		By("pass 2 — the listing recovers: the same evidence, now vouched by the roster, starts the debounce")
+		probe.listErr = nil
+		_, _, err = runPass()
+		Expect(err).NotTo(HaveOccurred())
+		ql = metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql.Status).To(Equal(metav1.ConditionFalse),
+			"the same answers attributed through the verified roster hold the quorum")
+		cond = autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonAutoReplaceDebouncing),
+			"the response proceeds past the floor on the attributed majority")
+
+		By("pass 3 — past the hostPath debounce the destination is proven, then the successor is created on the same plane")
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		proveDestination(1)
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)),
+			"the replacement is dispatched on the attributed majority")
+		var shell memberv1alpha1.Member
+		Expect(remote["eqo-"+plane(1)].Get(ctx, client.ObjectKey{
+			Namespace: planeNS(fixtureNamespace, failQuorum), Name: succ(1)}, &shell)).To(Succeed())
+		Expect(shell.UID).NotTo(BeEmpty(), "the dispatched successor carries its Member UID")
+	})
+
+	It("holds the replacement on a successful listing too few voters answer for (#15 CY)", func() {
+		// The listing succeeds — two voters serve the quorum, so the
+		// consensus it proves is real — but only ONE voter answers: pred(3)
+		// is silent as well as pred(1). A linearizable MemberList is
+		// consensus, not mutation evidence: a replacement is never
+		// dispatched on listing-only evidence, the quorum is not mislabeled
+		// lost, and nothing is mutated anywhere.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, false, false))
+		hubSecrets(pred(1), pred(2), pred(3), succ(1))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(2)): survivorStatus(2, 2), // the lone answering voter, member 2 leading
+			},
+		}
+
+		clock.t = clock.t.Add(time.Hour) // any debounce is long past: only the evidence can hold this
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionFalse), "a serving quorum is not mislabeled lost")
+		Expect(ql.Reason).To(Equal("QuorumIntact"))
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumEvidence),
+			"the listing alone is never mutation evidence")
+		Expect(cond.Message).To(ContainSubstring("answered distinctly"))
+		Expect(cond.Message).To(ContainSubstring("majority is 2"))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "no successor is dispatched")
+		Expect(probe.members).To(HaveLen(3), "no member is removed")
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", "")).To(BeZero())
+	})
+
+	It("dispatches exactly one successor when distinct voters answer with a common leader (#15 CY)", func() {
+		// The valid control: pred(1) fails, the two survivors answer
+		// DISTINCTLY and agree on member 2 as leader — a verified roster,
+		// a surviving majority, a credible common leader. Exactly one
+		// successor is dispatched, and join-first holds: no raft removal
+		// happens in the dispatch pass.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3), succ(1))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(2)): survivorStatus(2, 2),
+				clientEp(ip(3)): survivorStatus(3, 2),
+			},
+		}
+
+		By("pass 1 — the failure is observed and the streak starts")
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(autoReplacement().Reason).To(Equal(reasonAutoReplaceDebouncing))
+
+		By("pass 2 — past the debounce the destination is proven and the sufficient evidence dispatches one successor")
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		proveDestination(1)
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)), "exactly one successor is created")
+		Expect(probe.members).To(HaveLen(3), "join-first: the dispatch pass removes no voter")
+		Expect(countEventsFor(recordedEventsFor(r), "AutoReplacementStarted", pred(1))).To(Equal(1))
+	})
+
+	It("never dispatches a successor onto a destination whose canary fails (#15, #24)", func() {
+		// The same sufficient evidence as the valid control above, but the
+		// destination plane cannot run the image: its canary's binary exits
+		// non-zero (a wrong-architecture image on that plane). The refusal
+		// fails closed — no Member, no raft change, no started replacement —
+		// the failed canary is deleted so the retry starts fresh, and the
+		// retry is held behind a new probe exactly like the first.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3), succ(1))
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(2)): survivorStatus(2, 2),
+				clientEp(ip(3)): survivorStatus(3, 2),
+			},
+		}
+
+		By("pass 1 — the failure is observed and the streak starts")
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(autoReplacement().Reason).To(Equal(reasonAutoReplaceDebouncing))
+
+		By("pass 2 — past the debounce only the destination canary is created")
+		clock.t = clock.t.Add(r.hostPathDebounce())
+		restore := canaryRound()
+		defer restore()
+		probePass(1)
+
+		By("pass 3 — the canary's binary fails on the destination: the replacement is refused")
+		kubeletEndsCanary(1, corev1.PodFailed, 1, "exec /usr/local/bin/etcd: exec format error")
+		_, _, err = runPass()
+		Expect(err).NotTo(HaveOccurred())
+		for j := 1; j <= 3; j++ {
+			Expect(memberNamesOnPlane(j)).To(HaveLen(1), "plane %d: no successor is projected", j)
+		}
+		Expect(probe.members).To(HaveLen(3), "raft is untouched")
+		recorded := recordedEventsFor(r)
+		Expect(countEventsFor(recorded, "AutoReplacementStarted", "")).To(BeZero())
+		Expect(countEventsFor(recorded, "MemberRemoved", "")).To(BeZero())
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonAutoReplaceReplacement))
+		Expect(cond.Message).To(ContainSubstring("the destination Dataplane " + plane(1) + " cannot run " + fixtureImage))
+		Expect(cond.Message).To(ContainSubstring("no successor is projected onto it"))
+		Expect(canaryAbsent(1)).To(BeTrue(), "the failed canary is deleted so the retry starts fresh")
+
+		By("pass 4 — the retry is held behind a fresh probe, never dispatched on the refusal")
+		probePass(1)
+	})
+
+	It("holds the orphan-learner removal while the survivors report a learner as leader (#15 CY)", func() {
+		// The independent test's shape at the top level: every voter
+		// answers, the listing verifies the roster — and every answer
+		// names a LEARNER as leader. A learner serves reads but never
+		// votes, so no credible common leader exists: the orphan learner's
+		// removal is held (a contradiction is not a proven loss), no raft
+		// member is removed, and the pass requeues through the membership
+		// backoff instead of erroring out.
+		newFailPlane(1, failMemberCR(pred(1), 1, true, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3))
+		orphan := &etcdserverpb.Member{
+			ID: 9, IsLearner: true, PeerURLs: []string{peerURL("10.70.0.99")},
+		}
+		probe = &failProbe{
+			members: append([]*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)}, orphan),
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(1)): survivorStatus(1, 9), // every voter names the learner as leader
+				clientEp(ip(2)): survivorStatus(2, 9),
+				clientEp(ip(3)): survivorStatus(3, 9),
+			},
+		}
+
+		_, res, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0), "the held removal requeues through the backoff")
+		Expect(probe.members).To(HaveLen(4), "the learner no answer vouches for is never removed")
+		Expect(countEventsFor(recordedEventsFor(r), "MemberRemoved", "")).To(BeZero())
+		var live etcdclusterv1alpha1.EtcdCluster
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: failQuorum, Namespace: fixtureNamespace}, &live)).To(Succeed())
+		c := meta.FindStatusCondition(live.Status.Conditions, conditionScaling)
+		Expect(c).NotTo(BeNil())
+		Expect(c.Status).To(Equal(metav1.ConditionTrue))
+		Expect(c.Reason).To(Equal(reasonAwaitingHealthyQuorum))
+		Expect(c.Message).To(ContainSubstring("names the learner 9 as leader"),
+			"the contradiction is named, not folded into a generic refusal")
+	})
+
+	It("holds the replacement while one voter answers through two endpoints (#15 CY)", func() {
+		// pred(2) answers, and the stale URL a previous pass remembered —
+		// its NodePort moved mid-roll — answers too, as the SAME voter.
+		// One voter answering twice is one voter: the listing still proves
+		// consensus, the quorum is not mislabeled lost, but the evidence
+		// for a replacement is one voter short of the majority, so the
+		// dispatch holds and nothing is mutated.
+		newFailPlane(1, failMemberCR(pred(1), 1, false, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, false, false))
+		hubSecrets(pred(1), pred(2), pred(3), succ(1))
+		movedEp := clientEp("10.70.0.22") // pred(2)'s port moved; the old URL still routes
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(2)): survivorStatus(2, 2),
+				movedEp:         survivorStatus(2, 2), // the same voter behind its stale URL
+			},
+		}
+		// The previous pass remembered the moved URL as pred(2)'s endpoint,
+		// so this pass probes it alongside the live one.
+		q.Status.MemberStatuses = []etcdclusterv1alpha1.MemberStatus{
+			{Name: pred(2), DataPlane: plane(2), ClientEndpoint: movedEp},
+		}
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+		clock.t = clock.t.Add(time.Hour) // any debounce is long past: only the evidence can hold this
+		_, _, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionFalse),
+			"a duplicated voter is not a mislabeled loss either")
+		Expect(ql.Reason).To(Equal("QuorumIntact"))
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumEvidence),
+			"one voter behind two endpoints is one, never a majority")
+		Expect(cond.Message).To(ContainSubstring("answered distinctly"))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1)), "no successor is dispatched")
+		Expect(probe.members).To(HaveLen(3), "no member is removed")
+	})
+
+	It("holds the pass while the answers carry a cluster the listing does not name (#15 CY)", func() {
+		// The listing's response header names this quorum's cluster; every
+		// answer's header names another. The endpoints serve, but nothing
+		// attributes them to THIS quorum: Unknown — never intact, never a
+		// known loss — and no mutation anywhere.
+		newFailPlane(1, failMemberCR(pred(1), 1, true, false))
+		newFailPlane(2, failMemberCR(pred(2), 2, true, false))
+		newFailPlane(3, failMemberCR(pred(3), 3, true, false))
+		hubSecrets(pred(1), pred(2), pred(3))
+		foreign := func(id uint64) *clientv3.StatusResponse {
+			return &clientv3.StatusResponse{
+				Header:  &etcdserverpb.ResponseHeader{MemberId: id, ClusterId: fixtureClusterID + 13},
+				Version: fixtureVersion, Leader: 2, RaftTerm: 12, RaftIndex: 777,
+			}
+		}
+		probe = &failProbe{
+			members: []*etcdserverpb.Member{raftVoter(1, 1), raftVoter(2, 2), raftVoter(3, 3)},
+			statuses: map[string]*clientv3.StatusResponse{
+				clientEp(ip(1)): foreign(1),
+				clientEp(ip(2)): foreign(2),
+				clientEp(ip(3)): foreign(3),
+			},
+		}
+
+		_, res, err := runPass()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueSteady), "the pass holds at the floor")
+
+		ql := metaFind(liveQuorum(), etcdclusterv1alpha1.ConditionQuorumLost)
+		Expect(ql).NotTo(BeNil())
+		Expect(ql.Status).To(Equal(metav1.ConditionUnknown))
+		Expect(ql.Reason).To(Equal(reasonQuorumUnknown))
+		Expect(ql.Message).To(ContainSubstring("not this quorum's"),
+			"the foreign cluster is named against the roster's own header")
+		cond := autoReplacement()
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonPausedQuorumUnknown))
+		Expect(probe.members).To(HaveLen(3), "the raft was never touched")
+		for i := 1; i <= 3; i++ {
+			Expect(memberNamesOnPlane(i)).To(HaveLen(1), "no Member was created or deleted anywhere")
+		}
 	})
 })

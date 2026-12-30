@@ -29,6 +29,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -107,6 +108,15 @@ type memberPlacement struct {
 	// spent record (see replacedPredecessor) sets neither.
 	Replaced string
 
+	// StepUnresolved marks a settled member that is the unresolved
+	// successor of an in-place step (#15 RC): it carries the replaced-from
+	// record of a step and does not run the applied state, so a step is in
+	// flight whatever the spec currently declares — a spec reverted to the
+	// applied state mid-step must not strand its successor behind the
+	// readiness gates. Derived from the live Member, so a placement whose
+	// plane could not be read never reports it.
+	StepUnresolved bool
+
 	// Unreachable marks a memberPlacement whose data plane could not be
 	// resolved this pass (Defect A, #21/#24 groundwork): the placement is
 	// synthesized from the quorum's recorded history so the pass does not
@@ -124,6 +134,29 @@ type memberPlacement struct {
 	Bootstrapped bool
 	State        string
 	PVCBacked    bool
+
+	// VerifiedArchitectures is the member's own architecture pin, read back
+	// from its live spec (#15): immutable for the member's life, so a
+	// replacement successor that relies on its predecessor's presence as its
+	// destination evidence carries the pin forward — the durable record of
+	// what that evidence proved. Empty for a member born without one (a
+	// founder, a legacy member).
+	VerifiedArchitectures []string
+
+	// RunningImage is the image the member's pod currently runs (its status
+	// report), and EffectiveConfig the configuration its render carries
+	// (its spec) (#15): the destination credit and the predecessor's pin
+	// record certify only the exact workload a serving member runs — never
+	// another image's or configuration's.
+	RunningImage    string
+	EffectiveConfig *memberv1alpha1.MemberEffectiveConfig
+
+	// Serving reports that the member's pod is observed running NOW (#15):
+	// the member operator reports PodRunning=True under a pod UID. A
+	// status.image alone is no such observation — it outlives the pod that
+	// reported it — so only a serving member's presence credits its plane
+	// as a legacy destination (verifyDestination).
+	Serving bool
 }
 
 // adopted reports whether the member's address has been adopted.
@@ -340,6 +373,18 @@ func planeInTarget(q *etcdclusterv1alpha1.EtcdCluster, plane string) bool {
 	return false
 }
 
+// placementOfMember finds a member's entry among the pass's placements
+// (#15 RC): the membership admission guard needs the placement of a
+// learner about to be promoted. nil when no placement carries the member.
+func placementOfMember(placements []memberPlacement, member string) *memberPlacement {
+	for i := range placements {
+		if placements[i].Member == member {
+			return &placements[i]
+		}
+	}
+	return nil
+}
+
 // memberReady reads the PodRunning condition (booleans are forbidden in
 // the API; the condition carries the ready state — ADR-0020). An absent
 // condition counts as unknown.
@@ -480,6 +525,25 @@ func newDataplaneCache(awsRegion, awsSTSRoleARN string) *dataplaneCache {
 	}
 }
 
+// identityOf returns the cache key identifying the plane's CURRENT client
+// (#15): the kubeconfig Secret's UID/resourceVersion, or the STS
+// role/cluster/endpoint — the durable data-plane identity behind the
+// Dataplane display name. Empty when the plane has no cached client yet
+// (callers resolve the client first) or the cache is nil (a direct test
+// reconciler): the empty identity matches only evidence recorded under an
+// empty identity, never a resolved plane's.
+func (c *dataplaneCache) identityOf(plane string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached, ok := c.clients[plane]; ok {
+		return cached.rv
+	}
+	return ""
+}
+
 // remoteScheme is the API surface control needs on data planes: core
 // (nodes, secrets, namespaces, pods), apps (the member-operator
 // deployment probe, #59), discovery (the member-operator webhook's
@@ -493,6 +557,9 @@ func remoteScheme() *runtime.Scheme {
 		panic(err)
 	}
 	if err := discoveryv1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := schedulingv1.AddToScheme(s); err != nil {
 		panic(err)
 	}
 	if err := memberv1alpha1.AddToScheme(s); err != nil {
@@ -773,8 +840,19 @@ func placementOf(entry etcdclusterv1alpha1.PlacementMember, m *memberv1alpha1.Me
 		ObservedNodeName: m.Status.NodeName, ObservedNodeIP: m.Status.NodeIP, ObservedPodIP: m.Status.PodIP,
 		ClientNodePort: m.Status.ClientNodePort, PeerNodePort: m.Status.PeerNodePort,
 		Exists: true, Bootstrapped: len(m.Spec.InitialCluster) > 0, State: m.Spec.InitialClusterState,
-		PVCBacked: len(m.Spec.VolumeClaimTemplates) > 0,
+		PVCBacked:             len(m.Spec.VolumeClaimTemplates) > 0,
+		VerifiedArchitectures: m.Spec.VerifiedArchitectures,
+		RunningImage:          m.Status.Image,
+		EffectiveConfig:       m.Spec.EffectiveConfig,
+		Serving:               memberServing(m),
 	}
+}
+
+// memberServing reports whether the member operator observes the Member's
+// pod running now (#15): PodRunning=True and a reported pod UID.
+func memberServing(m *memberv1alpha1.Member) bool {
+	c := meta.FindStatusCondition(m.Status.Conditions, "PodRunning")
+	return c != nil && c.Status == metav1.ConditionTrue && m.Status.PodUID != ""
 }
 
 // resolvePlacements builds the client for every plane the quorum's
@@ -857,6 +935,7 @@ func (r *EtcdClusterReconciler) resolvePlacements(ctx context.Context, q *etcdcl
 			p.Retiring = !targetMembers[ps.entry.Member]
 			if !p.Retiring {
 				p.Replaced = r.replacedPredecessor(ctx, q, ps.entry.Name, ps.current)
+				p.StepUnresolved = stepSuccessorUnresolved(q, ps.current)
 			}
 			placements = append(placements, p)
 			continue
@@ -1003,17 +1082,32 @@ func (r *EtcdClusterReconciler) resolvePlaneStates(ctx context.Context, q *etcdc
 // (memberAtTarget): a roll's own successor always is, so a settled member
 // that is not at target finished an EARLIER roll, and the -a/-b alternation
 // makes the name it points at exist again as this roll's in-flight
-// successor (observed live: update act A6). The predecessor is read
-// where it runs — the member's own plane for a same-plane replacement,
-// its remembered plane for a single-voter quorum's cross-plane one. A
-// predecessor that cannot be read fails closed to "in flight": the
-// classifier must never act on a replacement it cannot see the end of.
+// successor (observed live: update act A6). The one exception is the
+// retargeted replacement's pinned flip (#15 RC): a successor settled under
+// a superseded target while its predecessor still stands retires that
+// predecessor first — the record stays live while the predecessor is
+// placed nowhere and carries no record of its own, the shape no spent
+// record has. The predecessor is read where it runs — the member's own
+// plane for a same-plane replacement, its remembered plane for a
+// single-voter quorum's cross-plane one. A predecessor that cannot be
+// read fails closed to "in flight": the classifier must never act on a
+// replacement it cannot see the end of.
 func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	plane string, m *memberv1alpha1.Member) string {
 
 	pred := m.Annotations[successorOfAnnotation]
-	if pred == "" || !memberAtTarget(m, q.Spec.Image) {
+	if pred == "" {
 		return ""
+	}
+	targetConfig, err := effectiveTargetOf(q)
+	if err != nil {
+		return pred // an unresolvable target cannot prove the record spent: fail closed
+	}
+	if !memberAtTarget(m, q.Spec.Image, targetConfig) {
+		if !r.retirementOwed(ctx, q, plane, pred) {
+			return ""
+		}
+		return pred
 	}
 	if pp := planeOfMember(q, pred); pp != "" {
 		plane = pp
@@ -1035,9 +1129,39 @@ func (r *EtcdClusterReconciler) replacedPredecessor(ctx context.Context, q *etcd
 	return pred
 }
 
+// retirementOwed reports whether the predecessor a successor-of record
+// names still owes its retirement under a retargeted replacement's pinned
+// flip (#15 RC): the predecessor's Member exists, is placed nowhere (not
+// in current) and carries no successor-of record of its own. The act-A6
+// spent record names a member that exists as THIS roll's in-flight
+// successor — which carries its own record — and stays spent; an
+// unreadable or absent predecessor owes nothing.
+func (r *EtcdClusterReconciler) retirementOwed(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	plane, pred string) bool {
+
+	if containsString(currentMemberNames(q), pred) {
+		return false // still placed: this is not a post-flip shape
+	}
+	if pp := planeOfMember(q, pred); pp != "" {
+		plane = pp
+	}
+	remote, err := r.dataplaneClient(ctx, plane)
+	if err != nil {
+		return false // unreadable: the legacy spent verdict stands
+	}
+	existing, err := currentMember(ctx, remote, r.fleetNamespace(ctx, q), pred)
+	if err != nil || existing == nil {
+		return false
+	}
+	_, owes := existing.Annotations[successorOfAnnotation]
+	return !owes
+}
+
 // expectedMemberCount is the quorum size the health gate expects in the
-// raft member list: the effective desired members (spec.members, or the
-// single founding member of a pending restore, #6), plus one per in-flight
+// raft member list: the effective desired members (spec.members, the
+// single founding member of a restore whose founder has not earned the
+// applied state yet, #6, or a tuned quorum's founding set until it earns
+// that state, #15), plus one per in-flight
 // successor — a same-plane replacement deliberately holds the successor
 // and its predecessor together until the roll retires the predecessor
 // (#42, ND8), and that overlap is the mechanic working, not a membership

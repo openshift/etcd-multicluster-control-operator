@@ -270,6 +270,27 @@ type EtcdClusterSpec struct {
 	//
 	// +optional
 	Restore RestoreSpec `json:"restore,omitzero"`
+
+	// tuning is the quorum's workload tuning (#15): the user's typed
+	// policy for backend quota, Raft snapshots, Raft timing, container
+	// resources, pod priority, log level, TLS policy, storage floor and
+	// maintenance mode, resolved by the control operator into the Member
+	// contract's effective workload configuration. Every omitted field
+	// resolves to the production baseline of a fresh quorum; a quorum that
+	// predates this field keeps its legacy render until tuning explicitly
+	// adopts the new settings (status.tuning.adoption). Changes to every
+	// field except raftTiming roll out through member replacement, exactly
+	// like image changes; raftTiming is creation-time and immutable.
+	//
+	// + ---
+	//
+	// It is a small typed policy, never an etcd argument bag: no unsafe
+	// fsync, WAL settings, corruption checks, curve preferences or
+	// free-form flags, environment or feature gates exist anywhere in the
+	// schema, and nothing outside it can reach the operand.
+	//
+	// +optional
+	Tuning TuningSpec `json:"tuning,omitzero"`
 }
 
 // EndpointSpec declares the single stable client endpoint (VIP) that
@@ -610,6 +631,25 @@ type EtcdClusterStatus struct {
 	// +optional
 	MeasuredImage MeasuredImage `json:"measuredImage,omitzero"`
 
+	// bootstrapTarget is the pinned image and canonical effective
+	// configuration a bootstrapping quorum's founders converge on (#15 RC):
+	// persisted once, ahead of the first partial projection, and reused for
+	// every founder this quorum materializes until the bootstrap is earned —
+	// so a spec edit between the first founder and the last, a controller
+	// restart, or a delayed plane cannot leave the founding set running
+	// divergent images or configurations no roll could ever recover (the
+	// bootstrap records only what all voters agree on). Once the applied
+	// state is earned from the serving voters the pin is cleared and the
+	// ordinary roll converges the declaration. For a quorum that already
+	// carries projected founders the pin is derived from what they run:
+	// founders that agree pin their agreed target; founders that diverge are
+	// reported for human remediation and no new founder is projected. When
+	// omitted, either the quorum is bootstrapped or no founder has been
+	// projected yet.
+	//
+	// +optional
+	BootstrapTarget BootstrapTarget `json:"bootstrapTarget,omitzero"`
+
 	// clientSecretName is the name of the Secret holding the consumer
 	// client certificate (ca.crt, tls.crt, tls.key) on this cluster. It
 	// must not be empty and must be at most 253 characters.
@@ -709,6 +749,28 @@ type EtcdClusterStatus struct {
 	//
 	// +optional
 	Backup BackupStatus `json:"backup,omitzero"`
+
+	// maintenance reports the quorum's hub-coordinated defrag maintenance
+	// state (#15): the durable record of the periodic threshold check and
+	// the serialized, leader-last defrag cycle it drives — when the check
+	// last ran, which voters the current cycle still owes, the in-flight
+	// action intent persisted before every dispatch, and the cool-down an
+	// uncertain outcome holds. It is control-plane state only: no part of
+	// it reaches a member's effective configuration, and the MaintenanceDefrag
+	// condition reports the verdicts. When omitted, no maintenance state
+	// has been recorded (the effective mode is Disabled, or the quorum has
+	// not yet run a check).
+	//
+	// +optional
+	Maintenance MaintenanceStatus `json:"maintenance,omitzero"`
+
+	// tuning reports the quorum's tuning state (#15): the durable adoption
+	// discriminator established at first projection, and the resolved
+	// effective configuration its members ran as of the last completed
+	// roll. When omitted, no tuning state has been recorded yet.
+	//
+	// +optional
+	Tuning TuningStatus `json:"tuning,omitzero"`
 }
 
 // BackupStatus reports a quorum's latest completed snapshot (#6,
@@ -784,6 +846,42 @@ type MeasuredImage struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=32
 	EtcdVersion string `json:"etcdVersion,omitempty"`
+}
+
+// BootstrapTarget is the pinned founding target of a bootstrapping quorum
+// (#15 RC): the image and canonical effective configuration every founder
+// this quorum materializes carries, established once ahead of the first
+// partial projection and reused until the bootstrap is earned from the
+// serving voters. At least one of the two fields is set whenever the target
+// is.
+//
+// +kubebuilder:validation:MinProperties=1
+type BootstrapTarget struct {
+	// image is the image reference every founder of the bootstrapping
+	// quorum carries — spec.image at the moment the pin was established,
+	// or the image the already-materialized founders agree on. It must not
+	// be empty and must be at most 512 characters.
+	//
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Image string `json:"image,omitempty"`
+
+	// config is the canonical effective workload configuration every
+	// founder carries, in the same applied form status.tuning.appliedConfig
+	// reports. When omitted, the founders carry no effective configuration —
+	// a legacy bootstrap whose members keep the legacy render, which the
+	// ordinary roll adopts once the bootstrap is earned.
+	//
+	// +optional
+	Config AppliedTuningConfig `json:"config,omitzero"`
+}
+
+// Pinned reports whether a bootstrap target is recorded: the image is the
+// pin's marker — the control operator always writes it first, ahead of the
+// first partial projection.
+func (b BootstrapTarget) Pinned() bool {
+	return b.Image != ""
 }
 
 // MemberStatus is the observed state of one quorum member.

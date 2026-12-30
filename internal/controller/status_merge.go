@@ -69,8 +69,11 @@ func (b *statusBases) forget(q *etcdclusterv1alpha1.EtcdCluster) {
 // with: every field the pass changed since base takes the pass's value
 // (want), every field it left alone takes the server's (live). Conditions
 // merge per type the same way, so a pass writing PKIReady never carries a
-// stale Updating with it. With no base (a write outside a tracked pass)
-// the pass's whole status wins, as before.
+// stale Updating with it. The maintenance state merges through its own
+// single-owner rule (mergeMaintenance) instead: a stale write must never
+// reset a concurrent defrag action or a newer cool-down and pending queue.
+// With no base (a write outside a tracked pass) the pass's whole status
+// wins, as before.
 func mergeStatus(base, want, live *etcdclusterv1alpha1.EtcdClusterStatus) etcdclusterv1alpha1.EtcdClusterStatus {
 	if base == nil {
 		return *want.DeepCopy()
@@ -79,15 +82,38 @@ func mergeStatus(base, want, live *etcdclusterv1alpha1.EtcdClusterStatus) etcdcl
 	out := *live.DeepCopy()
 	bv, wv, ov := reflect.ValueOf(base).Elem(), reflect.ValueOf(mine).Elem(), reflect.ValueOf(&out).Elem()
 	for i := 0; i < wv.NumField(); i++ {
-		if wv.Type().Field(i).Name == "Conditions" {
+		name := wv.Type().Field(i).Name
+		if name == "Conditions" || name == "Maintenance" {
 			continue
 		}
 		if !equality.Semantic.DeepEqual(bv.Field(i).Interface(), wv.Field(i).Interface()) {
 			ov.Field(i).Set(wv.Field(i))
 		}
 	}
+	out.Maintenance = mergeMaintenance(base.Maintenance, mine.Maintenance, live.Maintenance)
 	out.Conditions = mergeConditions(base.Conditions, mine.Conditions, live.Conditions)
 	return out
+}
+
+// mergeMaintenance keeps a single owner on the quorum's maintenance state
+// (#15 RC): the defrag action, the pending queue and the cool-down are one
+// state machine, and a conflicted retry may advance it only when the live
+// state is still the state this pass read (base). A pass that changed
+// nothing takes the server's; a pass whose base matches the live state
+// lands its transition; anything else — another owner claimed an action,
+// resolved one, or started a cool-down after this pass read the object —
+// keeps the live state: theirs stands, never a blind reapply of a stale
+// write. The next pass re-derives whatever observation was dropped: the
+// claim itself is the only writer of an action, and it verifies emptiness
+// on the live object first.
+func mergeMaintenance(base, want, live etcdclusterv1alpha1.MaintenanceStatus) etcdclusterv1alpha1.MaintenanceStatus {
+	if equality.Semantic.DeepEqual(base, want) {
+		return live // this pass did not touch the maintenance state
+	}
+	if equality.Semantic.DeepEqual(base, live) {
+		return want // no concurrent owner transitioned it since this pass read
+	}
+	return live // a concurrent owner's transition stands, never a stale reapply
 }
 
 // mergeConditions merges condition lists per type: a type whose condition

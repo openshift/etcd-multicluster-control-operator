@@ -64,7 +64,7 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 	restored := func(q *etcdclusterv1alpha1.EtcdCluster) {
 		q.Status.Conditions = append(q.Status.Conditions, metav1.Condition{
 			Type: etcdclusterv1alpha1.ConditionSnapshotRestored, Status: metav1.ConditionTrue,
-			Reason: "Restored", ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
+			Reason: reasonRestored, ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
 		})
 	}
 
@@ -87,18 +87,27 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 			Expect(note).To(ContainSubstring("founding"))
 		})
 
-		It("grows to spec.members one plane per pass once the restore is done", func() {
+		It("grows to spec.members one plane per pass once the restore is done and the founder earned the applied state", func() {
 			q := restoreQuorum(restoreQuorumName)
 			restored(q)
 			Expect(restorePending(q)).To(BeFalse())
-			Expect(effectiveDesiredMembers(q)).To(Equal(int32(3)))
-
-			By("the first pass after the restore admits one more plane")
 			q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{
 				{Name: fixtureDP1, Member: restoreQuorumName + "-" + fixtureDP1 + "-a"},
 			}
 			q.Status.Placement.Target = q.Status.Placement.Current
-			target, _, err := selectTarget(q, threeReadyPlanes, nil)
+
+			By("restored but not yet earned: the founder stays alone, nothing is admitted")
+			Expect(effectiveDesiredMembers(q)).To(Equal(int32(1)),
+				"a restored founder earns the applied state before any joiner is admitted (#15)")
+			target, note, err := selectTarget(q, threeReadyPlanes, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(target).To(Equal(q.Status.Placement.Current), "no plane is admitted for an unearned founder")
+			Expect(note).To(BeEmpty())
+
+			By("the founder earned the applied state: the first pass after it admits one more plane")
+			q.Status.AppliedImage = fixtureImage
+			Expect(effectiveDesiredMembers(q)).To(Equal(int32(3)))
+			target, _, err = selectTarget(q, threeReadyPlanes, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(target).To(HaveLen(2), "growth admits exactly one plane per pass")
 
@@ -108,6 +117,19 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 			target, _, err = selectTarget(q, threeReadyPlanes, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(target).To(HaveLen(3))
+		})
+
+		It("never holds an ordinary bootstrap at one member", func() {
+			// Only a quorum created from a snapshot converges on its founder
+			// alone: an ordinary fresh quorum founds its whole set at once and
+			// earns its applied state on the founders' first healthy pass.
+			q := restoreQuorum(restoreQuorumName)
+			q.Spec.Restore = etcdclusterv1alpha1.RestoreSpec{}
+			Expect(q.Status.AppliedImage).To(BeEmpty(), "premise: a fresh, unearned quorum")
+			Expect(effectiveDesiredMembers(q)).To(Equal(int32(3)))
+			target, _, err := selectTarget(q, threeReadyPlanes, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(target).To(HaveLen(3), "the founding set is selected at once")
 		})
 
 		It("counts the restoring quorum's majority and protection against one member", func() {
@@ -137,7 +159,7 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 				Name: placement.Member, DataPlane: fixtureDP1,
 				ClientEndpoint: "https://10.90.0.1:2379", Health: boolToHealth(false),
 			}}
-			snap := &healthSnapshot{Answering: 1, HasLeader: true, Errors: map[string]string{
+			snap := &healthSnapshot{Answering: 1, AnsweringVoters: 1, HasLeader: true, LeaderID: 1, Errors: map[string]string{
 				"https://10.90.0.1:2379": testHealthUnreachable,
 			}}
 
@@ -315,7 +337,7 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 			cond := meta.FindStatusCondition(live.Status.Conditions, etcdclusterv1alpha1.ConditionSnapshotRestored)
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("Restored"))
+			Expect(cond.Reason).To(Equal(reasonRestored))
 			Expect(cond.Message).To(ContainSubstring(q.Spec.Restore.URL))
 			Expect(cond.Message).NotTo(ContainSubstring("X-Amz-Signature"))
 			Expect(cond.Message).NotTo(ContainSubstring("leak"))
@@ -326,7 +348,11 @@ var _ = Describe("creation-time snapshot restore (#6)", func() {
 				Expect(e).NotTo(ContainSubstring("X-Amz-Signature"), "no event carries a SigV4 query string")
 			}
 			Expect(restorePending(live)).To(BeFalse())
-			Expect(effectiveDesiredMembers(live)).To(Equal(int32(3)), "the next pass grows the quorum")
+			Expect(live.Status.AppliedImage).To(BeEmpty(), "completion records no applied state: the founder earns it")
+			Expect(effectiveDesiredMembers(live)).To(Equal(int32(1)),
+				"the next pass earns the founder's applied state before the quorum grows")
+			live.Status.AppliedImage = fixtureImage
+			Expect(effectiveDesiredMembers(live)).To(Equal(int32(3)), "the pass after the earning grows the quorum")
 		})
 
 		It("reports the restore pending while it runs", func() {

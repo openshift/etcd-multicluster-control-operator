@@ -41,8 +41,10 @@ import (
 // fakeClusterID is the raft cluster ID the membership fakes report: the
 // drift restart's committed identity must be nonzero (#68), so the fakes
 // answer the linearizable MemberList with this one, and the specs that
-// need a mismatch build their own responses.
-const fakeClusterID = uint64(0xE7CD)
+// need a mismatch build their own responses. It is the fixture's cluster
+// (#15): every per-endpoint Status answer is bound to the listing header's
+// identity, so the roster and the fixture answers must name one cluster.
+const fakeClusterID = fixtureClusterID
 
 // fakeCluster is the membership API of a live quorum: it answers MemberList
 // from a fixed member set and records every change, calling hook first so a
@@ -61,6 +63,9 @@ func (f *fakeCluster) MemberList(context.Context, ...clientv3.OpOption) (*client
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
+	// A real etcd names the cluster in the listing's response header (#15
+	// CY): the identity every per-endpoint answer is then bound to. Fakes
+	// answer with the fixture's cluster the same way.
 	return &clientv3.MemberListResponse{
 		Header:  &etcdserverpb.ResponseHeader{ClusterId: fakeClusterID},
 		Members: f.members,
@@ -112,7 +117,14 @@ func (f *fakeCluster) MemberUpdate(_ context.Context, id uint64, urls []string) 
 	return &clientv3.MemberUpdateResponse{}, nil
 }
 
-func (f *fakeCluster) MemberPromote(context.Context, uint64) (*clientv3.MemberPromoteResponse, error) {
+func (f *fakeCluster) MemberPromote(_ context.Context, id uint64) (*clientv3.MemberPromoteResponse, error) {
+	// The promotion lands: etcd flips the learner to a voter, so the fake
+	// must too — the grow loop polls until it sees the flip.
+	for _, m := range f.members {
+		if m.ID == id {
+			m.IsLearner = false
+		}
+	}
 	return &clientv3.MemberPromoteResponse{}, nil
 }
 
@@ -253,6 +265,10 @@ var _ = Describe("address adoption and re-advertise (ADR-0036)", func() {
 			for _, n := range []string{plane(1), plane(2), plane(3)} {
 				newPlane(n)
 			}
+			// The founder pin persists status ahead of the first partial
+			// projection (#15 RC): the founding tests' quorum must exist
+			// on the server the way every reconciled quorum does.
+			persist()
 		})
 
 		It("projects shells first and adopts nothing while any pod is unscheduled", func() {

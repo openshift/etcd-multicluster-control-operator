@@ -44,11 +44,15 @@ import (
 // downloads the snapshot and restores it into its data directory before
 // etcd starts (the member operator's half of the contract). Once the
 // founding member reports healthy with a leader, the restore is done: the
-// Secret is deleted, SnapshotRestored flips True, and the quorum grows to
-// spec.members through the ordinary learner joins of the membership
-// engine. The restore never spans more than the founding member, so a
-// restore quorum is a 1-member quorum until it is healthy — never
-// auto-replaced, never shrunk, never updated underneath.
+// Secret is deleted and SnapshotRestored flips True. The founder then earns
+// the quorum's applied state on its next healthy pass exactly as any
+// bootstrap's founders do (reconcileFreshBootstrap), and only then does the
+// quorum grow to spec.members through the ordinary learner joins of the
+// membership engine — whose destination gate admits joiners onto an applied
+// quorum only (#15). The restore never spans more than the founding member,
+// so a restore quorum is a 1-member quorum until its founder is healthy and
+// its applied state earned — never auto-replaced, never shrunk, never
+// updated underneath.
 
 const (
 	// restoreSecretName is the name of the restore Secret projected into
@@ -63,6 +67,10 @@ const (
 	// multi-gigabyte snapshot at first start, short enough that the URL is
 	// single-purpose.
 	restorePresignExpiry = 30 * time.Minute
+
+	// reasonRestored is the SnapshotRestored=True reason: the founding
+	// member restored the snapshot and answered healthy with a leader.
+	reasonRestored = "Restored"
 )
 
 // restorePending reports whether the quorum still owes its creation-time
@@ -77,18 +85,70 @@ func restorePending(q *etcdclusterv1alpha1.EtcdCluster) bool {
 	return c == nil || c.Status != metav1.ConditionTrue
 }
 
-// effectiveDesiredMembers is the quorum size the placement, membership and
-// failure-response paths converge a restoring quorum on: ONE member while
-// the restore is pending (the founding member must come up restored and
-// healthy before any peer joins its freshly-seeded cluster), spec.members
-// afterwards. Every spec.members reader that drives convergence goes
-// through here; readers that only report or gate on the user's declaration
-// keep reading spec.members.
-func effectiveDesiredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
-	if restorePending(q) {
+// restoreFounderOnly reports whether a quorum created from a snapshot still
+// converges on its founding member alone (#6, #15): while the restore is
+// pending, and after it until the founder has earned the quorum's applied
+// state (status.appliedImage). A restored founder is a fresh bootstrap of
+// one: the joiner path — destination gate, shell projection, learner
+// admission — acts only on an applied quorum, and the applied state is
+// earned by the update phase's fresh-bootstrap path, which a pass reaches
+// only after the membership phase. Growing before the founder earned it
+// would hand the membership phase a joiner it must refuse on every pass,
+// ahead of the one phase that could earn the state, so the quorum would
+// never grow. Durable evidence only: the restore condition and the applied
+// image, never an observation that could flip. The earned-bootstrap rule
+// of effectiveDesiredMembers (growthAwaitsEarnedBootstrap) now converges
+// every unearned tuned quorum — a restored one always is — on its
+// published founding set; this rule stays because it pins a restore at ONE
+// member whatever target it published, and while the restore is pending.
+func restoreFounderOnly(q *etcdclusterv1alpha1.EtcdCluster) bool {
+	return restorePending(q) || (q.Spec.Restore.URL != "" && q.Status.AppliedImage == "")
+}
+
+// declaredMembers is the size the quorum is declared to grow to before
+// the earned-bootstrap rule applies: ONE member while a restoring quorum
+// converges on its founder (restoreFounderOnly), spec.members otherwise.
+// The membership phase's earned-bootstrap hold reports against it.
+func declaredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
+	if restoreFounderOnly(q) {
 		return 1
 	}
 	return q.Spec.Members
+}
+
+// effectiveDesiredMembers is the quorum size the placement, membership,
+// health and failure-response paths converge on — one rule for all of
+// them:
+//
+//   - a restoring quorum converges on ONE member while the restore is
+//     pending (the founding member must come up restored and healthy
+//     before any peer joins its freshly-seeded cluster) and until the
+//     restored founder has earned the quorum's applied state
+//     (restoreFounderOnly);
+//   - a tuned quorum whose growth awaits its earned bootstrap
+//     (growthAwaitsEarnedBootstrap, #15) converges on the founding set it
+//     already selected — status.placement.target, which the selector
+//     publishes whole before any founder is projected and never grows
+//     while the bootstrap is unearned — when that is smaller than the
+//     declaration. A quorum raised past its founding set before earning
+//     its applied state is a quorum of its founders until it earns it: the
+//     health floor expects them, a settled placement is theirs, and a lone
+//     founder is protected from the failure response. A fresh quorum with
+//     no target yet, and every founding set at the declared size, keep
+//     spec.members, so founding is never held (OD-5);
+//   - spec.members otherwise.
+//
+// Every spec.members reader that drives convergence goes through here;
+// readers that only report or gate on the user's declaration keep reading
+// spec.members. Durable evidence only: the restore condition, the applied
+// image, the tuning adoption and the published target, never an
+// observation that could flip.
+func effectiveDesiredMembers(q *etcdclusterv1alpha1.EtcdCluster) int32 {
+	want := declaredMembers(q)
+	if founded := int32(len(q.Status.Placement.Target)); growthAwaitsEarnedBootstrap(q) && founded > 0 && founded < want {
+		return founded
+	}
+	return want
 }
 
 // restoreURL resolves the HTTPS download URL of the quorum's restore
@@ -163,10 +223,11 @@ func (r *EtcdClusterReconciler) projectRestore(ctx context.Context, q *etcdclust
 
 // finishSnapshotRestore completes a pending restore on the pass whose
 // health gate the restored founding member cleared, and reports whether
-// the quorum should requeue immediately to grow to spec.members (the
-// growth itself is the ordinary placement and learner flows' — one plane
-// admitted per pass). A quorum without a pending restore passes straight
-// through.
+// the quorum should requeue immediately toward spec.members: the next pass
+// earns the founder's applied state (restoreFounderOnly keeps the quorum at
+// its founder until then), and the growth itself is the ordinary placement
+// and learner flows' — one plane admitted per pass. A quorum without a
+// pending restore passes straight through.
 func (r *EtcdClusterReconciler) finishSnapshotRestore(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (bool, error) {
 
@@ -197,8 +258,9 @@ func (r *EtcdClusterReconciler) reportRestoreInProgress(ctx context.Context, q *
 // directory, etcd is serving with a leader, so the short-lived restore
 // Secret is deleted from the data plane (its absence makes the member
 // pod's optional mount skip the restore on every later restart) and
-// SnapshotRestored flips True. The quorum grows to spec.members on the
-// passes that follow, through the ordinary placement and learner flows.
+// SnapshotRestored flips True. On the passes that follow, the founder earns
+// the quorum's applied state and the quorum then grows to spec.members,
+// through the ordinary placement and learner flows.
 func (r *EtcdClusterReconciler) completeSnapshotRestore(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) error {
 
@@ -228,7 +290,7 @@ func (r *EtcdClusterReconciler) completeSnapshotRestore(ctx context.Context,
 	msg := fmt.Sprintf("Restored the quorum from %s onto member %s",
 		redactURL(q.Spec.Restore.URL), founder.Member)
 	r.record(q, "Normal", "SnapshotRestored", msg)
-	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionSnapshotRestored, metav1.ConditionTrue, "Restored", msg)
+	setCondition(ctx, r, q, etcdclusterv1alpha1.ConditionSnapshotRestored, metav1.ConditionTrue, reasonRestored, msg)
 	logf.FromContext(ctx).Info("Snapshot restore complete", "member", founder.Member, "dataPlane", founder.DataPlane)
 	return nil
 }

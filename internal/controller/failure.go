@@ -59,6 +59,8 @@ const (
 	reasonAutoReplaceSuggested   = "Suggested"
 	reasonAutoReplaceReplacing   = "Replacing"
 	reasonPausedQuorumLost       = "PausedQuorumLost"
+	reasonPausedQuorumUnknown    = "PausedQuorumUnknown"
+	reasonPausedQuorumEvidence   = "PausedQuorumEvidence"
 	reasonSingleMemberProtected  = "SingleMemberProtected"
 	reasonCorrelatedFailure      = "CorrelatedFailure"
 	reasonPlaneUnavailable       = "PlaneUnavailable"
@@ -216,7 +218,9 @@ func nodeSchedulableReady(node *corev1.Node) bool {
 // already at the given status and reason — once per incident, not once
 // per pass. The event's reason is named apart from the condition's: the
 // replacement recommendation reports a Suggested condition with a
-// ReplacementRecommended event (#24).
+// ReplacementRecommended event (#24). Every transition these callers
+// announce is an attention-worthy observation, so the event type is
+// always Warning.
 func (r *EtcdClusterReconciler) warnOnTransition(q *etcdclusterv1alpha1.EtcdCluster,
 	t string, status metav1.ConditionStatus, reason, eventReason, msg string) {
 
@@ -253,19 +257,61 @@ func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []member
 		}
 	}
 	if c := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating); c != nil &&
-		c.Status == metav1.ConditionTrue && rollInProgress(q) {
+		c.Status == metav1.ConditionTrue && rollInProgress(q, placements) {
 		return true
 	}
 	return false
 }
 
 // floorVerdictStanding reports whether the auto-replacement verdict is one
-// the quorum-loss floor set — PausedQuorumLost, or the incomplete evidence
-// of a pending drift restart (#68) — the verdicts a floor that reads intact
-// again must withdraw rather than keep.
+// the quorum-loss floor set — PausedQuorumLost, the undecidable evidence
+// of #15 CY (PausedQuorumUnknown), or the incomplete evidence of a pending
+// drift restart (#68) — the verdicts a floor that reads intact again must
+// withdraw rather than keep.
 func floorVerdictStanding(q *etcdclusterv1alpha1.EtcdCluster) bool {
 	c := meta.FindStatusCondition(q.Status.Conditions, etcdclusterv1alpha1.ConditionAutoReplacement)
-	return c != nil && (c.Reason == reasonPausedQuorumLost || c.Reason == reasonQuorumEvidenceIncomplete)
+	return c != nil && (c.Reason == reasonPausedQuorumLost || c.Reason == reasonPausedQuorumUnknown ||
+		c.Reason == reasonQuorumEvidenceIncomplete)
+}
+
+// pausedQuorumUnknownMessage is the PausedQuorumUnknown verdict's message
+// (#15 CY): the attribution failure, else the identity disagreement, that
+// left the floor undecidable.
+func pausedQuorumUnknownMessage(snap *healthSnapshot) string {
+	why := snap.AttributionErr
+	if why == nil {
+		why = snap.IdentityErr
+	}
+	return fmt.Sprintf("the automatic failure response is paused: the quorum's state cannot be decided from the answers (%v); no replacement runs on evidence it cannot attribute",
+		why)
+}
+
+// reportPendingDriftFloor writes the auto-replacement verdict of a pass
+// held behind a pending drift restart (#68): only what this pass's floor
+// established — a measured loss, a roster that could not be counted,
+// answers the verified listing cannot attribute (#15 CY), or the
+// withdrawal of a floor verdict once the floor reads intact again — and
+// nothing at all when no probe answered or safety gate 3's hold keeps the
+// standing verdict. It reports only: the caller returns right after it,
+// before any gate that could classify, gather evidence or dispatch.
+func reportPendingDriftFloor(q *etcdclusterv1alpha1.EtcdCluster, snap *healthSnapshot,
+	verdict func(s metav1.ConditionStatus, reason, message string)) {
+
+	switch {
+	case snap == nil:
+		// No probe answered this pass: no floor verdict to report.
+	case snap.QuorumLost:
+		verdict(metav1.ConditionFalse, reasonPausedQuorumLost,
+			"the automatic failure response is paused: the quorum has no serving majority with a leader; follow the quorum-loss recovery runbook")
+	case snap.QuorumUnknown && snap.RosterUnmeasured:
+		verdict(metav1.ConditionFalse, reasonQuorumEvidenceIncomplete,
+			"the automatic failure response is held behind a pending drift restart, and whether the quorum keeps a serving majority cannot be established: the restart's record carries no measured voting roster and the membership does not answer")
+	case snap.QuorumUnknown:
+		verdict(metav1.ConditionFalse, reasonPausedQuorumUnknown, pausedQuorumUnknownMessage(snap))
+	case floorVerdictStanding(q):
+		verdict(metav1.ConditionFalse, reasonAutoReplaceIdle,
+			"no member failure is being responded to: the quorum holds a serving majority, and the automatic failure response is held behind a pending drift restart")
+	}
 }
 
 // reconcileAutoReplacement is the #24 pass phase: classify the members
@@ -300,33 +346,34 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	// restart's own voting roster rather than the desired member count a
 	// queued change may differ by: a measured loss is PausedQuorumLost,
 	// the runbook's signal; a roster that could not be counted is not a
-	// loss and says so; a floor verdict either of those left standing is
-	// withdrawn once the floor reads intact again, so a recovered majority
-	// is never reported as lost; anything else is the hold of safety gate
-	// 3, which keeps the verdict and the failure streaks untouched.
-	// Nothing is classified and nothing is started on any branch.
+	// loss and says so; answers the verified listing cannot attribute
+	// (#15 CY) are neither a loss nor permission and say so; a floor
+	// verdict any of those left standing is withdrawn once the floor reads
+	// intact again, so a recovered majority is never reported as lost;
+	// anything else is the hold of safety gate 3, which keeps the verdict
+	// and the failure streaks untouched. Nothing is classified, no
+	// mutation evidence is gathered and nothing is started on any branch:
+	// this check runs before every gate that could dispatch.
 	if driftRestartPending(q) {
-		switch {
-		case snap == nil:
-			// No probe answered this pass: no floor verdict to report.
-		case snap.QuorumLost:
-			verdict(metav1.ConditionFalse, reasonPausedQuorumLost,
-				"the automatic failure response is paused: the quorum has no serving majority with a leader; follow the quorum-loss recovery runbook")
-		case snap.QuorumUnknown:
-			verdict(metav1.ConditionFalse, reasonQuorumEvidenceIncomplete,
-				"the automatic failure response is held behind a pending drift restart, and whether the quorum keeps a serving majority cannot be established: the restart's record carries no measured voting roster and the membership does not answer")
-		case floorVerdictStanding(q):
-			verdict(metav1.ConditionFalse, reasonAutoReplaceIdle,
-				"no member failure is being responded to: the quorum holds a serving majority, and the automatic failure response is held behind a pending drift restart")
-		}
+		reportPendingDriftFloor(q, snap, verdict)
 		return
 	}
 
-	// Safety gate 1 — the quorum-loss floor (#21): never act without a
-	// serving majority and a leader. A lost quorum is the runbook's. The
-	// majority is of the effective desired members, so a restoring quorum
-	// (#6) judges its one answering member against one.
-	if snap == nil || snap.QuorumLost || !snap.HasLeader || snap.Answering < int(effectiveDesiredMembers(q))/2+1 {
+	// Safety gate 1 — the quorum-loss floor (#21): never act without the
+	// probe's PROVEN verdict. The pass's health gate judged the quorum by
+	// the same evidence — distinct, positively identified nonlearner voters
+	// of the expected cluster with one agreed leader, or a verified
+	// membership (#15 CY); positive identification exists only through the
+	// verified listing, so answers that arrived without one are Unknown and
+	// never affirmative proof. A lost quorum is the runbook's. An UNKNOWN
+	// verdict pauses the same way with its own reason (#15 CY): evidence
+	// that cannot be attributed is never permission to replace. A snapshot
+	// with no credible common leader (LeaderID) never passes either.
+	if snap == nil || snap.QuorumLost || snap.QuorumUnknown || snap.LeaderID == 0 {
+		if snap != nil && snap.QuorumUnknown {
+			verdict(metav1.ConditionFalse, reasonPausedQuorumUnknown, pausedQuorumUnknownMessage(snap))
+			return
+		}
 		verdict(metav1.ConditionFalse, reasonPausedQuorumLost,
 			"the automatic failure response is paused: the quorum has no serving majority with a leader; follow the quorum-loss recovery runbook")
 		return
@@ -335,7 +382,9 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	// includes a 3-member quorum still restoring (#6): until the snapshot
 	// is restored onto the founding member and the quorum has grown, the
 	// founding member is a 1-member quorum and replacing it would discard
-	// the only copy of the restored data.
+	// the only copy of the restored data. A tuned quorum raised past a lone
+	// founder before earning its applied state is the same 1-member quorum
+	// (effectiveDesiredMembers, #15).
 	if effectiveDesiredMembers(q) < 3 {
 		verdict(metav1.ConditionFalse, reasonSingleMemberProtected,
 			"the automatic failure response refuses to replace the only member of a 1-member quorum: it holds the sole copy of the data")
@@ -344,6 +393,20 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	// Safety gate 3 — one controlled change at a time. Held passes keep
 	// the verdict and the failure streaks untouched.
 	if autoReplacementHeld(q, placements) {
+		return
+	}
+
+	// Safety gate 4 — mutation evidence (#15 CY): a valid linearizable
+	// MemberList proves consensus, but dispatching a replacement is a
+	// disruptive mutation, and a mutation needs more — distinct,
+	// independently responding, verified voting endpoints of this quorum
+	// and one credible common leader among them, judged against the
+	// CURRENT voting roster the listing names, never the desired replica
+	// count. Missing proof holds the response: never a known loss, never
+	// permission to act.
+	if why := mutationEvidenceOf(snap, 0, nil); why != nil {
+		verdict(metav1.ConditionFalse, reasonPausedQuorumEvidence,
+			fmt.Sprintf("the automatic failure response is paused: the quorum's evidence does not prove the distinct answering voters a replacement requires (%v); no replacement runs on evidence it cannot attribute", why))
 		return
 	}
 
@@ -383,6 +446,34 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 		return
 	}
 
+	// Safety gate 5 — dispatch binding (#15 CY): the pre-selection gate
+	// above proved a generic majority without knowing WHICH raft member
+	// the replacement removes, so an alias answering as the failing member
+	// itself could carry its proof. Dispatch binds the failing placement
+	// to the listed nonlearner raft member it is — never inferring the ID
+	// from an answering endpoint — and re-judges the evidence without that
+	// member: only the step's expected peers, answering distinctly, carry
+	// the proof of the quorum the replacement leaves. A binding that is
+	// missing, a learner, ambiguous or unmatched holds the response:
+	// insufficient evidence is never a consensus loss, and never
+	// permission to act.
+	targetID, bindErr := rosterIDOfPlacement(f.placement, snap.RosterMembers)
+	if bindErr == nil {
+		peers := make([]memberPlacement, 0, len(placements))
+		for _, p := range placements {
+			if p.Member != f.placement.Member {
+				peers = append(peers, p)
+			}
+		}
+		bindErr = mutationEvidenceOf(snap, targetID, stepSurvivorIDsOf(snap.RosterMembers, peers, targetID))
+	}
+	if bindErr != nil {
+		verdict(metav1.ConditionFalse, reasonPausedQuorumEvidence, fmt.Sprintf(
+			"the automatic failure response is paused: the failing member %s cannot be held against a verified voting majority of the peers its replacement would leave (%v); no replacement runs on evidence it cannot attribute",
+			f.placement.Member, bindErr))
+		return
+	}
+
 	report := fmt.Sprintf("member %s on Dataplane %s should be replaced: it has failed since %s (%s)",
 		f.placement.Member, f.placement.DataPlane, firstSeen.UTC().Format(time.RFC3339), f.cause)
 	if mode == etcdclusterv1alpha1.AutoReplaceSuggestOnly {
@@ -413,10 +504,23 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 			f.placement.Member, f.placement.DataPlane))
 		return
 	}
-	if _, err := r.createSuccessor(ctx, q, f.placement.DataPlane, f.placement.Zone, f.placement, placements); err != nil {
+	projected, err := r.projectSuccessor(ctx, q, f.placement.DataPlane, f.placement.Zone, f.placement, placements)
+	if err != nil {
 		log.Error(err, "Failed to create the replacement successor", "member", f.placement.Member)
 		verdict(metav1.ConditionFalse, reasonAutoReplaceReplacement, fmt.Sprintf(
 			"creating the successor of member %s on Dataplane %s failed: %v", f.placement.Member, f.placement.DataPlane, err))
+		return
+	}
+	if !projected {
+		// The successor is not projected yet: the destination plane's probe
+		// has not answered (a dead predecessor's presence never credits its
+		// plane, #15) or its serving certificate is still being issued. The
+		// response is engaged but nothing has started, so nothing is
+		// announced; the degraded health gate requeues the pass and the next
+		// one re-reads the probe. Updating names the exact step.
+		verdict(metav1.ConditionTrue, reasonAutoReplaceReplacing, fmt.Sprintf(
+			"Preparing the same-plane successor of member %s on Dataplane %s after a sustained failure (%s): nothing is projected until the destination plane is proven and the successor's serving certificate is issued",
+			f.placement.Member, f.placement.DataPlane, f.cause))
 		return
 	}
 	msg := fmt.Sprintf("Replacing member %s on Dataplane %s with a same-plane successor after a sustained failure (%s)",

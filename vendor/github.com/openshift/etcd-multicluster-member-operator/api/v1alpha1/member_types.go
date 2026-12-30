@@ -155,6 +155,53 @@ type MemberSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	Zone string `json:"zone,omitempty"`
 
+	// verifiedArchitectures is the member's platform scheduling
+	// restriction: the linux GOARCH values — the kubernetes.io/arch node
+	// label values — on which the member's image has been verified to run
+	// the member's etcd arguments. It is written once at member creation
+	// by the control operator and is immutable for the member's life:
+	// architecture changes roll out through member replacement, exactly
+	// like image changes. The data-plane operator projects it as native
+	// scheduler constraints on every workload it renders for the member —
+	// the one member pod of a first start, a restart, a snapshot restore
+	// and a replacement alike. A single architecture renders as
+	// kubernetes.io/os=linux and kubernetes.io/arch entries of the pod's
+	// nodeSelector, ANDed with the zone and the hostPath hostname pin; a
+	// set of architectures renders the same kubernetes.io/os=linux entry
+	// plus a required node affinity whose one term admits any listed
+	// architecture — the only OR-ed term in the render, so every term a
+	// node can match on still enforces the restriction. The restriction
+	// is purely additive: the zone, the hostPath hostname pin and a
+	// PVC-backed member's preferred node affinity are preserved
+	// unchanged. When omitted, the member carries no architecture
+	// restriction and renders byte for byte what a Member created before
+	// this field existed rendered. The list must contain at least one and
+	// at most four entries, with no duplicates; each entry must be one of
+	// the supported linux GOARCH values: amd64, arm64, ppc64le or s390x.
+	//
+	// + ---
+	//
+	// #15: the receiving half of the destination contract between the two
+	// operators. The control operator runs the image+arguments probe and
+	// lists here exactly the architectures it verified — a non-founder
+	// replacement may only carry architectures the probe passed; the
+	// data plane cannot verify the probe itself, so admission checks the
+	// syntax and this projection enforces the result. There are no
+	// user-facing EtcdCluster knobs for it: what control projects is
+	// decided by its own probe, never by a user. Supporting another
+	// architecture is a coordinated API change: the CRD allowlist below
+	// and SupportedVerifiedArchitectures state the same values and move
+	// together.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=8
+	// +kubebuilder:validation:XValidation:rule=`self.all(a, a in ['amd64','arm64','ppc64le','s390x'])`,message="each verifiedArchitecture must be one of the supported linux GOARCH values: amd64, arm64, ppc64le, s390x"
+	VerifiedArchitectures []string `json:"verifiedArchitectures,omitempty"`
+
 	// advertisement is the address the member serves on and the node that
 	// address belongs to: the control operator's agreed decision, as opposed to
 	// status.nodeName and status.nodeIP, which are the data-plane operator's
@@ -369,6 +416,34 @@ type MemberSpec struct {
 	//
 	// +optional
 	Restore MemberRestore `json:"restore,omitzero"`
+
+	// effectiveConfig is the member's effective workload configuration:
+	// the resolved tuning the control operator projects at member
+	// creation, rendered by the data-plane operator as canonical etcd
+	// flags, container resources and the pod's priority on every launch —
+	// first bootstrap, snapshot restore, restart and replacement alike.
+	// When set, it is immutable for the member's life: tuning changes roll
+	// out through member replacement, exactly like image changes. Every
+	// field it leaves unset resolves to the production baseline, so an
+	// entirely empty config is a valid way to opt a member into that
+	// baseline. When omitted, the member carries no effective
+	// configuration: nothing is defaulted into it and its render — pod
+	// template, hash, flags and resources — stays byte for byte what a
+	// Member created before this field existed renders.
+	//
+	// + ---
+	//
+	// #15: the baseline is the HyperShift production posture (8 GiB
+	// backend quota, a Raft snapshot every 10,000 entries, the 100/1000 ms
+	// Raft timing pair, 300m/600Mi requests with no limits, the
+	// etcd-multicluster-member non-preempting priority class, normal
+	// logging, extensive metrics, a TLS 1.2 minimum). The control operator
+	// resolves the baseline for fresh quorums and projects the result
+	// here; pre-existing quorums keep their legacy settings until the
+	// operator or user explicitly adopts them.
+	//
+	// +optional
+	EffectiveConfig *MemberEffectiveConfig `json:"effectiveConfig,omitempty"`
 }
 
 // MemberRestore is the creation-time snapshot restore configuration of a
@@ -596,6 +671,20 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MaxLength=45
 	PodIP string `json:"podIP,omitempty"`
 
+	// podUID is the UID of the member pod the status was observed from
+	// (#15). Like podIP it belongs to exactly one pod and is NOT retained
+	// while the pod is gone: the control operator reads the live pod and
+	// requires its UID to match, so an observation — the applied
+	// configuration identity below, the measured version — can never be
+	// attributed to a pod that no longer exists, and a member whose pod
+	// was recreated reports empty until the new pod is observed. When
+	// omitted, no pod observation stands.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	PodUID string `json:"podUID,omitempty"`
+
 	// image is the image the member pod currently runs. It must not be
 	// empty and must be at most 512 characters.
 	//
@@ -618,6 +707,30 @@ type MemberStatus struct {
 	// +kubebuilder:validation:MinLength=5
 	// +kubebuilder:validation:MaxLength=32
 	EtcdVersion string `json:"etcdVersion,omitempty"`
+
+	// appliedConfigHash is the canonical identity of the effective
+	// workload configuration observed RUNNING on the member's pod (#15):
+	// the fingerprint of the resolved spec.effectiveConfig, reported only
+	// once the live pod exists, matches the currently rendered template
+	// (no PodTemplateStale condition) and is running and ready — never
+	// merely derived from spec. It is the proof the control operator's
+	// roll gate requires before advancing: an older member operator that
+	// renders no effective configuration reports nothing here, a pod
+	// rendered by an older template reports nothing here, and a drifted or
+	// deleted pod clears it. A member without spec.effectiveConfig (the
+	// legacy render) never reports one: there is no configuration to
+	// observe, and the value stays empty while the pod's other
+	// observations stand. It is 16 lowercase hex characters, the same
+	// fingerprint convention as the pod template hash, derived by
+	// pkg/effectiveconfig — the package the control operator vendors — so
+	// both operators compute the same identity from the same resolved
+	// values. When omitted, no applied configuration is proven.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=16
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[0-9a-f]{16}$')`,message="must be 16 lowercase hex characters"
+	AppliedConfigHash string `json:"appliedConfigHash,omitempty"`
 
 	// clientNodePort is the NodePort the plane's API server assigned to
 	// this member's client Service port. It is assigned once at Service

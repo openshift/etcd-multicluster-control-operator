@@ -169,8 +169,14 @@ func TestGrowMemberWrapsUnhealthyRefusal(t *testing.T) {
 		NodeName: "n1", NodeIP: "10.0.0.4", ObservedPodIP: "10.244.0.4",
 		ClientNodePort: 30001, PeerNodePort: 30002,
 	}
+	// A legacy quorum with an applied state: the destination-enforcement
+	// gate (#15) passes a legacy joiner untouched, so the spec observes the
+	// learner registration's own refusal — the wrapping this test is about.
+	quorum := &etcdclusterv1alpha1.EtcdCluster{}
+	quorum.Status.AppliedImage = "img"
+	quorum.Status.Tuning.Adoption = etcdclusterv1alpha1.TuningAdoptionLegacy
 	ml := &clientv3.MemberListResponse{Members: probe.members}
-	err := r.growMember(context.Background(), &etcdclusterv1alpha1.EtcdCluster{}, probe, &p, 0, ml)
+	err := r.growMember(context.Background(), quorum, probe, &p, 0, ml)
 	if !errors.Is(err, errMembershipBackoff) {
 		t.Fatalf("growMember error = %v, want it marked errMembershipBackoff", err)
 	}
