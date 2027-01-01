@@ -52,6 +52,7 @@ type nonblockingProbe struct {
 	commitPromotion       bool
 	loseLeaderOnRemove    bool
 	promoting             func(context.Context)
+	observingStatus       func(context.Context)
 	lists, adds, promotes int
 	removed               []uint64
 }
@@ -94,7 +95,10 @@ func (p *nonblockingProbe) MemberRemove(_ context.Context, id uint64) (*clientv3
 	return &clientv3.MemberRemoveResponse{}, nil
 }
 
-func (p *nonblockingProbe) Status(_ context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+func (p *nonblockingProbe) Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+	if p.observingStatus != nil {
+		p.observingStatus(ctx)
+	}
 	for _, m := range p.members {
 		if len(m.ClientURLs) > 0 && endpoint == m.ClientURLs[0] {
 			st := survivorStatus(m.ID, p.leader)
@@ -197,14 +201,12 @@ func TestNonblockingLearnerGate(t *testing.T) {
 		name       string
 		registered bool
 		lostAdd    bool
-		age        time.Duration
-		fallback   bool
+		oldMember  bool
 	}{
 		{name: "registers and waits"},
 		{name: "resumes after add and restart", registered: true},
 		{name: "adopts a committed add after a lost reply", lostAdd: true},
-		{name: "times out from Member creation", age: 2 * gateTestTimeout},
-		{name: "times out from Scaling when creation is unknown", age: 2 * gateTestTimeout, fallback: true},
+		{name: "re-adds an old Member and times out from wait entry", oldMember: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -212,11 +214,11 @@ func TestNonblockingLearnerGate(t *testing.T) {
 			_, _, voter := gateTestMember(q, 1)
 			p, m, learner := gateTestMember(q, 2)
 			learner.IsLearner, learner.Name = true, ""
-			m.CreationTimestamp = metav1.NewTime(time.Now().Add(-tc.age))
-			if tc.fallback {
-				m.CreationTimestamp = metav1.Time{}
+			if tc.oldMember {
+				m.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 				q.Status.Conditions = []metav1.Condition{{Type: conditionScaling, Status: metav1.ConditionTrue,
-					LastTransitionTime: metav1.NewTime(time.Now().Add(-tc.age))}}
+					Reason: reasonAwaitingLearner, Message: fmt.Sprintf("waiting for learner %s-other: awaiting start and promotion", p.Member),
+					LastTransitionTime: m.CreationTimestamp}}
 			}
 			r, remote := newGateTestReconciler(t, append(gateTestSecrets(q, m.Name), q), []client.Object{m})
 			probe := &nonblockingProbe{fakeCluster: fakeCluster{members: []*etcdserverpb.Member{voter}}}
@@ -229,6 +231,7 @@ func TestNonblockingLearnerGate(t *testing.T) {
 				probe.addErr = lostReply
 			}
 			ml := &clientv3.MemberListResponse{Members: probe.members}
+			beforeWait := time.Now().Truncate(time.Second)
 			err := r.growMember(ctx, q, probe, &p, id, ml)
 			wantLists := 1
 			if tc.lostAdd {
@@ -238,14 +241,14 @@ func TestNonblockingLearnerGate(t *testing.T) {
 				t.Fatalf("unexpected learner RPCs: lists=%d adds=%d promotes=%d members=%d err=%v",
 					probe.lists, probe.adds, probe.promotes, len(probe.members), err)
 			}
-			if tc.age > 0 {
-				if err == nil || !strings.Contains(err.Error(), "did not join and promote within 1h0m0s") {
-					t.Fatalf("learner past deadline: %v", err)
-				}
-				return
-			}
 			if !errors.Is(err, errScaleWaiting) {
 				t.Fatalf("unstarted learner: %v", err)
+			}
+			learnerPrefix := fmt.Sprintf("waiting for learner %s:", p.Member)
+			c := requireGateCondition(t, r, q, conditionScaling, reasonAwaitingLearner, learnerPrefix)
+			anchor := c.LastTransitionTime
+			if anchor.Before(&metav1.Time{Time: beforeWait}) {
+				t.Fatalf("learner wait inherited an earlier timestamp: %s", anchor)
 			}
 			if err := remote.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
 				t.Fatal(err)
@@ -260,6 +263,22 @@ func TestNonblockingLearnerGate(t *testing.T) {
 			if err := r.growMember(ctx, q, probe, &p, joining.ID, ml); !errors.Is(err, errScaleWaiting) || probe.promotes != 1 {
 				t.Fatalf("catch-up refusal: err=%v promotes=%d", err, probe.promotes)
 			}
+			c = requireGateCondition(t, r, q, conditionScaling, reasonAwaitingLearner, learnerPrefix)
+			if !c.LastTransitionTime.Equal(&anchor) {
+				t.Fatalf("learner wait changed its timestamp from %s to %s", anchor, c.LastTransitionTime)
+			}
+			if tc.oldMember {
+				c.LastTransitionTime = metav1.NewTime(time.Now().Add(-gateTestTimeout - time.Minute))
+				if err := r.Status().Update(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+				err := r.growMember(ctx, q, probe, &p, joining.ID, ml)
+				want := fmt.Sprintf("learner %s did not join and promote within %s", p.Member, gateTestTimeout)
+				if err == nil || err.Error() != want {
+					t.Fatalf("learner past deadline: got %v, want %q", err, want)
+				}
+				return
+			}
 			probe.promoteErr, probe.commitPromotion = lostReply, true
 			before := probe.lists
 			if err := r.growMember(ctx, q, probe, &p, joining.ID, ml); err != nil {
@@ -270,6 +289,20 @@ func TestNonblockingLearnerGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Read back the persisted wait, as the next reconcile would after a restart.
+func requireGateCondition(t *testing.T, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster,
+	condition, reason, prefix string) *metav1.Condition {
+	t.Helper()
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(q), q); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(q.Status.Conditions, condition)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reason || !strings.HasPrefix(c.Message, prefix) {
+		t.Fatalf("%s condition = %+v, want True/%s with prefix %q", condition, c, reason, prefix)
+	}
+	return c
 }
 
 func TestNonblockingMembershipHolds(t *testing.T) {
@@ -300,6 +333,9 @@ func TestNonblockingShrinkGate(t *testing.T) {
 		t.Run(fmt.Sprintf("unstable=%t", unstable), func(t *testing.T) {
 			ctx := t.Context()
 			q := gateTestQuorum("shrink-gate", 2)
+			q.Status.Conditions = []metav1.Condition{{Type: conditionScaling, Status: metav1.ConditionTrue,
+				Reason: reasonAwaitingLearner, Message: "waiting for learner previous: awaiting start and promotion",
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Minute))}}
 			var placements []memberPlacement
 			probe := &nonblockingProbe{leader: 1, loseLeaderOnRemove: unstable}
 			for i := 1; i <= 3; i++ {
@@ -315,6 +351,7 @@ func TestNonblockingShrinkGate(t *testing.T) {
 			}
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fleet.Identity(testClusterID, q.Namespace, q.Name)}}
 			r, remote := newGateTestReconciler(t, []client.Object{q}, []client.Object{ns})
+			r.scaleGateTimeout = scaleGateTimeout
 			r.buildMembershipProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster, []memberPlacement) (quorumProbe, error) {
 				return probe, nil
 			}
@@ -323,6 +360,7 @@ func TestNonblockingShrinkGate(t *testing.T) {
 				handled, res, changed, err := r.reconcileMembershipPhase(ctx, q, placements)
 				return handled, res.RequeueAfter, changed, err
 			}
+			beforeRemoval := time.Now().Truncate(time.Second)
 			handled, delay, changed, err := run()
 			if err != nil || len(probe.removed) != 1 || probe.removed[0] != 3 {
 				t.Fatalf("shrink result: removed=%v err=%v", probe.removed, err)
@@ -336,16 +374,25 @@ func TestNonblockingShrinkGate(t *testing.T) {
 				}
 				return
 			}
-			if !handled || changed || delay != scaleGateInterval || scalingStabilization(q) == nil {
+			if !handled || changed || delay != scaleGateInterval {
 				t.Fatalf("unstable removal did not requeue with a checkpoint: %+v", q.Status.Conditions)
 			}
-			anchor := scalingStabilization(q).LastTransitionTime
+			anchor := requireGateCondition(t, r, q, conditionScaling, reasonScaleStabilizing, "").LastTransitionTime
+			if anchor.Before(&metav1.Time{Time: beforeRemoval}) {
+				t.Fatalf("stabilization inherited an earlier timestamp: %s", anchor)
+			}
 			handled, delay, _, err = run()
-			if !handled || delay != scaleGateInterval || err != nil ||
-				!scalingStabilization(q).LastTransitionTime.Equal(&anchor) || len(probe.removed) != 1 {
+			if !handled || delay != scaleGateInterval || err != nil || len(probe.removed) != 1 {
 				t.Fatalf("second pass did not hold the removal gate: handled=%v delay=%s err=%v", handled, delay, err)
 			}
-			scalingStabilization(q).LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * gateTestTimeout))
+			c := requireGateCondition(t, r, q, conditionScaling, reasonScaleStabilizing, "")
+			if !c.LastTransitionTime.Equal(&anchor) {
+				t.Fatalf("stabilization changed its timestamp from %s to %s", anchor, c.LastTransitionTime)
+			}
+			c.LastTransitionTime = metav1.NewTime(time.Now().Add(-scaleGateTimeout - time.Minute))
+			if err := r.Status().Update(ctx, q); err != nil {
+				t.Fatal(err)
+			}
 			handled, delay, _, err = run()
 			if !handled || delay != 0 || err == nil || !strings.Contains(err.Error(), "quorum did not stabilize after member removal") {
 				t.Fatalf("expired removal gate: handled=%v delay=%s err=%v", handled, delay, err)
@@ -365,16 +412,22 @@ func TestNonblockingReplacementPhaseOne(t *testing.T) {
 			ctx := t.Context()
 			q := gateTestQuorum("replace-gate", 3)
 			p, m, raft := gateTestMember(q, 1)
+			m.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 			m.Status.Conditions = nil
+			q.Status.Conditions = []metav1.Condition{{Type: conditionUpdating, Status: metav1.ConditionTrue,
+				Reason: reasonReplacing, Message: fmt.Sprintf("waiting for member %s-other: pod is starting", p.Member),
+				LastTransitionTime: m.CreationTimestamp}}
 			placements := []memberPlacement{p}
 			if successor {
 				placements = append(placements, memberPlacement{Member: "replacement", DataPlane: "unavailable", SuccessorOf: p.Member})
 			} else {
 				placements = append(placements, memberPlacement{Member: "next", DataPlane: "unavailable"})
 			}
-			r, remote := newGateTestReconciler(t, []client.Object{q}, []client.Object{m})
+			r, _ := newGateTestReconciler(t, []client.Object{q}, []client.Object{m})
+			r.updateGateTimeout = updateGateTimeout
 			probe := &nonblockingProbe{fakeCluster: fakeCluster{members: []*etcdserverpb.Member{raft}}, leader: 1}
 			status := q.Status.DeepCopy()
+			beforeWait := time.Now().Truncate(time.Second)
 			done, err := r.rollReplaceOn(ctx, q, probe, placements, status)
 			var wait *errGateWaiting
 			if done || !errors.As(err, &wait) || wait.member != p.Member || wait.requeue != r.updateGateInterval || probe.lists != 3 {
@@ -383,24 +436,90 @@ func TestNonblockingReplacementPhaseOne(t *testing.T) {
 			if delay := r.reportReplacementWait(ctx, q, err); delay != r.updateGateInterval {
 				t.Fatalf("replacement wait requeue = %s", delay)
 			}
-			c := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating)
-			if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonReplacing {
-				t.Fatalf("replacement wait condition = %+v", c)
+			c := requireGateCondition(t, r, q, conditionUpdating, reasonReplacing, replacementWaitPrefix(p.Member))
+			if c.Message != wait.Error() || c.LastTransitionTime.Before(&metav1.Time{Time: beforeWait}) {
+				t.Fatalf("phase 1 did not start a fresh wait: %+v", c)
 			}
-			if err := remote.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
+			done, err = r.rollReplaceOn(ctx, q, probe, placements, status)
+			if done || !errors.As(err, &wait) {
+				t.Fatalf("phase 1 within deadline: done=%v err=%v", done, err)
+			}
+			c.LastTransitionTime = metav1.NewTime(time.Now().Add(-updateGateTimeout - time.Minute))
+			if err := r.Status().Update(ctx, q); err != nil {
 				t.Fatal(err)
 			}
-			m.CreationTimestamp = metav1.Time{}
-			if err := remote.Update(ctx, m); err != nil {
-				t.Fatal(err)
-			}
-			c.LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * gateTestTimeout))
 			done, err = r.rollReplaceOn(ctx, q, probe, placements, status)
 			if done || err == nil || errors.As(err, &wait) ||
-				!strings.Contains(err.Error(), fmt.Sprintf("member %s did not become healthy on %s within %s:", p.Member, q.Spec.Image, gateTestTimeout)) {
+				!strings.Contains(err.Error(), fmt.Sprintf("member %s did not become healthy on %s within %s:", p.Member, q.Spec.Image, updateGateTimeout)) {
 				t.Fatalf("phase 1 past deadline: done=%v err=%v", done, err)
 			}
 		})
+	}
+}
+
+func TestNonblockingReplacementPostFlip(t *testing.T) {
+	ctx := t.Context()
+	q := gateTestQuorum("post-flip-gate", 1)
+	_, pred, _ := gateTestMember(q, 1)
+	p, successor, raft := gateTestMember(q, 2)
+	p.Replaced = pred.Name
+	p.DataPlane = "gate-dp1"
+	q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{{Name: p.DataPlane, Member: p.Member}}
+	successor.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * updateGateTimeout))
+	ready := successor.Status.Conditions
+	successor.Status.Conditions = nil
+	q.Status.Conditions = []metav1.Condition{{Type: conditionUpdating, Status: metav1.ConditionTrue,
+		Reason: reasonReplacing, Message: fmt.Sprintf("member %s replaced by %s on %s", pred.Name, p.Member, p.DataPlane),
+		LastTransitionTime: successor.CreationTimestamp}}
+	r, remote := newGateTestReconciler(t, []client.Object{q}, []client.Object{pred, successor})
+	r.updateGateTimeout = updateGateTimeout
+	probe := &nonblockingProbe{fakeCluster: fakeCluster{members: []*etcdserverpb.Member{raft}}, leader: raft.ID}
+	status := q.Status.DeepCopy()
+	observe := func() error {
+		return r.driveSuccessor(ctx, q, probe, remote, remote, &clientv3.MemberListResponse{Members: probe.members}, p, pred, status)
+	}
+	beforeWait := time.Now().Truncate(time.Second)
+	err := observe()
+	var wait *errGateWaiting
+	if !errors.As(err, &wait) || wait.member != p.Member || wait.why != "the member's pod is not ready" {
+		t.Fatalf("first post-flip observation: %v", err)
+	}
+	r.reportReplacementWait(ctx, q, err)
+	prefix := replacementWaitPrefix(p.Member)
+	c := requireGateCondition(t, r, q, conditionUpdating, reasonReplacing, prefix)
+	anchor := c.LastTransitionTime
+	if anchor.Before(&metav1.Time{Time: beforeWait}) {
+		t.Fatalf("post-flip wait inherited an earlier timestamp: %s", anchor)
+	}
+	firstWhy := wait.why
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(successor), successor); err != nil {
+		t.Fatal(err)
+	}
+	successor.Status.Conditions = ready
+	if err := remote.Update(ctx, successor); err != nil {
+		t.Fatal(err)
+	}
+	probe.leader = 0
+	err = observe()
+	if !errors.As(err, &wait) || wait.why == firstWhy {
+		t.Fatalf("post-flip observation with a different unmet reason: %v", err)
+	}
+	r.reportReplacementWait(ctx, q, err)
+	c = requireGateCondition(t, r, q, conditionUpdating, reasonReplacing, prefix)
+	if c.Message != wait.Error() || !c.LastTransitionTime.Equal(&anchor) {
+		t.Fatalf("changed reason did not preserve the wait timestamp %s: %+v", anchor, c)
+	}
+	c.LastTransitionTime = metav1.NewTime(time.Now().Add(-updateGateTimeout - time.Minute))
+	if err := r.Status().Update(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	err = observe()
+	want := fmt.Sprintf("member %s did not become healthy on %s within %s: %s", p.Member, q.Spec.Image, updateGateTimeout, wait.why)
+	if err == nil || errors.As(err, &wait) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("post-flip observation past deadline: got %v, want %q", err, want)
+	}
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(pred), pred); err != nil {
+		t.Fatalf("predecessor projection must remain until the successor passes its gate: %v", err)
 	}
 }
 

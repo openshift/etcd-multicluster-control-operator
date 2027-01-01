@@ -1072,12 +1072,9 @@ func (r *EtcdClusterReconciler) finishMembershipPhase(ctx context.Context, q *et
 	key := clusterKey(q)
 	if err != nil {
 		if errors.Is(err, errScaleWaiting) {
-			reason, msg := "AwaitingLearner", "Waiting for the joining learner to start and be promoted"
 			if errors.Is(err, errScaleStabilizing) {
-				reason, msg = reasonScaleStabilizing, "Waiting for the quorum to stabilize after member removal"
-			}
-			if !conditionStands(q, conditionScaling, metav1.ConditionTrue, reason, msg) {
-				setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reason, msg)
+				setWaitingCondition(ctx, r, q, conditionScaling, reasonScaleStabilizing, "",
+					"Waiting for the quorum to stabilize after member removal")
 			}
 			_, interval := r.scaleGateCadence()
 			return true, ctrl.Result{RequeueAfter: interval}, false, nil
@@ -1152,7 +1149,7 @@ const reasonAwaitingEarnedBootstrap = "AwaitingEarnedBootstrap"
 var membershipScalingReasons = map[string]bool{
 	"Scaling":                        true,
 	"AwaitingScheduling":             true,
-	"AwaitingLearner":                true,
+	reasonAwaitingLearner:            true,
 	reasonScaleStabilizing:           true,
 	"AwaitingDestinationProbe":       true,
 	"AwaitingDestinationEnforcement": true,
@@ -1935,12 +1932,39 @@ func holdMembershipBackoff(ctx context.Context, r *EtcdClusterReconciler,
 // is skipped only when the server already has it.
 func setCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster,
 	t string, status metav1.ConditionStatus, reason, message string) {
-	meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{
-		Type: t, Status: status, Reason: reason, Message: message,
-		ObservedGeneration: q.Generation,
-	})
+	writeCondition(ctx, r, q, metav1.Condition{Type: t, Status: status, Reason: reason, Message: message})
+}
+
+func waitingCondition(q *etcdclusterv1alpha1.EtcdCluster, t, reason, prefix string) *metav1.Condition {
+	c := meta.FindStatusCondition(q.Status.Conditions, t)
+	if c != nil && c.Status == metav1.ConditionTrue && c.Reason == reason && strings.HasPrefix(c.Message, prefix) {
+		return c
+	}
+	return nil
+}
+
+// setWaitingCondition records the wait's start even when the condition was
+// already True for an earlier phase or another member.
+func setWaitingCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster,
+	t, reason, prefix, message string) {
+	if conditionStands(q, t, metav1.ConditionTrue, reason, message) {
+		return
+	}
+	c := metav1.Condition{Type: t, Status: metav1.ConditionTrue, Reason: reason, Message: message}
+	if waitingCondition(q, t, reason, prefix) == nil {
+		c.LastTransitionTime = metav1.Now()
+	}
+	writeCondition(ctx, r, q, c)
+}
+
+func writeCondition(ctx context.Context, r *EtcdClusterReconciler, q *etcdclusterv1alpha1.EtcdCluster, c metav1.Condition) {
+	c.ObservedGeneration = q.Generation
+	meta.SetStatusCondition(&q.Status.Conditions, c)
+	if !c.LastTransitionTime.IsZero() {
+		meta.FindStatusCondition(q.Status.Conditions, c.Type).LastTransitionTime = c.LastTransitionTime
+	}
 	if err := r.persistStatus(ctx, q); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to update EtcdCluster condition", "type", t)
+		logf.FromContext(ctx).Error(err, "Failed to update EtcdCluster condition", "type", c.Type)
 	}
 }
 

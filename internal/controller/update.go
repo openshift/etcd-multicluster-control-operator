@@ -1421,7 +1421,7 @@ func (r *EtcdClusterReconciler) driveRetargetedSuccessor(ctx context.Context, q 
 		return nil
 	}
 	baseline := idsOfNames(ml.Members, names)
-	ok, why, _ := r.gateObserveOn(ctx, q, cli, remote, p, baseline, qm.Spec.Image, "", qm.Spec.EffectiveConfig)
+	ok, why := r.gateObserveOn(ctx, q, cli, remote, p, baseline, qm.Spec.Image, "", qm.Spec.EffectiveConfig)
 	if !ok {
 		msg := fmt.Sprintf(
 			"the replacement target moved while successor %s was already a promoted voter; it is not deleted from Kubernetes before its Raft membership is safely removed, so its step completes first (currently: %s), and the roll continues toward the new target once it settles",
@@ -3259,27 +3259,19 @@ type errGateWaiting struct {
 }
 
 func (e *errGateWaiting) Error() string {
-	return fmt.Sprintf("waiting for member %s: %s", e.member, e.why)
+	return replacementWaitPrefix(e.member) + " " + e.why
+}
+
+func replacementWaitPrefix(member string) string {
+	return fmt.Sprintf("waiting for member %s:", member)
 }
 
 func (r *EtcdClusterReconciler) reportReplacementWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, err error) time.Duration {
 	if wait, ok := errors.AsType[*errGateWaiting](err); ok {
-		r.replacing(ctx, q, "%s", wait.Error())
+		setWaitingCondition(ctx, r, q, conditionUpdating, reasonReplacing, replacementWaitPrefix(wait.member), wait.Error())
 		return wait.requeue
 	}
 	return 0
-}
-
-// memberGateStarted uses the timestamp of the member the gate is judging.
-// The condition anchors the wait when the member has no observed timestamp.
-func memberGateStarted(q *etcdclusterv1alpha1.EtcdCluster, condition string, created metav1.Time) time.Time {
-	if !created.IsZero() {
-		return created.Time
-	}
-	if c := meta.FindStatusCondition(q.Status.Conditions, condition); c != nil {
-		return c.LastTransitionTime.Time
-	}
-	return time.Time{}
 }
 
 // gateMember observes whether the rolled member is back and the quorum is healthy.
@@ -3307,13 +3299,13 @@ func (r *EtcdClusterReconciler) gateMemberOn(ctx context.Context, q *etcdcluster
 	baseline []uint64, targetImage, expectedVersion string,
 	targetConfig *memberv1alpha1.MemberEffectiveConfig) error {
 
-	ok, why, created := r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
+	ok, why := r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
 	if ok {
 		return nil
 	}
 	timeout, interval := r.gateCadence()
-	started := memberGateStarted(q, conditionUpdating, created)
-	if timeout <= 0 || (!started.IsZero() && time.Now().After(started.Add(timeout))) {
+	wait := waitingCondition(q, conditionUpdating, reasonReplacing, replacementWaitPrefix(p.Member))
+	if timeout <= 0 || (wait != nil && time.Now().After(wait.LastTransitionTime.Add(timeout))) {
 		return fmt.Errorf("member %s did not become healthy on %s within %s: %s", p.Member, targetImage, timeout, why)
 	}
 	return &errGateWaiting{member: p.Member, why: why, requeue: interval}
@@ -3350,8 +3342,7 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 	if err != nil {
 		return false, fmt.Sprintf("the target effective configuration is not resolvable: %v", err)
 	}
-	ok, why, _ := r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
-	return ok, why
+	return r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
 }
 
 // gateObserveOn is gateObserve against an explicit expected version and
@@ -3361,32 +3352,32 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 func (r *EtcdClusterReconciler) gateObserveOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
 	baseline []uint64, targetImage, expectedVersion string,
-	targetConfig *memberv1alpha1.MemberEffectiveConfig) (bool, string, metav1.Time) {
+	targetConfig *memberv1alpha1.MemberEffectiveConfig) (bool, string) {
 
 	var qm memberv1alpha1.Member
 	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
-		return false, fmt.Sprintf("the Member is not readable: %v", err), metav1.Time{}
+		return false, fmt.Sprintf("the Member is not readable: %v", err)
 	}
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
 	cancel()
 	if err != nil {
-		return false, fmt.Sprintf("the quorum's members are not listable: %v", err), qm.CreationTimestamp
+		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
 	}
 	snap := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
 	if snap.MemberListErr != nil {
-		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr), qm.CreationTimestamp
+		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr)
 	}
 	// Two raft members advertising one client endpoint (#15 RC): the
 	// snapshot's per-endpoint answers could be credited to either member,
 	// so the gate never infers one member's health from another's answer
 	// — it fails closed instead.
 	if aliasedClientEndpoint(ml.Members) {
-		return false, "two raft members share one client endpoint; the gate never infers one member's health from another's answer", qm.CreationTimestamp
+		return false, "two raft members share one client endpoint; the gate never infers one member's health from another's answer"
 	}
 	why := gateUnmet(&qm, memberByName(ml.Members, p.Member), snap, memberIDsOf(ml.Members), baseline,
 		targetImage, expectedVersion, targetConfig)
-	return why == "", why, qm.CreationTimestamp
+	return why == "", why
 }
 
 // aliasedClientEndpoint reports whether two members of the live raft

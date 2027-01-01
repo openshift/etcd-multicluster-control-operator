@@ -26,8 +26,6 @@ import (
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -52,14 +50,13 @@ var (
 	errScaleStabilizing = fmt.Errorf("waiting for the quorum to stabilize after member removal: %w", errScaleWaiting)
 )
 
-const reasonScaleStabilizing = "AwaitingQuorumStabilization"
+const (
+	reasonAwaitingLearner  = "AwaitingLearner"
+	reasonScaleStabilizing = "AwaitingQuorumStabilization"
+)
 
 func scalingStabilization(q *etcdclusterv1alpha1.EtcdCluster) *metav1.Condition {
-	c := meta.FindStatusCondition(q.Status.Conditions, conditionScaling)
-	if c != nil && c.Status == metav1.ConditionTrue && c.Reason == reasonScaleStabilizing {
-		return c
-	}
-	return nil
+	return waitingCondition(q, conditionScaling, reasonScaleStabilizing, "")
 }
 
 func (r *EtcdClusterReconciler) scaleGateCadence() (timeout, interval time.Duration) {
@@ -558,7 +555,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 
 	observed, err := listScaleMembers(ctx, cli)
 	if err != nil {
-		return r.learnerWait(ctx, q, p)
+		return r.learnerWait(ctx, q, member)
 	}
 	m := findMemberByID(observed.Members, learnerID)
 	if m == nil {
@@ -585,7 +582,7 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 		r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
 		return nil
 	}
-	return r.learnerWait(ctx, q, p)
+	return r.learnerWait(ctx, q, member)
 }
 
 func listScaleMembers(ctx context.Context, cli quorumProbe) (*clientv3.MemberListResponse, error) {
@@ -594,20 +591,14 @@ func listScaleMembers(ctx context.Context, cli quorumProbe) (*clientv3.MemberLis
 	return cli.MemberList(cctx)
 }
 
-func (r *EtcdClusterReconciler) learnerWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, p *memberPlacement) error {
-	remote, err := r.dataplaneClient(ctx, p.DataPlane)
-	if err != nil {
-		return err
-	}
-	var m memberv1alpha1.Member
-	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}
-	if err := remote.Get(ctx, key, &m); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("reading joining Member %s: %w", p.Member, err)
-	}
+func (r *EtcdClusterReconciler) learnerWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, member string) error {
+	prefix := fmt.Sprintf("waiting for learner %s:", member)
 	timeout, _ := r.scaleGateCadence()
-	if started := memberGateStarted(q, conditionScaling, m.CreationTimestamp); !started.IsZero() && time.Now().After(started.Add(timeout)) {
-		return fmt.Errorf("learner %s did not join and promote within %s", p.Member, timeout)
+	if wait := waitingCondition(q, conditionScaling, reasonAwaitingLearner, prefix); wait != nil &&
+		time.Now().After(wait.LastTransitionTime.Add(timeout)) {
+		return fmt.Errorf("learner %s did not join and promote within %s", member, timeout)
 	}
+	setWaitingCondition(ctx, r, q, conditionScaling, reasonAwaitingLearner, prefix, prefix+" awaiting start and promotion")
 	return errScaleWaiting
 }
 

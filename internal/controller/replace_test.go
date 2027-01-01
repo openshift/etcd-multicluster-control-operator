@@ -658,12 +658,10 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(liveQuorum().Status.Placement.Current).To(Equal(current))
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
 
-		pc := remote["eqo-"+plane(1)]
-		var successor memberv1alpha1.Member
-		key := client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(1)}
-		Expect(pc.Get(ctx, key, &successor)).To(Succeed())
-		successor.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
-		Expect(pc.Update(ctx, &successor)).To(Succeed())
+		q = liveQuorum()
+		wait := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating)
+		wait.LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * r.updateGateTimeout))
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
 
 		_, _, err = runPass(overlap)
 		Expect(err).To(HaveOccurred())
