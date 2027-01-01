@@ -23,13 +23,12 @@ ARG TARGETARCH
 ENV GOFIPS140=certified
 
 WORKDIR /workspace
-# Copy the Go Modules manifests and the vendored dependencies. The member
-# module (etcd-multicluster-member-operator) is consumed through a local
-# filesystem replace + vendor/ — the sibling repo is not part of this
-# build context, so there is nothing to download.
+# Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
-COPY vendor/ vendor/
+# Cache deps before building and copying source so that we don't need to re-download as much
+# and so that source changes don't invalidate our downloaded layer
+RUN go mod download
 
 # Copy the Go source (relies on .dockerignore to filter)
 COPY . .

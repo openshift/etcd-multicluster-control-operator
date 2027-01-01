@@ -12,10 +12,6 @@
 !api/
 !internal/
 
-# Vendored dependencies (local replace on the member module)
-!vendor
-!vendor/
-
 # Go module files
 !go.mod
 !go.sum
