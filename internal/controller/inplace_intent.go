@@ -854,8 +854,8 @@ func (r *EtcdClusterReconciler) recoverInPlaceIntentReporting(ctx context.Contex
 	// proven and released — then a pinned rollback's fresh evidence (#15),
 	// gathered only once no restart stands; the delete itself is fenced to
 	// the predecessor's UID.
-	if driftRestartPending(q) {
-		log.Info("Held the in-place predecessor's deletion behind a pending drift restart")
+	if held, reason := workflowDisruptionHeld(q); held {
+		log.Info("Held the in-place predecessor's deletion", "reason", reason)
 		return false, nil
 	}
 	// A pinned rollback's NEW delete waits for fresh evidence (#15).

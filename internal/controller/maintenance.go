@@ -964,18 +964,8 @@ func (r *EtcdClusterReconciler) reportMaintenance(ctx context.Context,
 func (r *EtcdClusterReconciler) reconcileMaintenanceGate(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster) (ctrl.Result, bool) {
 
-	if !q.Status.Maintenance.Action.Configured() && !q.Status.Maintenance.Recovery.Held() {
-		var live etcdclusterv1alpha1.EtcdCluster
-		if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
-			logf.FromContext(ctx).Error(err, "Failed to confirm the live defrag state; holding the pass")
-			return ctrl.Result{RequeueAfter: requeueSteady}, true
-		}
-		if live.UID == q.UID &&
-			(live.Status.Maintenance.Action.Configured() || live.Status.Maintenance.Recovery.Held()) {
-			// The cached copy predates a claim or a hold: the next pass reads it.
-			return ctrl.Result{RequeueAfter: maintenanceStepRequeue}, true
-		}
-		return ctrl.Result{}, false
+	if !maintenanceDisruptionHeld(q) {
+		return r.confirmMaintenanceClear(ctx, q)
 	}
 
 	a := q.Status.Maintenance.Action
@@ -1023,6 +1013,21 @@ func (r *EtcdClusterReconciler) reconcileMaintenanceGate(ctx context.Context,
 	}
 	if rec := q.Status.Maintenance.Recovery; rec.Held() {
 		return r.recoverMaintenanceHold(ctx, q, rec)
+	}
+	return ctrl.Result{}, false
+}
+
+// confirmMaintenanceClear checks for a claim or hold newer than the cached object.
+func (r *EtcdClusterReconciler) confirmMaintenanceClear(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster) (ctrl.Result, bool) {
+
+	var live etcdclusterv1alpha1.EtcdCluster
+	if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to confirm the live defrag state; holding the pass")
+		return ctrl.Result{RequeueAfter: requeueSteady}, true
+	}
+	if live.UID == q.UID && maintenanceDisruptionHeld(&live) {
+		return ctrl.Result{RequeueAfter: maintenanceStepRequeue}, true
 	}
 	return ctrl.Result{}, false
 }

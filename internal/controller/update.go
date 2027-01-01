@@ -1987,11 +1987,13 @@ func rollInProgress(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlace
 func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	placements []memberPlacement) error {
 
+	decision := decideWorkflow(workflowFactsFor(q, workflowInPlaceHook))
+	allowRollback := decision.op == workflowOpInPlaceIntent
 	log := logf.FromContext(ctx)
 	if err := r.refreshLoneVoterOffline(ctx, q, placements); err != nil {
 		return err
 	}
-	watch := rollInProgress(q, placements) && !successorInFlight(placements) && !driftRestartPending(q)
+	watch := allowRollback && rollInProgress(q, placements) && !successorInFlight(placements)
 	needsList := false
 	for _, p := range settledPlacements(placements) {
 		needsList = needsList || (p.Exists && !p.Bootstrapped)
@@ -2011,8 +2013,11 @@ func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etc
 	// with the policy floors intact (gateRollbackSpec), and the
 	// successor's bootstrap list is written offline by the next pass
 	// (refreshLoneVoterOffline).
-	if err := r.watchdogLoneVoterNoEndpoint(ctx, q, placements); err != nil {
-		return err
+	if allowRollback {
+		if err := r.watchdogLoneVoterNoEndpoint(ctx, q, placements); err != nil {
+			logWorkflowDecision(ctx, decision)
+			return err
+		}
 	}
 
 	endpoints := passEndpoints(placements)
@@ -2064,9 +2069,14 @@ func (r *EtcdClusterReconciler) reconcileInPlaceHook(ctx context.Context, q *etc
 		return nil
 	}
 	if ml == nil {
-		return r.watchdogWithoutMemberList(ctx, q, cli, placements)
+		err = r.watchdogWithoutMemberList(ctx, q, cli, placements)
+	} else {
+		err = r.watchdogStalledSteps(ctx, q, cli, placements, ml.Members)
 	}
-	return r.watchdogStalledSteps(ctx, q, cli, placements, ml.Members)
+	if err != nil {
+		logWorkflowDecision(ctx, decision)
+	}
+	return err
 }
 
 // reasonStepAmbiguous is reported when members look like a stalled in-place

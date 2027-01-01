@@ -169,7 +169,7 @@ func (r *EtcdClusterReconciler) membershipDrift(ctx context.Context, q *etcdclus
 // destination the canary has not proven for the image and args the new
 // member would run.
 func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	all, placements []memberPlacement) error {
+	all, placements []memberPlacement) (bool, error) {
 
 	// Guard against stale snapshots: a spec change (e.g. a flip-back)
 	// queued behind this reconcile must not be fought by membership
@@ -178,7 +178,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// and compare generations; the next reconcile re-classifies.
 	var live etcdclusterv1alpha1.EtcdCluster
 	if err := r.freshReader().Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
-		return err
+		return false, err
 	}
 	logf.FromContext(ctx).Info("membership phase",
 		"snapshotGeneration", q.Generation, "snapshotMembers", q.Spec.Members,
@@ -186,12 +186,12 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		"liveGeneration", live.Generation, "liveMembers", live.Spec.Members,
 		"livePlacementTarget", len(live.Status.Placement.Target), "placements", len(placements))
 	if live.Generation != q.Generation {
-		return nil
+		return false, nil
 	}
 
 	cli, err := r.membershipProbe(ctx, q, placements)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = cli.Close() }()
 
@@ -201,8 +201,9 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// first. Safe: a down member contributes nothing, and its removal
 	// restores a fully healthy (smaller) quorum before the join proceeds.
 	// Healthy retirees keep join-first (ADR-0005/0021).
-	if err := r.removeUnreachableRetirees(ctx, q, cli, all, placements); err != nil {
-		return err
+	changed, err := r.removeUnreachableRetirees(ctx, q, cli, all, placements)
+	if err != nil {
+		return false, err
 	}
 
 	// Dead-predecessor exception of a same-plane replacement (#24,
@@ -219,7 +220,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// flight, so the first live record is the whole obligation.
 	ml, err := cli.MemberList(ctx)
 	if err != nil {
-		return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+		return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 	}
 	deadPred := ""
 	for _, p := range placements {
@@ -239,14 +240,15 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		// for a joiner a destination cannot place as pinned.
 		if pred != nil {
 			if err := r.gateDestination(ctx, q, all, p.DataPlane, p.Zone); err != nil {
-				return err
+				return false, err
 			}
 			if err := r.enforceableDestination(ctx, q, p); err != nil {
-				return err
+				return false, err
 			}
 			if err := r.shrinkMember(ctx, q, cli, pred, all, placements); err != nil {
-				return err
+				return false, err
 			}
+			changed = true
 		}
 		deadPred = p.SuccessorOf
 		break
@@ -268,20 +270,22 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		ml, err := cli.MemberList(cctx)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+			return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
 		if id, inFlight := drift.toPromote[p.Member]; inFlight {
 			if err := r.growMember(ctx, q, cli, p, id, ml); err != nil {
-				return err
+				return false, err
 			}
+			changed = true
 		} else if driftAdds(drift.toAdd, p.Member) {
 			if err := r.gateDestination(ctx, q, all, p.DataPlane, p.Zone); err != nil {
-				return err
+				return false, err
 			}
 			if err := r.growMember(ctx, q, cli, p, 0, ml); err != nil {
-				return err
+				return false, err
 			}
+			changed = true
 		}
 	}
 
@@ -291,15 +295,16 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		ml, err := cli.MemberList(cctx)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+			return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
 		if len(drift.toRemove) == 0 {
-			return nil
+			return changed, nil
 		}
 		if err := r.shrinkMember(ctx, q, cli, drift.toRemove[0], all, placements); err != nil {
-			return err
+			return false, err
 		}
+		changed = true
 	}
 }
 
@@ -325,13 +330,14 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 // An unreachable learner holds no vote and its removal shrinks nothing:
 // it leaves without a destination gate.
 func (r *EtcdClusterReconciler) removeUnreachableRetirees(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	cli quorumProbe, all, placements []memberPlacement) error {
+	cli quorumProbe, all, placements []memberPlacement) (bool, error) {
 
 	ml, err := cli.MemberList(ctx)
 	if err != nil {
-		return fmt.Errorf("listing members: %w", wrapMembershipError(err))
+		return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 	}
 	drift := classifyMembership(ml.Members, placements)
+	removed := false
 	for _, m := range drift.toRemove {
 		if memberReachable(ctx, cli, m) {
 			continue
@@ -364,12 +370,12 @@ func (r *EtcdClusterReconciler) removeUnreachableRetirees(ctx context.Context, q
 			}
 			for _, d := range gates {
 				if err := r.gateDestination(ctx, q, all, d.plane, d.zone); err != nil {
-					return err
+					return false, err
 				}
 			}
 			for _, add := range drift.toAdd {
 				if err := r.enforceableDestination(ctx, q, add); err != nil {
-					return err
+					return false, err
 				}
 			}
 			// A resumed learner (toPromote) is a joiner too (#15): its
@@ -378,16 +384,17 @@ func (r *EtcdClusterReconciler) removeUnreachableRetirees(ctx context.Context, q
 			for name := range drift.toPromote {
 				if p := placementOfMember(placements, name); p != nil {
 					if err := r.enforceableDestination(ctx, q, *p); err != nil {
-						return err
+						return false, err
 					}
 				}
 			}
 		}
 		if err := r.shrinkMember(ctx, q, cli, m, all, placements); err != nil {
-			return err
+			return false, err
 		}
+		removed = true
 	}
-	return nil
+	return removed, nil
 }
 
 // growMember runs the learner flow for one member: adopt the address of the

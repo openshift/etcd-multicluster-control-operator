@@ -238,11 +238,8 @@ func (r *EtcdClusterReconciler) warnOnTransition(q *etcdclusterv1alpha1.EtcdClus
 // post-flip), or a placement admission still converging (target holds a
 // plane current has not reached).
 func autoReplacementHeld(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) bool {
-	// A pending drift restart (#68) is the one disruption the quorum runs:
-	// the gate reads the durable record, never the DriftRolling
-	// condition's status, so a restart whose member's return is unproven
-	// is never leapfrogged by a replacement.
-	if driftRestartPending(q) {
+	// Durable records hold even when their status conditions are stale.
+	if held, _ := workflowDisruptionHeld(q); held {
 		return true
 	}
 	if successorInFlight(placements) {
@@ -325,6 +322,16 @@ func reportPendingDriftFloor(q *etcdclusterv1alpha1.EtcdCluster, snap *healthSna
 func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement,
 	status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot) {
+
+	r.evaluateAutoReplacement(ctx, q, placements, status, snap, true)
+}
+
+// evaluateAutoReplacement reports policy and evidence on both authorized
+// and held passes. Only the workflow's auto-replacement operation permits
+// dispatch after the evidence and debounce gates.
+func (r *EtcdClusterReconciler) evaluateAutoReplacement(ctx context.Context,
+	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement,
+	status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot, allowStart bool) {
 
 	log := logf.FromContext(ctx)
 	verdict := func(s metav1.ConditionStatus, reason, message string) {
@@ -481,6 +488,10 @@ func (r *EtcdClusterReconciler) reconcileAutoReplacement(ctx context.Context,
 			metav1.ConditionTrue, reasonAutoReplaceSuggested, "ReplacementRecommended",
 			"ReplacementRecommended: "+report)
 		verdict(metav1.ConditionTrue, reasonAutoReplaceSuggested, report)
+		return
+	}
+
+	if !allowStart {
 		return
 	}
 
