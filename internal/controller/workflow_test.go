@@ -61,7 +61,6 @@ func TestWorkflowPrecedence(t *testing.T) {
 		{"in-place still pending after drift release", workflowFacts{stage: workflowBeforeMembership, inPlacePending: true, driftChecked: true}, held},
 		{"early drift release allows membership", workflowFacts{stage: workflowBeforeMembership, driftChecked: true},
 			workflowDecision{state: workflowScaling, action: workflowStart, op: workflowOpMembership}},
-		{"prerequisite blocked", workflowFacts{blocked: true}, waitForWorkflow(workflowBlocked, requeuePKI)},
 		{"awaiting founder scheduling", workflowFacts{stage: workflowAfterHealth, awaitingScheduling: true},
 			waitForWorkflow(workflowProvisioning, requeuePKI)},
 		{"awaiting restore founder", workflowFacts{stage: workflowAfterHealth, restorePending: true},
@@ -89,7 +88,7 @@ func TestObservedWorkflow(t *testing.T) {
 			f.maintenanceHeld, f.healthy, f.successorInFlight, f.autoReplacementEligible = true, false, true, true
 		}, waitForWorkflow(workflowHeld, maintenanceStepRequeue)},
 		{"maintenance holds update drift and steady", func(f *workflowFacts) {
-			f.maintenanceHeld, f.maintenanceDue = true, true
+			f.maintenanceHeld = true
 		}, waitForWorkflow(workflowHeld, maintenanceStepRequeue)},
 		{"missing voting roster", func(f *workflowFacts) {
 			f.quorumUnknown, f.rosterUnmeasured, f.successorInFlight = true, true, true
@@ -113,13 +112,13 @@ func TestObservedWorkflow(t *testing.T) {
 			f.driftPending, f.healthy, f.autoReplacementEligible = true, false, true
 		}, held},
 		{"healthy quorum behind drift only checks return proof", func(f *workflowFacts) {
-			f.driftPending, f.membershipHeld, f.maintenanceDue = true, true, true
+			f.driftPending, f.membershipHeld = true, true
 		}, workflowDecision{state: workflowHeld, action: workflowResume, op: workflowOpDriftResolve, requeue: requeuePKI}},
 		{"late release skips cleanup", func(f *workflowFacts) {
-			f.membershipHeld, f.updateChecked, f.driftRollChecked, f.maintenanceDue = true, true, true, true
+			f.membershipHeld, f.updateChecked, f.driftRollChecked = true, true, true
 		}, held},
 		{"membership change consumes the disruption", func(f *workflowFacts) {
-			f.membershipChanged, f.autoReplacementEligible, f.maintenanceDue = true, true, true
+			f.membershipChanged, f.autoReplacementEligible = true, true
 		}, waitForWorkflow(workflowScaling, requeueSteady)},
 		{"degraded successor precedes new replacement", func(f *workflowFacts) {
 			f.healthy, f.successorInFlight, f.autoReplacementEligible = false, true, true
@@ -134,15 +133,11 @@ func TestObservedWorkflow(t *testing.T) {
 		{"healthy founder finishes restore", func(f *workflowFacts) {
 			f.restorePending, f.bootstrapped = true, false
 		}, workflowDecision{state: workflowRestoring, action: workflowResume, op: workflowOpFinishRestore, requeue: requeuePKI}},
-		{"update precedes drift and maintenance", func(f *workflowFacts) {
-			f.maintenanceDue = true
-		}, workflowDecision{state: workflowUpdating, action: workflowStart, op: workflowOpUpdate}},
-		{"drift precedes maintenance after a no-op update", func(f *workflowFacts) {
-			f.updateChecked, f.maintenanceDue = true, true
+		{"update precedes drift", func(*workflowFacts) {},
+			workflowDecision{state: workflowUpdating, action: workflowStart, op: workflowOpUpdate}},
+		{"drift follows a no-op update", func(f *workflowFacts) {
+			f.updateChecked = true
 		}, workflowDecision{state: workflowDriftRolling, action: workflowStart, op: workflowOpDrift}},
-		{"due maintenance", func(f *workflowFacts) {
-			f.updateChecked, f.driftRollChecked, f.maintenanceDue = true, true, true
-		}, workflowDecision{state: workflowMaintaining, action: workflowSteadyPass, op: workflowOpSteady}},
 		{"steady after no-op update and drift", func(f *workflowFacts) {
 			f.updateChecked, f.driftRollChecked = true, true
 		}, workflowDecision{state: workflowSteady, action: workflowSteadyPass, op: workflowOpSteady}},
@@ -181,7 +176,7 @@ func TestWorkflowDriftIntentHolds(t *testing.T) {
 			if got := decideWorkflow(facts); got != held {
 				t.Fatalf("degraded decision = %+v, want %+v", got, held)
 			}
-			facts.healthy, facts.allReady, facts.maintenanceDue = true, true, true
+			facts.healthy, facts.allReady = true, true
 			if got := decideWorkflow(facts); got.op != workflowOpDriftResolve || got.action != workflowResume {
 				t.Fatalf("healthy decision = %+v, want only drift resolution", got)
 			}

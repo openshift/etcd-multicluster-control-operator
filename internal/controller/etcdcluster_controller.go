@@ -730,7 +730,7 @@ func workflowDisruptionHeld(q *etcdclusterv1alpha1.EtcdCluster) (held bool, reas
 }
 
 func logBlockedWorkflow(ctx context.Context) {
-	logWorkflowDecision(ctx, decideWorkflow(workflowFacts{blocked: true}))
+	logWorkflowDecision(ctx, waitForWorkflow(workflowBlocked, 0))
 }
 
 func logWorkflowDecision(ctx context.Context, d workflowDecision) {
@@ -795,10 +795,6 @@ func (r *EtcdClusterReconciler) reconcilePostHealth(ctx context.Context, q *etcd
 				return res, err
 			}
 			facts.driftRollChecked = true
-			maintenance := q.Status.Maintenance
-			facts.maintenanceDue = (q.Spec.Backup.Storage.StorageType != "" && backupDue(q, r.now())) ||
-				(tuning.MaintenanceOf(q) == etcdclusterv1alpha1.MaintenanceAutomatic && q.Spec.Members >= 3 &&
-					(len(maintenance.PendingMembers) > 0 || maintenanceCheckDue(maintenance.LastCheckTime, r.maintenanceNow())))
 			continue
 		case workflowOpSteady:
 			r.publishHealthy(ctx, q, status, snap)
@@ -850,18 +846,20 @@ func (r *EtcdClusterReconciler) publishHealthWait(ctx context.Context, q *etcdcl
 		q.Status = *status
 		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionUnknown, reasonQuorumUnknown, health.verdict.Message)
 	case driftRestartPending(q):
-		if !health.allReady {
+		switch {
+		case !health.allReady:
 			r.reportDriftReturnWait(ctx, q, status)
+		case !snap.Healthy:
+			r.reportHeldDrift(ctx, q, placements, status)
+			r.publishUnhealthy(ctx, q, status, snap)
+			return ctrl.Result{RequeueAfter: requeue}, nil
 		}
 		r.publishDriftWait(ctx, q, status, snap, placements)
 	case !snap.Healthy:
 		if health.allReady {
 			r.reportHeldDrift(ctx, q, placements, status)
 		}
-		q.Status = *status
-		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
-			fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
-				snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
+		r.publishUnhealthy(ctx, q, status, snap)
 	case health.allReady:
 		r.reportSettledDrift(ctx, q, placements, status)
 		r.publishHealthy(ctx, q, status, snap)
@@ -873,6 +871,15 @@ func (r *EtcdClusterReconciler) publishHealthWait(ctx context.Context, q *etcdcl
 	}
 
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func (r *EtcdClusterReconciler) publishUnhealthy(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	status *etcdclusterv1alpha1.EtcdClusterStatus, snap *healthSnapshot) {
+
+	q.Status = *status
+	setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionFalse, "Unhealthy",
+		fmt.Sprintf("memberCount=%d learners=%d unstarted=%d unhealthyEndpoints=%d leader=%v",
+			snap.MemberCount, snap.Learners, snap.Unstarted, len(snap.Errors), snap.HasLeader))
 }
 
 func (r *EtcdClusterReconciler) reportDriftReturnWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,

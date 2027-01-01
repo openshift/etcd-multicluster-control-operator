@@ -30,7 +30,6 @@ const (
 	workflowScaling      workflowState = "Scaling"
 	workflowUpdating     workflowState = "Updating"
 	workflowDriftRolling workflowState = "DriftRolling"
-	workflowMaintaining  workflowState = "Maintaining"
 	workflowSteady       workflowState = "Steady"
 )
 
@@ -69,17 +68,17 @@ const (
 )
 
 type workflowFacts struct {
-	stage                     workflowStage
-	deleting, paused, blocked bool
+	stage            workflowStage
+	deleting, paused bool
 
 	maintenanceHeld, inPlacePending, driftPending    bool
 	driftChecked, membershipHeld, membershipChanged  bool
 	restorePending, awaitingScheduling, bootstrapped bool
 
-	probed, allReady, healthy                       bool
-	quorumLost, quorumUnknown, rosterUnmeasured     bool
-	successorInFlight, autoReplacementEligible      bool
-	updateChecked, driftRollChecked, maintenanceDue bool
+	probed, allReady, healthy                   bool
+	quorumLost, quorumUnknown, rosterUnmeasured bool
+	successorInFlight, autoReplacementEligible  bool
+	updateChecked, driftRollChecked             bool
 }
 
 type workflowDecision struct {
@@ -107,8 +106,6 @@ func decideWorkflow(f workflowFacts) workflowDecision {
 			return workflowDecision{state: workflowHeld, action: workflowResume, op: workflowOpMaintenanceGate}
 		}
 		return waitForWorkflow(workflowHeld, maintenanceStepRequeue)
-	case f.blocked:
-		return waitForWorkflow(workflowBlocked, requeuePKI)
 	}
 
 	switch f.stage {
@@ -186,8 +183,6 @@ func decideObservedWorkflow(f workflowFacts) workflowDecision {
 		return workflowDecision{state: workflowUpdating, action: workflowStart, op: workflowOpUpdate}
 	case !f.driftRollChecked:
 		return workflowDecision{state: workflowDriftRolling, action: workflowStart, op: workflowOpDrift}
-	case f.maintenanceDue:
-		return workflowDecision{state: workflowMaintaining, action: workflowSteadyPass, op: workflowOpSteady}
 	default:
 		return workflowDecision{state: workflowSteady, action: workflowSteadyPass, op: workflowOpSteady}
 	}
