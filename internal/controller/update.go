@@ -739,6 +739,9 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 		// is visible however the pass ends.
 		done, err := r.rollInPlace(ctx, q, placements, reason)
 		if err != nil {
+			if errors.Is(err, errInPlaceDeleteWaiting) {
+				return ctrl.Result{RequeueAfter: patchDeleteInterval}, nil
+			}
 			// A refused rollback keeps its own verdict (#15 RC): the member
 			// froze on its target, no step was rolled back, and the durable
 			// reason must not read as an ordinary gate failure.
@@ -762,6 +765,9 @@ func (r *EtcdClusterReconciler) reconcileUpdate(ctx context.Context, q *etcdclus
 	case replace:
 		done, err := r.rollReplace(ctx, q, placements, status)
 		if err != nil {
+			if requeue := r.reportReplacementWait(ctx, q, err); requeue > 0 {
+				return ctrl.Result{RequeueAfter: requeue}, nil
+			}
 			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, "HealthGateFailed", err.Error())
 			return ctrl.Result{}, err
 		}
@@ -1415,7 +1421,7 @@ func (r *EtcdClusterReconciler) driveRetargetedSuccessor(ctx context.Context, q 
 		return nil
 	}
 	baseline := idsOfNames(ml.Members, names)
-	ok, why := r.gateObserveOn(ctx, q, cli, remote, p, baseline, qm.Spec.Image, "", qm.Spec.EffectiveConfig)
+	ok, why, _ := r.gateObserveOn(ctx, q, cli, remote, p, baseline, qm.Spec.Image, "", qm.Spec.EffectiveConfig)
 	if !ok {
 		msg := fmt.Sprintf(
 			"the replacement target moved while successor %s was already a promoted voter; it is not deleted from Kubernetes before its Raft membership is safely removed, so its step completes first (currently: %s), and the roll continues toward the new target once it settles",
@@ -1580,8 +1586,10 @@ func (r *EtcdClusterReconciler) abortSuccessors(ctx context.Context, q *etcdclus
 func (r *EtcdClusterReconciler) replacing(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	format string, args ...any) {
 
-	setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, reasonReplacing,
-		fmt.Sprintf("Replacing members to reach %s: %s", q.Spec.Image, fmt.Sprintf(format, args...)))
+	msg := fmt.Sprintf("Replacing members to reach %s: %s", q.Spec.Image, fmt.Sprintf(format, args...))
+	if !conditionStands(q, conditionUpdating, metav1.ConditionTrue, reasonReplacing, msg) {
+		setCondition(ctx, r, q, conditionUpdating, metav1.ConditionTrue, reasonReplacing, msg)
+	}
 }
 
 // settledPlacements returns the placements the roll converges on: the
@@ -1695,10 +1703,9 @@ type quorumProbe interface {
 // gateCadence bounds one member's health gate: the reconciler's fields
 // when set (tests shrink them so a failing gate returns quickly), the
 // package defaults otherwise. The timeout is also the in-place step's
-// deadline (stepDeadlinePassed); the interval is only the blocking gates'
-// poll.
+// deadline (stepDeadlinePassed); the replacement gate requeues at the interval.
 func (r *EtcdClusterReconciler) gateCadence() (timeout, interval time.Duration) {
-	if r.updateGateTimeout > 0 {
+	if r.updateGateTimeout != 0 {
 		timeout = r.updateGateTimeout
 	} else {
 		timeout = updateGateTimeout
@@ -1751,12 +1758,11 @@ func (r *EtcdClusterReconciler) rollInPlace(ctx context.Context, q *etcdclusterv
 // When every member is on the target and gated in one pass the roll is done.
 //
 // "One member per pass" means one member ACTED ON per pass:
-// replaceMemberForPatch's delete, the wait for the delete to finish and the
-// create of the successor carrying replaced-from normally all happen inside
-// the one pass. That is the fast path, not the safety argument (#56): the
-// step persists its intent on the quorum before its first destructive write,
-// and a pass that ended between the delete and the create is finished by the
-// next pass's recoverInPlaceIntent — before the projection, which would
+// replaceMemberForPatch deletes the predecessor and creates the successor
+// carrying replaced-from as soon as the name is free. The step persists its
+// intent on the quorum before its first destructive write (#56). When the
+// finalizer is still running, recoverInPlaceIntent finishes a later pass
+// before the projection, which would
 // otherwise recreate the Member as a plain shell without replaced-from and
 // let the join-wipe delete the retained WAL as stale.
 //
@@ -1860,6 +1866,9 @@ func (r *EtcdClusterReconciler) rollInPlaceStep(ctx context.Context, q *etcdclus
 		r.record(q, "Normal", "MemberUpdating", fmt.Sprintf("Updating member %s to %s", m.p.Member, q.Spec.Image))
 		if err := r.replaceMemberForPatchJudged(ctx, q, m.remote, m.p.DataPlane, m.p.Member,
 			q.Spec.Image, targetConfig, m.qm.UID); err != nil {
+			if errors.Is(err, errInPlaceDeleteWaiting) {
+				r.rolling(ctx, q, why, "waiting for member %s to finish deletion", m.p.Member)
+			}
 			return false, fmt.Errorf("replacing Member %s: %w", m.p.Member, err)
 		}
 		r.startSuccessor(ctx, q, cli, m.remote, m.p)
@@ -3038,7 +3047,7 @@ func (r *EtcdClusterReconciler) replaceMemberInPlace(ctx context.Context, q *etc
 	if err := remote.Delete(ctx, &live, client.Preconditions{UID: &live.UID}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting Member %s: %w", member, err)
 	}
-	if err := awaitMemberGone(ctx, remote, key, member); err != nil {
+	if err := r.awaitMemberGone(ctx, remote, key); err != nil {
 		return err
 	}
 	if r.afterInPlaceDelete != nil {
@@ -3214,32 +3223,66 @@ func (r *EtcdClusterReconciler) refreshBootstrapList(ctx context.Context, q *etc
 	return nil
 }
 
-// awaitMemberGone waits for a deleted Member to disappear: its finalizer
-// must release the retained data before the successor can adopt it.
-// Bounded; past the bound the error names the finalizer.
-func awaitMemberGone(ctx context.Context, remote client.Client, key client.ObjectKey, member string) error {
-	deadline := time.Now().Add(patchDeleteTimeout)
-	for {
-		var probe memberv1alpha1.Member
-		err := remote.Get(ctx, key, &probe)
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("reading Member %s during deletion: %w", member, err)
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("member %s did not disappear within %s: its data-retention finalizer may be stuck",
-				member, patchDeleteTimeout)
-		}
-		time.Sleep(patchDeleteInterval)
+var errInPlaceDeleteWaiting = errors.New("waiting for the in-place predecessor's deletion")
+
+// awaitMemberGone checks whether the predecessor's finalizer released the
+// retained data. Recovery resumes from the intent if the name is still held.
+func (r *EtcdClusterReconciler) awaitMemberGone(ctx context.Context, remote client.Client, key client.ObjectKey) error {
+	var probe memberv1alpha1.Member
+	err := remote.Get(ctx, key, &probe)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading Member %s during deletion: %w", key.Name, err)
+	default:
+		return r.inPlaceDeleteWait(&probe)
 	}
 }
 
-// gateMember waits until the rolled member is back and the quorum is
-// healthy again: gateObserve, polled until it holds or the gate's budget is
-// spent. The replacement engine's gates block this way; the in-place step
-// machine observes once per pass instead (rollInPlaceStep, ADR-0044).
+func (r *EtcdClusterReconciler) inPlaceDeleteWait(m *memberv1alpha1.Member) error {
+	timeout := r.patchDeleteTimeout
+	if timeout <= 0 {
+		timeout = patchDeleteTimeout
+	}
+	if !m.DeletionTimestamp.IsZero() && time.Now().After(m.DeletionTimestamp.Add(timeout)) {
+		return fmt.Errorf("member %s did not disappear within %s: its data-retention finalizer may be stuck",
+			m.Name, timeout)
+	}
+	return errInPlaceDeleteWaiting
+}
+
+type errGateWaiting struct {
+	member  string
+	why     string
+	requeue time.Duration
+}
+
+func (e *errGateWaiting) Error() string {
+	return fmt.Sprintf("waiting for member %s: %s", e.member, e.why)
+}
+
+func (r *EtcdClusterReconciler) reportReplacementWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, err error) time.Duration {
+	if wait, ok := errors.AsType[*errGateWaiting](err); ok {
+		r.replacing(ctx, q, "%s", wait.Error())
+		return wait.requeue
+	}
+	return 0
+}
+
+// memberGateStarted uses the timestamp of the member the gate is judging.
+// The condition anchors the wait when the member has no observed timestamp.
+func memberGateStarted(q *etcdclusterv1alpha1.EtcdCluster, condition string, created metav1.Time) time.Time {
+	if !created.IsZero() {
+		return created.Time
+	}
+	if c := meta.FindStatusCondition(q.Status.Conditions, condition); c != nil {
+		return c.LastTransitionTime.Time
+	}
+	return time.Time{}
+}
+
+// gateMember observes whether the rolled member is back and the quorum is healthy.
 func (r *EtcdClusterReconciler) gateMember(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
 	baseline []uint64, targetImage string) error {
@@ -3264,17 +3307,16 @@ func (r *EtcdClusterReconciler) gateMemberOn(ctx context.Context, q *etcdcluster
 	baseline []uint64, targetImage, expectedVersion string,
 	targetConfig *memberv1alpha1.MemberEffectiveConfig) error {
 
-	timeout, interval := r.gateCadence()
-	deadline := time.Now().Add(timeout)
-	why := "no observation was made"
-	for time.Now().Before(deadline) {
-		var ok bool
-		if ok, why = r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig); ok {
-			return nil
-		}
-		time.Sleep(interval)
+	ok, why, created := r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
+	if ok {
+		return nil
 	}
-	return fmt.Errorf("member %s did not become healthy on %s within %s: %s", p.Member, targetImage, timeout, why)
+	timeout, interval := r.gateCadence()
+	started := memberGateStarted(q, conditionUpdating, created)
+	if timeout <= 0 || (!started.IsZero() && time.Now().After(started.Add(timeout))) {
+		return fmt.Errorf("member %s did not become healthy on %s within %s: %s", p.Member, targetImage, timeout, why)
+	}
+	return &errGateWaiting{member: p.Member, why: why, requeue: interval}
 }
 
 // gateObserve is ONE observation of the member gate: it reads the member
@@ -3308,7 +3350,8 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 	if err != nil {
 		return false, fmt.Sprintf("the target effective configuration is not resolvable: %v", err)
 	}
-	return r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
+	ok, why, _ := r.gateObserveOn(ctx, q, cli, remote, p, baseline, targetImage, expectedVersion, targetConfig)
+	return ok, why
 }
 
 // gateObserveOn is gateObserve against an explicit expected version and
@@ -3318,32 +3361,32 @@ func (r *EtcdClusterReconciler) gateObserve(ctx context.Context, q *etcdclusterv
 func (r *EtcdClusterReconciler) gateObserveOn(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, remote client.Client, p memberPlacement,
 	baseline []uint64, targetImage, expectedVersion string,
-	targetConfig *memberv1alpha1.MemberEffectiveConfig) (bool, string) {
+	targetConfig *memberv1alpha1.MemberEffectiveConfig) (bool, string, metav1.Time) {
 
 	var qm memberv1alpha1.Member
 	if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
-		return false, fmt.Sprintf("the Member is not readable: %v", err)
+		return false, fmt.Sprintf("the Member is not readable: %v", err), metav1.Time{}
 	}
 	cctx, cancel := etcdCallCtx(ctx)
 	ml, err := cli.MemberList(cctx)
 	cancel()
 	if err != nil {
-		return false, fmt.Sprintf("the quorum's members are not listable: %v", err)
+		return false, fmt.Sprintf("the quorum's members are not listable: %v", err), qm.CreationTimestamp
 	}
 	snap := snapshotOf(ctx, cli, len(baseline), memberListEndpoints(ml))
 	if snap.MemberListErr != nil {
-		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr)
+		return false, fmt.Sprintf("the quorum is not probeable: %v", snap.MemberListErr), qm.CreationTimestamp
 	}
 	// Two raft members advertising one client endpoint (#15 RC): the
 	// snapshot's per-endpoint answers could be credited to either member,
 	// so the gate never infers one member's health from another's answer
 	// — it fails closed instead.
 	if aliasedClientEndpoint(ml.Members) {
-		return false, "two raft members share one client endpoint; the gate never infers one member's health from another's answer"
+		return false, "two raft members share one client endpoint; the gate never infers one member's health from another's answer", qm.CreationTimestamp
 	}
 	why := gateUnmet(&qm, memberByName(ml.Members, p.Member), snap, memberIDsOf(ml.Members), baseline,
 		targetImage, expectedVersion, targetConfig)
-	return why == "", why
+	return why == "", why, qm.CreationTimestamp
 }
 
 // aliasedClientEndpoint reports whether two members of the live raft

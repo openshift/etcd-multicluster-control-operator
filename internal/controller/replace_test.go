@@ -636,6 +636,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 	})
 
 	It("stops the roll and holds the applied state back when the successor's gate can never pass", func() {
+		r.updateGateTimeout = time.Hour
 		for i := 1; i <= 3; i++ {
 			pc := newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
 			pc.settle = settleOn(repOldImage) // the successor never comes up on the target image
@@ -648,7 +649,23 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
 
-		_, _, err = runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11)))
+		overlap := probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11))
+		_, res, err := runPass(overlap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(r.updateGateInterval))
+		Expect(updating().Reason).To(Equal(reasonReplacing))
+		Expect(updating().Message).To(ContainSubstring("waiting for member " + succ(1)))
+		Expect(liveQuorum().Status.Placement.Current).To(Equal(current))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
+
+		pc := remote["eqo-"+plane(1)]
+		var successor memberv1alpha1.Member
+		key := client.ObjectKey{Namespace: planeNS(fixtureNamespace, repQuorum), Name: succ(1)}
+		Expect(pc.Get(ctx, key, &successor)).To(Succeed())
+		successor.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+		Expect(pc.Update(ctx, &successor)).To(Succeed())
+
+		_, _, err = runPass(overlap)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("health gate failed for " + succ(1)))
 

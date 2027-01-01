@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -33,7 +34,11 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awsnlb"
@@ -502,5 +507,172 @@ func TestConcurrencyDataplaneCacheSamePlaneMiss(t *testing.T) {
 	cache.mu.Unlock()
 	if cached.client != first.client {
 		t.Fatal("cache does not hold the client returned to both callers")
+	}
+}
+
+// TestConcurrencyLearnerGates fills controller-runtime's eight workers with
+// stalled promotions before queuing a healthy quorum. The fake RPC barrier
+// makes the overlap deterministic. All eight learners remain unpromoted.
+func TestConcurrencyLearnerGates(t *testing.T) {
+	const (
+		workers = 8
+		healthy = "gate-healthy"
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	entered := make(chan string, workers)
+	release := make(chan struct{})
+	var hubObjects, planeObjects []client.Object
+	placements := map[string][]memberPlacement{}
+	probes := map[string]*nonblockingProbe{}
+	quorums := make([]*etcdclusterv1alpha1.EtcdCluster, 0, workers+1)
+	for i := range workers + 1 {
+		name, size := healthy, int32(1)
+		waiting := i < workers
+		if waiting {
+			name, size = fmt.Sprintf("gate-wait-%d", i), 3
+		}
+		q := gateTestQuorum(name, size)
+		quorums = append(quorums, q)
+		hubObjects = append(hubObjects, q)
+		probe := &nonblockingProbe{leader: 1}
+		probes[name] = probe
+		for j := 1; j <= int(size); j++ {
+			p, m, raft := gateTestMember(q, j)
+			placements[name] = append(placements[name], p)
+			planeObjects = append(planeObjects, m)
+			if j < 3 {
+				probe.members = append(probe.members, raft)
+			}
+			if j == 2 {
+				raft.IsLearner = true
+				hubObjects = append(hubObjects, gateTestSecrets(q, m.Name)...)
+			}
+		}
+		if waiting {
+			probe.promoteErr = errors.New("learner is still catching up")
+			probe.promoting = func(ctx context.Context) {
+				entered <- name
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}
+	r, _ := newGateTestReconciler(t, hubObjects, planeObjects)
+	r.MaxConcurrentReconciles = workers
+	r.scaleGateInterval = time.Minute
+	r.buildMembershipProbe = func(_ context.Context, q *etcdclusterv1alpha1.EtcdCluster, _ []memberPlacement) (quorumProbe, error) {
+		return probes[q.Name], nil
+	}
+	r.buildQuorumProbe = func(_ context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+		return probes[q.Name], nil
+	}
+
+	type completion struct {
+		name string
+		res  reconcile.Result
+		err  error
+	}
+	completed := make(chan completion, workers+1)
+	options := r.controllerOptions()
+	options.SkipNameValidation = new(true)
+	options.RecoverPanic = new(false)
+	options.Reconciler = reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		var q etcdclusterv1alpha1.EtcdCluster
+		err := r.Get(ctx, req.NamespacedName, &q)
+		var res reconcile.Result
+		if err == nil {
+			ps := placements[q.Name]
+			var handled, changed bool
+			handled, res, changed, err = r.reconcileMembershipPhase(ctx, &q, ps)
+			if err == nil && !handled {
+				health := r.observeHealth(ctx, &q, ps)
+				res, err = r.reconcilePostHealth(ctx, &q, ps, &health, false, false, changed)
+			}
+		}
+		completed <- completion{name: req.Name, res: res, err: err}
+		return res, err
+	})
+	ctrl, err := crcontroller.NewUnmanaged("concurrency-learner-gates", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan event.GenericEvent, len(quorums))
+	if err := ctrl.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- ctrl.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Error("controller did not shut down")
+		}
+	})
+
+	for _, q := range quorums[:workers] {
+		events <- event.GenericEvent{Object: q}
+	}
+	started := map[string]bool{}
+	for range workers {
+		select {
+		case name := <-entered:
+			started[name] = true
+		case got := <-completed:
+			t.Fatalf("pass returned before all workers reached promotion: %+v", got)
+		case <-ctx.Done():
+			t.Fatalf("only %d workers reached their learner gate", len(started))
+		}
+	}
+	events <- event.GenericEvent{Object: quorums[workers]}
+	close(release)
+
+	finished := map[string]bool{}
+	for range quorums {
+		select {
+		case got := <-completed:
+			finished[got.name] = true
+			want := r.scaleGateInterval
+			if got.name == healthy {
+				want = requeueSteady
+			}
+			if got.err != nil || got.res.RequeueAfter != want {
+				t.Fatalf("%s: got %+v (err=%v), want requeue after %s", got.name, got.res, got.err, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("passes finished before the learner requeue: %v", finished)
+		}
+	}
+	assertLearnerGateStatuses(t, ctx, r, quorums, probes, healthy)
+}
+
+func assertLearnerGateStatuses(t *testing.T, ctx context.Context, r *EtcdClusterReconciler,
+	quorums []*etcdclusterv1alpha1.EtcdCluster, probes map[string]*nonblockingProbe, healthy string) {
+
+	t.Helper()
+	for _, q := range quorums {
+		var live etcdclusterv1alpha1.EtcdCluster
+		if err := r.Get(ctx, client.ObjectKeyFromObject(q), &live); err != nil {
+			t.Fatal(err)
+		}
+		if q.Name == healthy {
+			if !meta.IsStatusConditionTrue(live.Status.Conditions, conditionQuorumHealthy) {
+				t.Fatalf("healthy quorum failed to converge: %+v", live.Status.Conditions)
+			}
+		} else {
+			probe := probes[q.Name]
+			if !meta.IsStatusConditionTrue(live.Status.Conditions, conditionScaling) ||
+				probe.promotes != 1 || probe.adds != 0 || !probe.members[1].IsLearner {
+				t.Fatalf("%s did not stay at its learner gate: conditions=%+v probe=%+v", q.Name, live.Status.Conditions, probe)
+			}
+		}
 	}
 }

@@ -238,6 +238,10 @@ type EtcdClusterReconciler struct {
 	updateGateTimeout  time.Duration
 	updateGateInterval time.Duration
 
+	scaleGateTimeout   time.Duration
+	scaleGateInterval  time.Duration
+	patchDeleteTimeout time.Duration
+
 	// updatePortTimeout bounds the in-place step's wait for a successor's
 	// Service to publish its peer NodePort. Zero uses peerPortTimeout.
 	updatePortTimeout time.Duration
@@ -496,6 +500,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Repair joined members' bootstrap lists even while a drift restart
 	// holds the rollback watchdog. A rollback ends the pass with its verdict.
 	if err := r.reconcileInPlaceHook(ctx, &quorum, placements); err != nil {
+		if errors.Is(err, errInPlaceDeleteWaiting) {
+			return ctrl.Result{RequeueAfter: patchDeleteInterval}, nil
+		}
 		log.Error(err, "In-place roll recovery stopped the pass")
 		return ctrl.Result{}, err
 	}
@@ -766,7 +773,11 @@ func (r *EtcdClusterReconciler) reconcilePostHealth(ctx context.Context, q *etcd
 			r.reconcileAutoReplacement(ctx, q, placements, status, snap)
 		case workflowOpDriveSuccessor:
 			if err := r.driveInFlightSuccessor(ctx, q, placements, status); err != nil {
-				logf.FromContext(ctx).Error(err, "Failed to drive the in-flight replacement")
+				if requeue := r.reportReplacementWait(ctx, q, err); requeue > 0 {
+					decision.requeue = requeue
+				} else {
+					logf.FromContext(ctx).Error(err, "Failed to drive the in-flight replacement")
+				}
 			}
 			mirrorCondition(q, status, conditionUpdating)
 		case workflowOpDriftResolve:
@@ -989,9 +1000,14 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	if held, _ := workflowDisruptionHeld(q); held {
 		return false, ctrl.Result{}, false, nil
 	}
+	active := activePlacements(placements)
+	if scalingStabilization(q) != nil {
+		changed, err := r.reconcileMembership(ctx, q, placements, active)
+		return r.finishMembershipPhase(ctx, q, changed, err)
+	}
 	log := logf.FromContext(ctx)
 	key := clusterKey(q)
-	drift, err := r.membershipDrift(ctx, q, activePlacements(placements))
+	drift, err := r.membershipDrift(ctx, q, active)
 	if err != nil {
 		// The fall-through is safe for founders only (#15): the projection
 		// phase below runs the destination gate itself for every member a
@@ -1046,8 +1062,26 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 	announceMembershipAttempt(ctx, r, q,
 		fmt.Sprintf("aligning membership with the target placement: %d to add, %d to remove, %d learners to promote",
 			len(drift.toAdd), len(drift.toRemove), len(drift.toPromote)))
-	changed, err = r.reconcileMembership(ctx, q, placements, activePlacements(placements))
+	changed, err = r.reconcileMembership(ctx, q, placements, active)
+	return r.finishMembershipPhase(ctx, q, changed, err)
+}
+
+func (r *EtcdClusterReconciler) finishMembershipPhase(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	changed bool, err error) (bool, ctrl.Result, bool, error) {
+
+	key := clusterKey(q)
 	if err != nil {
+		if errors.Is(err, errScaleWaiting) {
+			reason, msg := "AwaitingLearner", "Waiting for the joining learner to start and be promoted"
+			if errors.Is(err, errScaleStabilizing) {
+				reason, msg = reasonScaleStabilizing, "Waiting for the quorum to stabilize after member removal"
+			}
+			if !conditionStands(q, conditionScaling, metav1.ConditionTrue, reason, msg) {
+				setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reason, msg)
+			}
+			_, interval := r.scaleGateCadence()
+			return true, ctrl.Result{RequeueAfter: interval}, false, nil
+		}
 		if errors.Is(err, errAwaitingScheduling) {
 			setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, "AwaitingScheduling",
 				"Waiting for a joining member's pod to be scheduled and its Service to publish its peer NodePort")
@@ -1069,7 +1103,15 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 				fmt.Sprintf("membership change refused by an unhealthy quorum (%v); retrying in %s", err, delay))
 			return true, ctrl.Result{RequeueAfter: delay}, false, nil
 		}
-		log.Error(err, "Membership change failed")
+		logf.FromContext(ctx).Error(err, "Membership change failed")
+		if scalingStabilization(q) != nil {
+			// Keep the checkpoint across error backoff, so a failed
+			// stabilization cannot authorize the next membership step.
+			if !conditionStands(q, conditionScaling, metav1.ConditionTrue, reasonScaleStabilizing, err.Error()) {
+				setCondition(ctx, r, q, conditionScaling, metav1.ConditionTrue, reasonScaleStabilizing, err.Error())
+			}
+			return true, ctrl.Result{}, false, err
+		}
 		// One standing outcome per error (#15): a repeated identical
 		// failure writes nothing, so no resourceVersion bump re-enqueues
 		// the watch and the returned error's rate-limited retry is the
@@ -1080,6 +1122,12 @@ func (r *EtcdClusterReconciler) reconcileMembershipPhase(ctx context.Context,
 		return true, ctrl.Result{}, false, err
 	}
 	r.membershipBackoff.reset(key)
+	if scalingStabilization(q) != nil {
+		if changed {
+			setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Stabilized", "The quorum stabilized after member removal")
+		}
+		return true, ctrl.Result{RequeueAfter: requeuePKI}, false, nil
+	}
 	setCondition(ctx, r, q, conditionScaling, metav1.ConditionFalse, "Completed",
 		"membership matches the target placement")
 	return false, ctrl.Result{}, changed, nil
@@ -1104,6 +1152,8 @@ const reasonAwaitingEarnedBootstrap = "AwaitingEarnedBootstrap"
 var membershipScalingReasons = map[string]bool{
 	"Scaling":                        true,
 	"AwaitingScheduling":             true,
+	"AwaitingLearner":                true,
+	reasonScaleStabilizing:           true,
 	"AwaitingDestinationProbe":       true,
 	"AwaitingDestinationEnforcement": true,
 	reasonAwaitingHealthyQuorum:      true,
@@ -1505,6 +1555,9 @@ func (r *EtcdClusterReconciler) beforeResolution(ctx context.Context, q *etcdclu
 	logWorkflowDecision(ctx, decision)
 	pinnedHold := false
 	requeue, err := r.recoverInPlaceIntentReporting(ctx, q, &pinnedHold)
+	if errors.Is(err, errInPlaceDeleteWaiting) {
+		return false, ctrl.Result{RequeueAfter: patchDeleteInterval}, nil
+	}
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to recover an interrupted in-place replacement")
 		return false, ctrl.Result{}, err

@@ -26,6 +26,8 @@ import (
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -44,6 +46,32 @@ const (
 // so there is no node address to adopt and register as the learner's peer URL
 // yet. The caller requeues instead of treating it as a failure.
 var errAwaitingScheduling = errors.New("waiting for the joining member's pod to be scheduled and its Service to publish its peer NodePort")
+
+var (
+	errScaleWaiting     = errors.New("waiting for membership to converge")
+	errScaleStabilizing = fmt.Errorf("waiting for the quorum to stabilize after member removal: %w", errScaleWaiting)
+)
+
+const reasonScaleStabilizing = "AwaitingQuorumStabilization"
+
+func scalingStabilization(q *etcdclusterv1alpha1.EtcdCluster) *metav1.Condition {
+	c := meta.FindStatusCondition(q.Status.Conditions, conditionScaling)
+	if c != nil && c.Status == metav1.ConditionTrue && c.Reason == reasonScaleStabilizing {
+		return c
+	}
+	return nil
+}
+
+func (r *EtcdClusterReconciler) scaleGateCadence() (timeout, interval time.Duration) {
+	timeout, interval = scaleGateTimeout, scaleGateInterval
+	if r.scaleGateTimeout > 0 {
+		timeout = r.scaleGateTimeout
+	}
+	if r.scaleGateInterval > 0 {
+		interval = r.scaleGateInterval
+	}
+	return timeout, interval
+}
 
 // membershipDrift is the difference between live etcd membership and the
 // expected member set (the target placement).
@@ -189,6 +217,12 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		return false, nil
 	}
 
+	if c := scalingStabilization(q); c != nil {
+		// Finish the removal gate before the next membership step. The
+		// next pass observes fresh placement and admission evidence.
+		err := r.checkScaleStabilization(ctx, q, placements, c)
+		return err == nil, err
+	}
 	cli, err := r.membershipProbe(ctx, q, placements)
 	if err != nil {
 		return false, err
@@ -218,7 +252,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	// every pass until the flip, so the grow loop is never tempted to
 	// re-add it at its dead address. At most one replacement is ever in
 	// flight, so the first live record is the whole obligation.
-	ml, err := cli.MemberList(ctx)
+	ml, err := listScaleMembers(ctx, cli)
 	if err != nil {
 		return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 	}
@@ -259,11 +293,14 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 		}
 	}
 
-	// Grow (resume interrupted learners first, then new members). A member
-	// the quorum does not hold yet is placed onto its destination only
-	// behind the destination gate (#15 CY): the shell projection and the
-	// learner registration that follow both run after the plane proves it
-	// can run what the joiner would run.
+	promoted, err := r.resumeLearners(ctx, q, cli, ml, placements)
+	if err != nil {
+		return false, err
+	}
+	changed = changed || promoted
+
+	// A new join starts behind the destination gate (#15 CY): shell
+	// projection and learner registration wait for the plane's proof.
 	for i := range placements {
 		p := &placements[i]
 		cctx, cancel := etcdCallCtx(ctx)
@@ -273,12 +310,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 			return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 		}
 		drift := classifyMembership(ml.Members, placements)
-		if id, inFlight := drift.toPromote[p.Member]; inFlight {
-			if err := r.growMember(ctx, q, cli, p, id, ml); err != nil {
-				return false, err
-			}
-			changed = true
-		} else if driftAdds(drift.toAdd, p.Member) {
+		if driftAdds(drift.toAdd, p.Member) {
 			if err := r.gateDestination(ctx, q, all, p.DataPlane, p.Zone); err != nil {
 				return false, err
 			}
@@ -308,6 +340,33 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 	}
 }
 
+// Resume any registered learner before starting a new join or an ordinary
+// retirement. Dead retirees and predecessors are handled first.
+func (r *EtcdClusterReconciler) resumeLearners(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	cli quorumProbe, ml *clientv3.MemberListResponse, placements []memberPlacement) (bool, error) {
+
+	promoted := false
+	drift := classifyMembership(ml.Members, placements)
+	for i := range placements {
+		p := &placements[i]
+		id, inFlight := drift.toPromote[p.Member]
+		if !inFlight {
+			continue
+		}
+		if err := r.growMember(ctx, q, cli, p, id, ml); err != nil {
+			return false, err
+		}
+		promoted = true
+		var err error
+		ml, err = listScaleMembers(ctx, cli)
+		if err != nil {
+			return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
+		}
+		drift = classifyMembership(ml.Members, placements)
+	}
+	return promoted, nil
+}
+
 // removeUnreachableRetirees runs the dead-retiree exception to join-first
 // ordering (ADR-0005/0021): etcd refuses to add members while a voting
 // member is down, so an unreachable member the expected set holds nowhere
@@ -332,7 +391,7 @@ func (r *EtcdClusterReconciler) reconcileMembership(ctx context.Context, q *etcd
 func (r *EtcdClusterReconciler) removeUnreachableRetirees(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
 	cli quorumProbe, all, placements []memberPlacement) (bool, error) {
 
-	ml, err := cli.MemberList(ctx)
+	ml, err := listScaleMembers(ctx, cli)
 	if err != nil {
 		return false, fmt.Errorf("listing members: %w", wrapMembershipError(err))
 	}
@@ -464,73 +523,92 @@ func (r *EtcdClusterReconciler) growMember(ctx context.Context, q *etcdclusterv1
 	// the data planes. A started learner is already catching up on live
 	// data and keeps it.
 
+	members := ml.Members
 	if learnerID == 0 {
 		cctx, cancel := etcdCallCtx(ctx)
 		resp, err := cli.MemberAddAsLearner(cctx, []string{memberPeerURL(*p)})
 		cancel()
 		if err != nil {
-			// A crash between add and classify surfaces as a duplicate
-			// peer URL: adopt the existing learner instead of failing.
-			if existing := findLearnerByPeerURL(ml.Members, memberPeerURL(*p)); existing != nil {
-				learnerID = existing.ID
-			} else {
-				if wrapped := wrapMembershipError(err); wrapped != err {
-					// An unhealthy-cluster refusal (#31): pace the retry
-					// through the backoff instead of erroring out.
-					return fmt.Errorf("%w: adding learner %s: %w", errMembershipBackoff, member, err)
-				}
-				return fmt.Errorf("adding learner %s: %w", member, err)
+			// The add may have committed even though the reply was lost.
+			fresh, listErr := listScaleMembers(ctx, cli)
+			if listErr != nil {
+				return fmt.Errorf("adding learner %s: %w (re-listing membership: %v)", member, wrapMembershipError(err), listErr)
 			}
+			existing := findLearnerByPeerURL(fresh.Members, memberPeerURL(*p))
+			if existing == nil {
+				return fmt.Errorf("adding learner %s: %w", member, wrapMembershipError(err))
+			}
+			learnerID, members = existing.ID, fresh.Members
 		} else {
 			learnerID = resp.Member.ID
+			if len(resp.Members) > 0 {
+				members = resp.Members
+			}
 		}
 		r.record(q, "Normal", "MemberJoining", fmt.Sprintf("Member %s registered as learner", member))
 	}
 
-	// Joining member: current voters plus itself, state "existing" — the
-	// configuration etcdctl member add prints for joiners.
-	initialCluster := voterPeers(ml.Members)
-	initialCluster = append(initialCluster, memberv1alpha1.MemberPeer{
+	// Joining member: current voters plus itself, state "existing".
+	initialCluster := append(voterPeers(members), memberv1alpha1.MemberPeer{
 		Name: member, PeerURL: memberPeerURL(*p),
 	})
-	if err := r.projectMember(ctx, q, etcdclusterv1alpha1.DataplaneReference{Name: p.DataPlane}, *p,
-		initialCluster, clusterStateExisting, true, ""); err != nil {
+	if err := r.projectMember(ctx, q, ref, *p, initialCluster, clusterStateExisting, true, ""); err != nil {
 		return err
 	}
 
-	// Gate: the learner starts (name appears), then promote until etcd
-	// accepts — it enforces the catch-up requirement server-side.
-	deadline := time.Now().Add(scaleGateTimeout)
-	for time.Now().Before(deadline) {
-		cctx, cancel := etcdCallCtx(ctx)
-		ml2, err := cli.MemberList(cctx)
+	observed, err := listScaleMembers(ctx, cli)
+	if err != nil {
+		return r.learnerWait(ctx, q, p)
+	}
+	m := findMemberByID(observed.Members, learnerID)
+	if m == nil {
+		return fmt.Errorf("learner %s disappeared from the member list", member)
+	}
+	promoted := !m.IsLearner
+	if !promoted && m.Name != "" {
+		pctx, cancel := etcdCallCtx(ctx)
+		_, err := cli.MemberPromote(pctx, learnerID)
 		cancel()
-		if err == nil {
-			if m := findMemberByID(ml2.Members, learnerID); m != nil {
-				if !m.IsLearner {
-					r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
-					return nil
+		promoted = err == nil
+		if !promoted {
+			// A failed RPC can still have committed the promotion.
+			if fresh, err := listScaleMembers(ctx, cli); err == nil {
+				m = findMemberByID(fresh.Members, learnerID)
+				if m == nil {
+					return fmt.Errorf("learner %s disappeared from the member list", member)
 				}
-				// The learner catches up from whichever member leads,
-				// wherever it runs: same-plane peers reach each other
-				// pod-to-pod, their certificates naming their pod IPs
-				// (#42, ND12). No leadership is moved here (ADR-0040).
-				if m.Name != "" {
-					pctx, pcancel := etcdCallCtx(ctx)
-					_, err := cli.MemberPromote(pctx, learnerID)
-					pcancel()
-					if err == nil {
-						r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
-						return nil
-					}
-				}
-			} else {
-				return fmt.Errorf("learner %s disappeared from the member list", member)
+				promoted = !m.IsLearner
 			}
 		}
-		time.Sleep(scaleGateInterval)
 	}
-	return fmt.Errorf("learner %s did not join and promote within %s", member, scaleGateTimeout)
+	if promoted {
+		r.record(q, "Normal", "MemberPromoted", fmt.Sprintf("Member %s promoted to voter", member))
+		return nil
+	}
+	return r.learnerWait(ctx, q, p)
+}
+
+func listScaleMembers(ctx context.Context, cli quorumProbe) (*clientv3.MemberListResponse, error) {
+	cctx, cancel := etcdCallCtx(ctx)
+	defer cancel()
+	return cli.MemberList(cctx)
+}
+
+func (r *EtcdClusterReconciler) learnerWait(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster, p *memberPlacement) error {
+	remote, err := r.dataplaneClient(ctx, p.DataPlane)
+	if err != nil {
+		return err
+	}
+	var m memberv1alpha1.Member
+	key := client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}
+	if err := remote.Get(ctx, key, &m); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reading joining Member %s: %w", p.Member, err)
+	}
+	timeout, _ := r.scaleGateCadence()
+	if started := memberGateStarted(q, conditionScaling, m.CreationTimestamp); !started.IsZero() && time.Now().After(started.Add(timeout)) {
+		return fmt.Errorf("learner %s did not join and promote within %s", p.Member, timeout)
+	}
+	return errScaleWaiting
 }
 
 // shrinkMember removes one member: leadership is moved off it first if
@@ -632,29 +710,40 @@ func (r *EtcdClusterReconciler) shrinkMember(ctx context.Context, q *etcdcluster
 		}
 	}
 
-	// Gate: the remaining quorum must be healthy with a leader.
-	deadline := time.Now().Add(scaleGateTimeout)
-	for time.Now().Before(deadline) {
-		cctx, cancel := etcdCallCtx(ctx)
-		ml, err := cli.MemberList(cctx)
-		cancel()
-		if err == nil {
-			drift := classifyMembership(ml.Members, placements)
-			started := true
-			for _, mm := range ml.Members {
-				if mm.Name == "" {
-					started = false
-				}
-			}
-			if drift.learnerCount == 0 && started {
-				if lm, err := leaderOf(ctx, cli); err == nil && lm != nil {
-					return nil
-				}
-			}
-		}
-		time.Sleep(scaleGateInterval)
+	if quorumStabilized(ctx, cli, placements) {
+		return nil
 	}
-	return fmt.Errorf("quorum did not stabilize after removing %s within %s", name, scaleGateTimeout)
+	return errScaleStabilizing
+}
+
+func quorumStabilized(ctx context.Context, cli quorumProbe, placements []memberPlacement) bool {
+	ml, err := listScaleMembers(ctx, cli)
+	if err != nil || classifyMembership(ml.Members, placements).learnerCount != 0 {
+		return false
+	}
+	for _, m := range ml.Members {
+		if m.Name == "" {
+			return false
+		}
+	}
+	leader, err := leaderOf(ctx, cli)
+	return err == nil && leader != nil
+}
+
+func (r *EtcdClusterReconciler) checkScaleStabilization(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, c *metav1.Condition) error {
+
+	if cli, err := r.membershipProbe(ctx, q, placements); err == nil {
+		defer func() { _ = cli.Close() }()
+		if quorumStabilized(ctx, cli, placements) {
+			return nil
+		}
+	}
+	timeout, _ := r.scaleGateCadence()
+	if !c.LastTransitionTime.IsZero() && time.Now().After(c.LastTransitionTime.Add(timeout)) {
+		return fmt.Errorf("quorum did not stabilize after member removal within %s", timeout)
+	}
+	return errScaleStabilizing
 }
 
 // stepSurvivorsOf names the placements that remain for ONE removal step

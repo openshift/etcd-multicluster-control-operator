@@ -529,17 +529,6 @@ type planeClient struct {
 	// Member (the API server always stamps one; the fake does not): the
 	// in-place step's deadline reads it.
 	age time.Duration
-	// deleteLag keeps a deleted Member visible to this many reads before it
-	// is gone, the way its finalizer holds it while the retained data is
-	// released. goneChecks counts the reads that still saw it, and
-	// createdBeforeGone records a Member created while its predecessor was
-	// still visible: together they show a pass awaited the delete and
-	// created the successor inside itself.
-	deleteLag         int
-	lagging           *client.ObjectKey
-	lagLeft           int
-	goneChecks        int
-	createdBeforeGone bool
 	// onCreate runs after a Member is created and settled.
 	onCreate func()
 	// canaryVersion settles a created canary pod as succeeded with this
@@ -588,29 +577,7 @@ func (p *planeClient) Patch(ctx context.Context, obj client.Object, patch client
 	return nil
 }
 
-func (p *planeClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if p.lagging != nil && *p.lagging == key {
-		if p.lagLeft > 0 {
-			p.lagLeft--
-			p.goneChecks++
-			return p.Client.Get(ctx, key, obj, opts...) // still held by its finalizer
-		}
-		victim := &memberv1alpha1.Member{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
-		if err := p.Client.Delete(ctx, victim); err != nil {
-			return err
-		}
-		p.lagging = nil
-	}
-	return p.Client.Get(ctx, key, obj, opts...)
-}
-
 func (p *planeClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if m, ok := obj.(*memberv1alpha1.Member); ok && p.deleteLag > 0 {
-		key := client.ObjectKeyFromObject(m)
-		p.lagging, p.lagLeft = &key, p.deleteLag
-		p.actions = append(p.actions, actDelete)
-		return nil
-	}
 	if pod, ok := obj.(*corev1.Pod); ok {
 		o := client.DeleteOptions{}
 		o.ApplyOptions(opts)
@@ -645,9 +612,6 @@ func (p *planeClient) Create(ctx context.Context, obj client.Object, opts ...cli
 	}
 	if m, ok := obj.(*memberv1alpha1.Member); ok && m.CreationTimestamp.IsZero() {
 		m.CreationTimestamp = metav1.NewTime(time.Now().Add(-p.age))
-	}
-	if _, ok := obj.(*memberv1alpha1.Member); ok && p.lagging != nil {
-		p.createdBeforeGone = true
 	}
 	if err := p.Client.Create(ctx, obj, opts...); err != nil {
 		return err
@@ -1466,29 +1430,40 @@ var _ = Describe("in-place update engine (#42)", func() {
 			untouched(2, 3)
 		})
 
-		It("deletes, awaits the delete and creates the successor inside ONE pass on the fast path (plan §3)", func() {
-			// A pass that ends between the delete and the create is recovered
-			// by the next one from the quorum's in-place intent (#56,
-			// inplace_intent_test.go); the step itself still finishes inside
-			// one pass whenever it can. The plane here keeps the Member visible
-			// for one read after its delete, the way its finalizer holds it.
-			pc := newPlane(1, settleOnImage(newImage), liveMember(1, oldImage, true))
-			pc.deleteLag = 1
+		It("requeues while the predecessor's finalizer still holds it, then creates the successor", func() {
+			pred := liveMember(1, oldImage, true)
+			pred.Finalizers = []string{"test.example.com/retention"}
+			pc := newPlane(1, settleOnImage(newImage), pred)
 			newPlane(2, nil, liveMember(2, oldImage, true))
 			newPlane(3, nil, liveMember(3, oldImage, true))
 			persistApplied(oldImage, oldDelivered)
 
 			_, res, err := runUpdate(healthyProbe(3))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}))
+			Expect(res).To(Equal(ctrl.Result{RequeueAfter: patchDeleteInterval}))
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete}))
+			terminating := memberAt(1)
+			Expect(terminating.UID).To(Equal(uid(1)))
+			Expect(terminating.DeletionTimestamp.IsZero()).To(BeFalse())
+			live := liveQuorum()
+			_, pending, err := parseInPlaceIntent(live)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(BeTrue())
 
-			By("the one pass saw the Member still there after its delete, then gone, then created the successor")
-			Expect(pc.goneChecks).To(Equal(1), "the pass polled the deletion inside itself")
-			Expect(pc.createdBeforeGone).To(BeFalse(), "the successor was created only once the predecessor was gone")
-			Expect(pc.actions).To(Equal(stepActions), "latch, delete, create and refresh in one call")
+			proceed, res, err := r.beforeResolution(ctx, live)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proceed).To(BeFalse())
+			Expect(res.RequeueAfter).To(Equal(patchDeleteInterval))
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete}))
+
+			terminating.Finalizers = nil
+			Expect(pc.Client.Update(ctx, terminating)).To(Succeed())
+			proceed, _, err = r.beforeResolution(ctx, live)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(proceed).To(BeTrue())
+			Expect(pc.actions).To(Equal([]string{actPatch, actDelete, actCreate}))
 			m := memberAt(1)
-			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(1))),
-				"the successor carries the replaced-from the join-wipe checks")
+			Expect(m.Annotations[memberv1alpha1.AnnotationReplacedFrom]).To(Equal(string(uid(1))))
 			Expect(m.UID).NotTo(Equal(uid(1)))
 			Expect(m.Spec.Image).To(Equal(newImage))
 		})
