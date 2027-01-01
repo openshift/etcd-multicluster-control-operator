@@ -118,7 +118,7 @@ func (r *EtcdClusterReconciler) observeHeldQuorum(ctx context.Context, q *etcdcl
 
 	applySnapshotTelemetry(status, snap)
 	q.Status.MemberStatuses = status.MemberStatuses
-	r.reportQuorumVerdict(ctx, q, status, snap, placements)
+	r.reportQuorumVerdict(ctx, q, status, observedQuorumCondition(status, snap, placements))
 
 	switch {
 	case snap.QuorumLost:

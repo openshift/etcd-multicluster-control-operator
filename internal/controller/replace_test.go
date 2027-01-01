@@ -636,6 +636,7 @@ var _ = Describe("replacement update engine (#42)", func() {
 	})
 
 	It("stops the roll and holds the applied state back when the successor's gate can never pass", func() {
+		r.updateGateTimeout = time.Hour
 		for i := 1; i <= 3; i++ {
 			pc := newRollPlane(i, true, rollMemberCR(pred(i), i, repOldImage, true))
 			pc.settle = settleOn(repOldImage) // the successor never comes up on the target image
@@ -648,7 +649,21 @@ var _ = Describe("replacement update engine (#42)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
 
-		_, _, err = runPass(probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11)))
+		overlap := probe(3, predRaft(1, 1), predRaft(2, 2), predRaft(3, 3), succRaft(1, 11))
+		_, res, err := runPass(overlap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(r.updateGateInterval))
+		Expect(updating().Reason).To(Equal(reasonReplacing))
+		Expect(updating().Message).To(ContainSubstring("waiting for member " + succ(1)))
+		Expect(liveQuorum().Status.Placement.Current).To(Equal(current))
+		Expect(memberNamesOnPlane(1)).To(ConsistOf(pred(1), succ(1)))
+
+		q = liveQuorum()
+		wait := meta.FindStatusCondition(q.Status.Conditions, conditionUpdating)
+		wait.LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * r.updateGateTimeout))
+		Expect(k8sClient.Status().Update(ctx, q)).To(Succeed())
+
+		_, _, err = runPass(overlap)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("health gate failed for " + succ(1)))
 

@@ -24,9 +24,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -192,16 +195,150 @@ func etcdCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, 5*time.Second)
 }
 
+type voterClientBackend interface {
+	quorumProbe
+	leaderMover
+	Defragment(ctx context.Context, endpoint string) (*clientv3.DefragmentResponse, error)
+	SetEndpoints(...string)
+}
+
+// voterSafeClient is per-pass and should not be shared across goroutines.
+// It retries voter-only RPCs after removing confirmed learners. Status and
+// Defragment still dial the explicit endpoint supplied by the caller.
+type voterSafeClient struct {
+	voterClientBackend
+	mu        sync.Mutex
+	endpoints []string
+}
+
+var (
+	_ quorumProbe       = (*voterSafeClient)(nil)
+	_ maintenanceDriver = (*voterSafeClient)(nil)
+	_ endpointPinner    = (*voterSafeClient)(nil)
+)
+
+func (c *voterSafeClient) Endpoints() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.endpoints)
+}
+
+func (c *voterSafeClient) SetEndpoints(endpoints ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.endpoints = slices.Clone(endpoints)
+	c.voterClientBackend.SetEndpoints(c.endpoints...)
+}
+
+func isLearnerUnsupportedErr(err error) bool {
+	return err != nil && (errors.Is(err, rpctypes.ErrGRPCNotSupportedForLearner) ||
+		strings.Contains(err.Error(), "rpc not supported for learner"))
+}
+
+func withVoterRetry[T any](ctx context.Context, c *voterSafeClient, call func() (T, error)) (T, error) {
+	// Keep endpoint selection, discovery and retry together so a concurrent
+	// endpoint update cannot invalidate a pin or replace the discovered voters.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resp, err := call()
+	if len(c.endpoints) <= 1 || !isLearnerUnsupportedErr(err) {
+		return resp, err
+	}
+	learners := make([]bool, len(c.endpoints))
+	var probes sync.WaitGroup
+	for i, ep := range c.endpoints {
+		probes.Go(func() {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			st, statusErr := c.Status(probeCtx, ep)
+			learners[i] = statusErr == nil && st != nil && st.IsLearner
+		})
+	}
+	probes.Wait()
+	remaining := make([]string, 0, len(c.endpoints))
+	for i, ep := range c.endpoints {
+		if !learners[i] {
+			remaining = append(remaining, ep)
+		}
+	}
+	if len(remaining) == 0 || len(remaining) == len(c.endpoints) {
+		return resp, err
+	}
+	c.voterClientBackend.SetEndpoints(remaining...)
+	c.endpoints = remaining
+	// etcd rejects an unsupported learner RPC before it reaches Raft.
+	return call()
+}
+
+func (c *voterSafeClient) MemberList(ctx context.Context, opts ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberListResponse, error) {
+		return c.voterClientBackend.MemberList(ctx, opts...)
+	})
+}
+
+func (c *voterSafeClient) MemberAdd(ctx context.Context, peerAddrs []string) (*clientv3.MemberAddResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberAddResponse, error) {
+		return c.voterClientBackend.MemberAdd(ctx, peerAddrs)
+	})
+}
+
+func (c *voterSafeClient) MemberAddAsLearner(ctx context.Context, peerAddrs []string) (*clientv3.MemberAddResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberAddResponse, error) {
+		return c.voterClientBackend.MemberAddAsLearner(ctx, peerAddrs)
+	})
+}
+
+func (c *voterSafeClient) MemberPromote(ctx context.Context, id uint64) (*clientv3.MemberPromoteResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberPromoteResponse, error) {
+		return c.voterClientBackend.MemberPromote(ctx, id)
+	})
+}
+
+func (c *voterSafeClient) MemberRemove(ctx context.Context, id uint64) (*clientv3.MemberRemoveResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberRemoveResponse, error) {
+		return c.voterClientBackend.MemberRemove(ctx, id)
+	})
+}
+
+func (c *voterSafeClient) MemberUpdate(ctx context.Context, id uint64, peerAddrs []string) (*clientv3.MemberUpdateResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MemberUpdateResponse, error) {
+		return c.voterClientBackend.MemberUpdate(ctx, id, peerAddrs)
+	})
+}
+
+func (c *voterSafeClient) MoveLeader(ctx context.Context, transfereeID uint64) (*clientv3.MoveLeaderResponse, error) {
+	return withVoterRetry(ctx, c, func() (*clientv3.MoveLeaderResponse, error) {
+		return c.voterClientBackend.MoveLeader(ctx, transfereeID)
+	})
+}
+
 // quorumClient builds a clientv3 connection to the quorum using the
-// consumer client certificate, pinned to this pass's endpoints
-// (passEndpoints). The persisted status.endpoints are output only — for
+// consumer client certificate, preferring current members' endpoints
+// resolved in this pass. The persisted status.endpoints are output only — for
 // consumers and the VIP watch: a pass that has re-resolved its
 // placements never dials the previous pass's view of them, which an
 // in-place roll (every NodePort moved) or a failed gate (status not
 // persisted) leaves naming dead ports.
 func (r *EtcdClusterReconciler) quorumClient(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	placements []memberPlacement) (*clientv3.Client, error) {
-	return r.quorumClientFor(ctx, q, passEndpoints(placements))
+	placements []memberPlacement) (*voterSafeClient, error) {
+	return r.quorumClientFor(ctx, q, voterPassEndpoints(q, placements))
+}
+
+// voterPassEndpoints prefers settled members already in current, since a
+// new placement in target may still be joining as a learner.
+func voterPassEndpoints(q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) []string {
+	if names := currentMemberNames(q); len(names) > 0 {
+		current := make([]memberPlacement, 0, len(names))
+		for _, p := range placements {
+			if slices.Contains(names, p.Member) {
+				current = append(current, p)
+			}
+		}
+		if endpoints := passEndpoints(current); len(endpoints) > 0 {
+			return endpoints
+		}
+	}
+	return passEndpoints(placements)
 }
 
 // passEndpoints is the one definition of "the endpoints of this pass":
@@ -244,11 +381,10 @@ func placementEndpoints(placements []memberPlacement) []string {
 	return eps
 }
 
-// quorumClientFor builds a clientv3 connection pinned to the given
-// endpoints — callers with fresh placement data pass those; stale
-// status endpoints can include members that no longer exist.
+// quorumClientFor starts with the given endpoints and narrows multi-endpoint
+// clients to responsive voters after a learner rejects a voter-only RPC.
 func (r *EtcdClusterReconciler) quorumClientFor(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	endpoints []string) (*clientv3.Client, error) {
+	endpoints []string) (*voterSafeClient, error) {
 
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: q.Namespace, Name: clientSecretName(q.Name)}, secret); err != nil {
@@ -265,7 +401,8 @@ func (r *EtcdClusterReconciler) quorumClientFor(ctx context.Context, q *etcdclus
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no member endpoints")
 	}
-	return clientv3.New(clientv3.Config{
+	endpoints = slices.Clone(endpoints)
+	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   endpoints,
 		DialTimeout: 5 * time.Second,
 		TLS: &tls.Config{
@@ -274,6 +411,10 @@ func (r *EtcdClusterReconciler) quorumClientFor(ctx context.Context, q *etcdclus
 			MinVersion:   tls.VersionTLS12,
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &voterSafeClient{voterClientBackend: cli, endpoints: endpoints}, nil
 }
 
 // probeHealth connects to every member endpoint with the quorum client

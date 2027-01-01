@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -33,7 +35,11 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 	"github.com/openshift/etcd-multicluster-control-operator/internal/awsnlb"
@@ -502,5 +508,246 @@ func TestConcurrencyDataplaneCacheSamePlaneMiss(t *testing.T) {
 	cache.mu.Unlock()
 	if cached.client != first.client {
 		t.Fatal("cache does not hold the client returned to both callers")
+	}
+}
+
+// TestConcurrencyLearnerGates fills controller-runtime's eight workers with
+// stalled promotions before queuing a healthy quorum. The fake RPC barrier
+// makes the overlap deterministic. All eight learners remain unpromoted.
+func TestConcurrencyLearnerGates(t *testing.T) {
+	entered := make(chan string, gateWorkers)
+	release := make(chan struct{})
+	var hubObjects, planeObjects []client.Object
+	placements := map[string][]memberPlacement{}
+	probes := map[string]*nonblockingProbe{}
+	quorums := make([]*etcdclusterv1alpha1.EtcdCluster, 0, gateWorkers+1)
+	for i := range gateWorkers + 1 {
+		name, size := healthyGateQuorum, int32(1)
+		waiting := i < gateWorkers
+		if waiting {
+			name, size = fmt.Sprintf("gate-wait-%d", i), 3
+		}
+		q := gateTestQuorum(name, size)
+		quorums = append(quorums, q)
+		hubObjects = append(hubObjects, q)
+		probe := &nonblockingProbe{leader: 1}
+		probes[name] = probe
+		for j := 1; j <= int(size); j++ {
+			p, m, raft := gateTestMember(q, j)
+			placements[name] = append(placements[name], p)
+			planeObjects = append(planeObjects, m)
+			if j < 3 {
+				probe.members = append(probe.members, raft)
+			}
+			if j == 2 {
+				raft.IsLearner = true
+				hubObjects = append(hubObjects, gateTestSecrets(q, m.Name)...)
+			}
+		}
+		if waiting {
+			probe.promoteErr = errors.New("learner is still catching up")
+			probe.promoting = gateRPCBarrier(name, entered, release)
+		}
+	}
+	r, _ := newGateTestReconciler(t, hubObjects, planeObjects)
+	r.scaleGateInterval = time.Minute
+	r.buildMembershipProbe = func(_ context.Context, q *etcdclusterv1alpha1.EtcdCluster, _ []memberPlacement) (quorumProbe, error) {
+		return probes[q.Name], nil
+	}
+	r.buildQuorumProbe = func(_ context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+		return probes[q.Name], nil
+	}
+	runConcurrencyGates(t, r, "learner", quorums, entered, release, r.scaleGateInterval,
+		func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (reconcile.Result, error) {
+			ps := placements[q.Name]
+			handled, res, changed, err := r.reconcileMembershipPhase(ctx, q, ps)
+			if err != nil || handled {
+				return res, err
+			}
+			health := r.observeHealth(ctx, q, ps)
+			return r.reconcilePostHealth(ctx, q, ps, &health, false, false, changed)
+		})
+	for _, q := range quorums[:gateWorkers] {
+		var live etcdclusterv1alpha1.EtcdCluster
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(q), &live); err != nil {
+			t.Fatal(err)
+		}
+		probe := probes[q.Name]
+		if !meta.IsStatusConditionTrue(live.Status.Conditions, conditionScaling) ||
+			probe.promotes != 1 || probe.adds != 0 || !probe.members[1].IsLearner {
+			t.Fatalf("%s did not stay at its learner gate: conditions=%+v probe=%+v", q.Name, live.Status.Conditions, probe)
+		}
+	}
+}
+
+// TestConcurrencyReplacementGates queues a healthy quorum while every worker
+// is observing an unmet replacement health gate.
+func TestConcurrencyReplacementGates(t *testing.T) {
+	entered := make(chan string, gateWorkers)
+	release := make(chan struct{})
+	hubObjects := make([]client.Object, 0, gateWorkers+1)
+	planeObjects := make([]client.Object, 0, gateWorkers+1)
+	placements := map[string][]memberPlacement{}
+	probes := map[string]*nonblockingProbe{}
+	quorums := make([]*etcdclusterv1alpha1.EtcdCluster, 0, gateWorkers+1)
+	for i := range gateWorkers + 1 {
+		name := healthyGateQuorum
+		if i < gateWorkers {
+			name = fmt.Sprintf("replace-wait-%d", i)
+		}
+		q := gateTestQuorum(name, 1)
+		p, m, raft := gateTestMember(q, 1)
+		quorums = append(quorums, q)
+		hubObjects = append(hubObjects, q)
+		planeObjects = append(planeObjects, m)
+		placements[name] = []memberPlacement{p}
+		probe := &nonblockingProbe{fakeCluster: fakeCluster{members: []*etcdserverpb.Member{raft}}, leader: raft.ID}
+		if i < gateWorkers {
+			probe.leader = 0
+			probe.observingStatus = gateRPCBarrier(name, entered, release)
+		}
+		probes[name] = probe
+	}
+	r, _ := newGateTestReconciler(t, hubObjects, planeObjects)
+	r.updateGateInterval = time.Minute
+	r.buildQuorumProbe = func(_ context.Context, q *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+		return probes[q.Name], nil
+	}
+	runConcurrencyGates(t, r, "replacement", quorums, entered, release, r.updateGateInterval,
+		func(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (reconcile.Result, error) {
+			ps := placements[q.Name]
+			if q.Name == healthyGateQuorum {
+				health := r.observeHealth(ctx, q, ps)
+				return r.reconcilePostHealth(ctx, q, ps, &health, false, false, false)
+			}
+			done, err := r.rollReplaceOn(ctx, q, probes[q.Name], ps, q.Status.DeepCopy())
+			if done || err == nil {
+				return reconcile.Result{}, fmt.Errorf("replacement gate passed without a leader: done=%t, err=%v", done, err)
+			}
+			if delay := r.reportReplacementWait(ctx, q, err); delay > 0 {
+				return reconcile.Result{RequeueAfter: delay}, nil
+			}
+			return reconcile.Result{}, err
+		})
+	for _, q := range quorums[:gateWorkers] {
+		requireGateCondition(t, r, q, conditionUpdating, reasonReplacing, replacementWaitPrefix(placements[q.Name][0].Member))
+		if got := probes[q.Name].lists; got != 3 {
+			t.Errorf("%s made %d member listings, want 3 for one replacement gate observation", q.Name, got)
+		}
+	}
+}
+
+const (
+	gateWorkers       = 8
+	healthyGateQuorum = "gate-healthy"
+)
+
+func gateRPCBarrier(name string, entered chan<- string, release <-chan struct{}) func(context.Context) {
+	return func(ctx context.Context) {
+		select {
+		case entered <- name:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+}
+
+func runConcurrencyGates(t *testing.T, r *EtcdClusterReconciler, gate string, quorums []*etcdclusterv1alpha1.EtcdCluster,
+	entered <-chan string, release chan struct{}, interval time.Duration,
+	step func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (reconcile.Result, error)) {
+
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r.MaxConcurrentReconciles = gateWorkers
+
+	type completion struct {
+		name string
+		res  reconcile.Result
+		err  error
+	}
+	completed := make(chan completion, len(quorums))
+	options := r.controllerOptions()
+	options.SkipNameValidation = new(true)
+	options.RecoverPanic = new(false)
+	options.Reconciler = reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		var q etcdclusterv1alpha1.EtcdCluster
+		err := r.Get(ctx, req.NamespacedName, &q)
+		var res reconcile.Result
+		if err == nil {
+			res, err = step(ctx, &q)
+		}
+		completed <- completion{name: req.Name, res: res, err: err}
+		return res, err
+	})
+	ctrl, err := crcontroller.NewUnmanaged("concurrency-"+gate+"-gates", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan event.GenericEvent, len(quorums))
+	if err := ctrl.Watch(source.Channel(events, &handler.EnqueueRequestForObject{})); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- ctrl.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Error("controller did not shut down")
+		}
+	}()
+
+	for _, q := range quorums[:gateWorkers] {
+		events <- event.GenericEvent{Object: q}
+	}
+	started := map[string]bool{}
+	for range gateWorkers {
+		select {
+		case name := <-entered:
+			if started[name] {
+				t.Fatalf("%s reached its %s gate twice before all workers entered", name, gate)
+			}
+			started[name] = true
+		case got := <-completed:
+			t.Fatalf("pass returned before all workers reached the %s gate: %+v", gate, got)
+		case <-ctx.Done():
+			t.Fatalf("only %d workers reached their %s gate", len(started), gate)
+		}
+	}
+	healthy := quorums[gateWorkers]
+	events <- event.GenericEvent{Object: healthy}
+	close(release)
+
+	finished := map[string]bool{}
+	for range quorums {
+		select {
+		case got := <-completed:
+			finished[got.name] = true
+			want := interval
+			if got.name == healthy.Name {
+				want = requeueSteady
+			}
+			if got.err != nil || got.res.RequeueAfter != want {
+				t.Fatalf("%s: got %+v (err=%v), want requeue after %s", got.name, got.res, got.err, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("passes finished before the %s requeue: %v", gate, finished)
+		}
+	}
+	var live etcdclusterv1alpha1.EtcdCluster
+	if err := r.Get(ctx, client.ObjectKeyFromObject(healthy), &live); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(live.Status.Conditions, conditionQuorumHealthy) {
+		t.Fatalf("healthy quorum failed to converge: %+v", live.Status.Conditions)
 	}
 }

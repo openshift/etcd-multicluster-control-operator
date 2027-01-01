@@ -733,7 +733,11 @@ func jsonPointerEscape(token string) string {
 // where leaving it to the projection would recreate it as a plain shell
 // that does not keep that data.
 func (r *EtcdClusterReconciler) recoverInPlaceIntent(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster) (bool, error) {
-	return r.recoverInPlaceIntentReporting(ctx, q, new(bool))
+	requeue, err := r.recoverInPlaceIntentReporting(ctx, q, new(bool))
+	if errors.Is(err, errInPlaceDeleteWaiting) {
+		return true, nil
+	}
+	return requeue, err
 }
 
 // recoverInPlaceIntentReporting is recoverInPlaceIntent that also reports,
@@ -846,7 +850,7 @@ func (r *EtcdClusterReconciler) recoverInPlaceIntentReporting(ctx context.Contex
 	// read is never destroyed by a step that judged the object it read.
 	if !live.DeletionTimestamp.IsZero() {
 		log.V(1).Info("Waiting for the in-place predecessor's finalizer to release its retained data")
-		return true, nil
+		return false, r.inPlaceDeleteWait(&live)
 	}
 	// The holds run in order, before the one destructive write: a pending
 	// drift restart (#68) first — the predecessor keeps serving, nothing is
@@ -854,8 +858,8 @@ func (r *EtcdClusterReconciler) recoverInPlaceIntentReporting(ctx context.Contex
 	// proven and released — then a pinned rollback's fresh evidence (#15),
 	// gathered only once no restart stands; the delete itself is fenced to
 	// the predecessor's UID.
-	if driftRestartPending(q) {
-		log.Info("Held the in-place predecessor's deletion behind a pending drift restart")
+	if held, reason := workflowDisruptionHeld(q); held {
+		log.Info("Held the in-place predecessor's deletion", "reason", reason)
 		return false, nil
 	}
 	// A pinned rollback's NEW delete waits for fresh evidence (#15).
@@ -897,6 +901,11 @@ func (r *EtcdClusterReconciler) recreateInPlaceSuccessor(ctx context.Context, q 
 			r.record(q, "Warning", reasonRollbackUnproven, msg)
 			setCondition(ctx, r, q, conditionUpdating, metav1.ConditionFalse, reasonRollbackUnproven, msg)
 			return true, nil
+		}
+	}
+	if r.afterInPlaceDelete != nil {
+		if err := r.afterInPlaceDelete(ctx, intent.Member); err != nil {
+			return false, err
 		}
 	}
 	successor := successorMemberFromIntent(intent)

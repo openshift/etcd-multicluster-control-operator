@@ -20,11 +20,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	etcdclusterv1alpha1 "github.com/openshift/etcd-multicluster-control-operator/api/v1alpha1"
 )
@@ -34,6 +41,302 @@ var healthEps = []string{
 	"https://10.80.0.1:2379",
 	"https://10.80.0.2:2379",
 	"https://10.80.0.3:2379",
+}
+
+type voterBackendFake struct {
+	voterClientBackend
+	endpoints    []string
+	statuses     map[string]*clientv3.StatusResponse
+	learnerErr   error
+	voterErr     error
+	rpcCalls     []string
+	setCalls     int
+	statusMu     sync.Mutex
+	statusCalls  []string
+	statusProbe  func(context.Context, string) (*clientv3.StatusResponse, error)
+	defragTarget string
+}
+
+func newVoterClientFake(endpoints []string) (*voterSafeClient, *voterBackendFake) {
+	backend := &voterBackendFake{
+		endpoints: slices.Clone(endpoints),
+		statuses: map[string]*clientv3.StatusResponse{
+			healthEps[0]: {IsLearner: true},
+			healthEps[1]: {},
+			healthEps[2]: {},
+		},
+		learnerErr: rpctypes.ErrGRPCNotSupportedForLearner,
+	}
+	return &voterSafeClient{voterClientBackend: backend, endpoints: slices.Clone(endpoints)}, backend
+}
+
+func (f *voterBackendFake) voterRPCError(method string) error {
+	f.rpcCalls = append(f.rpcCalls, method)
+	for _, ep := range f.endpoints {
+		if st := f.statuses[ep]; st != nil && st.IsLearner {
+			return f.learnerErr
+		}
+	}
+	return f.voterErr
+}
+
+func (f *voterBackendFake) MemberList(ctx context.Context, _ ...clientv3.OpOption) (*clientv3.MemberListResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &clientv3.MemberListResponse{}, f.voterRPCError("MemberList")
+}
+
+func (f *voterBackendFake) MemberAdd(context.Context, []string) (*clientv3.MemberAddResponse, error) {
+	return &clientv3.MemberAddResponse{}, f.voterRPCError("MemberAdd")
+}
+
+func (f *voterBackendFake) MemberAddAsLearner(context.Context, []string) (*clientv3.MemberAddResponse, error) {
+	return &clientv3.MemberAddResponse{}, f.voterRPCError("MemberAddAsLearner")
+}
+
+func (f *voterBackendFake) MemberPromote(context.Context, uint64) (*clientv3.MemberPromoteResponse, error) {
+	return &clientv3.MemberPromoteResponse{}, f.voterRPCError("MemberPromote")
+}
+
+func (f *voterBackendFake) MemberRemove(context.Context, uint64) (*clientv3.MemberRemoveResponse, error) {
+	return &clientv3.MemberRemoveResponse{}, f.voterRPCError("MemberRemove")
+}
+
+func (f *voterBackendFake) MemberUpdate(context.Context, uint64, []string) (*clientv3.MemberUpdateResponse, error) {
+	return &clientv3.MemberUpdateResponse{}, f.voterRPCError("MemberUpdate")
+}
+
+func (f *voterBackendFake) MoveLeader(context.Context, uint64) (*clientv3.MoveLeaderResponse, error) {
+	return &clientv3.MoveLeaderResponse{}, f.voterRPCError("MoveLeader")
+}
+
+func (f *voterBackendFake) Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+	f.statusMu.Lock()
+	f.statusCalls = append(f.statusCalls, endpoint)
+	f.statusMu.Unlock()
+	if f.statusProbe != nil {
+		return f.statusProbe(ctx, endpoint)
+	}
+	if st, ok := f.statuses[endpoint]; ok {
+		return st, nil
+	}
+	return nil, errors.New("endpoint unavailable")
+}
+
+func (f *voterBackendFake) Defragment(_ context.Context, endpoint string) (*clientv3.DefragmentResponse, error) {
+	f.defragTarget = endpoint
+	return &clientv3.DefragmentResponse{}, nil
+}
+
+func (f *voterBackendFake) SetEndpoints(endpoints ...string) {
+	f.setCalls++
+	f.endpoints = endpoints
+}
+
+func TestVoterSafeClientRetriesAgainstVoters(t *testing.T) {
+	peerURLs := []string{"https://10.80.0.4:2380"}
+	for _, tt := range []struct {
+		name string
+		call func(context.Context, *voterSafeClient) error
+	}{
+		{"MemberList", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberList(ctx)
+			return err
+		}},
+		{"MemberAdd", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberAdd(ctx, peerURLs)
+			return err
+		}},
+		{"MemberAddAsLearner", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberAddAsLearner(ctx, peerURLs)
+			return err
+		}},
+		{"MemberPromote", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberPromote(ctx, 1)
+			return err
+		}},
+		{"MemberRemove", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberRemove(ctx, 1)
+			return err
+		}},
+		{"MemberUpdate", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MemberUpdate(ctx, 1, peerURLs)
+			return err
+		}},
+		{"MoveLeader", func(ctx context.Context, c *voterSafeClient) error {
+			_, err := c.MoveLeader(ctx, 2)
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli, backend := newVoterClientFake(healthEps)
+			if err := tt.call(t.Context(), cli); err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(backend.statusCalls)
+			if !slices.Equal(backend.statusCalls, healthEps) || backend.setCalls != 1 || !slices.Equal(backend.rpcCalls, []string{tt.name, tt.name}) {
+				t.Fatalf("probed %v, reconfigured %d times, called %v", backend.statusCalls, backend.setCalls, backend.rpcCalls)
+			}
+			if got := cli.Endpoints(); !slices.Equal(got, healthEps[1:]) {
+				t.Fatalf("endpoints = %v, want %v", got, healthEps[1:])
+			}
+			learner := healthEps[0]
+			if st, err := cli.Status(t.Context(), learner); err != nil || st == nil || !st.IsLearner {
+				t.Fatalf("explicit learner status = %v, %v", st, err)
+			}
+			if _, err := cli.Defragment(t.Context(), learner); err != nil || backend.defragTarget != learner {
+				t.Fatalf("defragment targeted %q, want %q, error %v", backend.defragTarget, learner, err)
+			}
+		})
+	}
+}
+
+func TestVoterSafeClientKeepsStalledVoter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		learner, stalled, reachable := healthEps[0], healthEps[1], healthEps[2]
+		cli, backend := newVoterClientFake([]string{stalled, learner, reachable})
+		stalledStarted := make(chan struct{})
+		stalledDone := make(chan struct{})
+		backend.statusProbe = func(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+			switch endpoint {
+			case stalled:
+				close(stalledStarted)
+				<-ctx.Done()
+				close(stalledDone)
+				return nil, ctx.Err()
+			case learner:
+				<-stalledStarted
+				select {
+				case <-stalledDone:
+					t.Error("learner probe ran after stalled voter's deadline")
+				default:
+				}
+			}
+			return backend.statuses[endpoint], nil
+		}
+		ctx, cancel := etcdCallCtx(t.Context())
+		defer cancel()
+		start := time.Now()
+		if _, err := cli.MemberList(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("retry completed after %s, want within 2s", elapsed)
+		}
+		if want := []string{stalled, reachable}; backend.setCalls != 1 || !slices.Equal(backend.endpoints, want) || len(backend.rpcCalls) != 2 {
+			t.Fatalf("set endpoints to %v (%d updates), called %v, want %v and one retry", backend.endpoints, backend.setCalls, backend.rpcCalls, want)
+		}
+	})
+}
+
+func TestVoterSafeClientPinsSingleEndpoint(t *testing.T) {
+	for _, name := range []string{"initial pin", "leadership pin"} {
+		t.Run(name, func(t *testing.T) {
+			learner := healthEps[:1]
+			cli, backend := newVoterClientFake(learner)
+			if name == "leadership pin" {
+				cli, backend = newVoterClientFake(healthEps)
+				pin := slices.Clone(learner)
+				cli.SetEndpoints(pin...)
+				pin[0] = healthEps[1]
+				cli.Endpoints()[0] = healthEps[1]
+			}
+			setCalls := backend.setCalls
+			if _, err := cli.MemberList(t.Context()); err != rpctypes.ErrGRPCNotSupportedForLearner {
+				t.Fatalf("MemberList error = %v, want original learner rejection", err)
+			}
+			if len(backend.statusCalls) != 0 || backend.setCalls != setCalls || len(backend.rpcCalls) != 1 {
+				t.Fatalf("probed %v, reconfigured %d times during RPC, called %v",
+					backend.statusCalls, backend.setCalls-setCalls, backend.rpcCalls)
+			}
+		})
+	}
+}
+
+func TestVoterSafeClientSkipsRetryWithoutUsableFilter(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		statuses map[string]*clientv3.StatusResponse
+	}{
+		{"no confirmed learners", map[string]*clientv3.StatusResponse{healthEps[0]: nil, healthEps[1]: {}}},
+		{"all learners", map[string]*clientv3.StatusResponse{
+			healthEps[0]: {IsLearner: true}, healthEps[1]: {IsLearner: true}, healthEps[2]: {IsLearner: true},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli, backend := newVoterClientFake(healthEps)
+			backend.statuses = tt.statuses
+			backend.learnerErr = fmt.Errorf("listing through learner: %w", rpctypes.ErrGRPCNotSupportedForLearner)
+			backend.voterErr = backend.learnerErr
+			if _, err := cli.MemberList(t.Context()); err != backend.learnerErr {
+				t.Fatalf("MemberList error = %v, want %v", err, backend.learnerErr)
+			}
+			slices.Sort(backend.statusCalls)
+			if !slices.Equal(backend.statusCalls, healthEps) || backend.setCalls != 0 || len(backend.rpcCalls) != 1 {
+				t.Fatalf("probed %v, reconfigured %d times, called %v", backend.statusCalls, backend.setCalls, backend.rpcCalls)
+			}
+		})
+	}
+}
+
+func TestVoterSafeClientRetriesOnlyOnce(t *testing.T) {
+	cli, backend := newVoterClientFake(healthEps)
+	backend.learnerErr = grpcstatus.Error(codes.Unavailable, "etcdserver: rpc not supported for learner")
+	backend.voterErr = fmt.Errorf("retry: %w", backend.learnerErr)
+	if _, err := cli.MemberList(t.Context()); err != backend.voterErr {
+		t.Fatalf("MemberList error = %v, want retry error %v", err, backend.voterErr)
+	}
+	slices.Sort(backend.statusCalls)
+	if !slices.Equal(backend.statusCalls, healthEps) || backend.setCalls != 1 || len(backend.rpcCalls) != 2 {
+		t.Fatalf("probed %v, reconfigured %d times, called %v", backend.statusCalls, backend.setCalls, backend.rpcCalls)
+	}
+}
+
+func TestVoterSafeClientConcurrency(t *testing.T) {
+	cli, backend := newVoterClientFake(healthEps)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := cli.MemberList(t.Context()); err != nil {
+				t.Error(err)
+			}
+			if got := cli.Endpoints(); !slices.Equal(got, healthEps[1:]) {
+				t.Errorf("endpoints = %v, want %v", got, healthEps[1:])
+			}
+		})
+	}
+	wg.Wait()
+	slices.Sort(backend.statusCalls)
+	if backend.setCalls != 1 || !slices.Equal(backend.statusCalls, healthEps) {
+		t.Fatalf("probed %v, reconfigured %d times", backend.statusCalls, backend.setCalls)
+	}
+}
+
+func TestVoterPassEndpoints(t *testing.T) {
+	joining := placement(fixtureDP1, "10.0.0.1", 31001, 32001)
+	voter := placement(fixtureDP2, "10.0.0.2", 31002, 32002)
+	missing := placement(fixtureDP3, "", 31003, 32003)
+	retiring := placement("dp4", "10.0.0.4", 31004, 32004)
+	retiring.Retiring = true
+	placements := []memberPlacement{joining, voter, missing, retiring}
+	q := &etcdclusterv1alpha1.EtcdCluster{}
+	q.Status.Placement.Current = []etcdclusterv1alpha1.PlacementMember{
+		{Name: voter.DataPlane, Member: voter.Member},
+		{Name: missing.DataPlane, Member: missing.Member},
+		{Name: retiring.DataPlane, Member: retiring.Member},
+	}
+	if got := voterPassEndpoints(q, placements); !slices.Equal(got, []string{memberEndpoint(voter)}) {
+		t.Errorf("during the join, got %v, want only %s", got, memberEndpoint(voter))
+	}
+	q.Status.Placement.Current = q.Status.Placement.Current[1:]
+	if got := voterPassEndpoints(q, placements); !slices.Equal(got, passEndpoints(placements)) {
+		t.Errorf("with no usable current member, got %v, want %v", got, passEndpoints(placements))
+	}
+	q.Status.Placement.Current = nil
+	if got := voterPassEndpoints(q, placements); !slices.Equal(got, passEndpoints(placements)) {
+		t.Errorf("during bootstrap, got %v, want %v", got, passEndpoints(placements))
+	}
 }
 
 // movedPortURL is the stale client URL of voter 1's moved NodePort: the

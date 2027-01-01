@@ -1337,7 +1337,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 			}
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeueSteady}))
@@ -1398,7 +1398,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}),
@@ -1438,7 +1438,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err = r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			_, _, err = r.reconcileMembershipPhase(ctx, q, ps)
+			_, _, _, err = r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			var shell memberv1alpha1.Member
 			Expect(spare.Get(ctx, client.ObjectKey{Namespace: nsName, Name: member(4)}, &shell)).To(Succeed(),
@@ -1484,7 +1484,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			_, _, err = r.reconcileMembershipPhase(ctx, q, ps)
+			_, _, _, err = r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(plane(4)), "the refusal names the destination")
 			Expect(fc.added).To(BeEmpty(), "no learner is admitted onto a refused spare")
@@ -1561,7 +1561,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}),
@@ -1594,7 +1594,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err = r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			_, _, err = r.reconcileMembershipPhase(ctx, q, ps)
+			_, _, _, err = r.reconcileMembershipPhase(ctx, q, ps)
 			// The removal proceeds; the successor's join then runs its own
 			// learner flow against the proven destination.
 			Expect(err).NotTo(HaveOccurred())
@@ -1649,7 +1649,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 			By("the stray's answer never proves the quorum the removal leaves")
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res.RequeueAfter).To(BeNumerically(">", 0), "the held removal requeues through the backoff")
@@ -1669,7 +1669,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 			r.membershipBackoff.reset(clusterKey(q))
 			ps, err = r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, _, err = r.reconcileMembershipPhase(ctx, q, ps)
+			handled, _, _, err = r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeFalse(), "the membership converged")
 			Expect(g.removed).To(Equal([]uint64{1, 9, 2}),
@@ -1733,7 +1733,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 			By("the normal destination preflight holds the pass first: nothing is removed")
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeuePKI}), "the pass waits for the destination probe")
@@ -1758,7 +1758,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err = r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, res, err = r.reconcileMembershipPhase(ctx, q, ps)
+			handled, res, _, err = r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeTrue())
 			Expect(res.RequeueAfter).To(BeNumerically(">", 0), "the held removal requeues through the backoff")
@@ -1809,7 +1809,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 
 			ps, err := r.resolvePlacements(ctx, q)
 			Expect(err).NotTo(HaveOccurred())
-			handled, _, err := r.reconcileMembershipPhase(ctx, q, ps)
+			handled, _, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(handled).To(BeFalse(), "the membership converged")
 			// Step one needs a majority of the two seats it leaves — both
@@ -2763,7 +2763,7 @@ var _ = Describe("quorum tuning (#15)", func() {
 				}
 				ps, err := r.resolvePlacements(ctx, q)
 				Expect(err).NotTo(HaveOccurred())
-				handled, res, err := r.reconcileMembershipPhase(ctx, q, ps)
+				handled, res, _, err := r.reconcileMembershipPhase(ctx, q, ps)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(handled).To(BeTrue())
 				Expect(res).To(Equal(ctrl.Result{RequeueAfter: requeueSteady}))

@@ -1911,9 +1911,10 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		}
 		ps, err := r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
-		health := r.observeAndProbeHealth(ctx, q, ps)
-		Expect(health.handled).To(BeTrue())
-		Expect(health.result.RequeueAfter).To(Equal(requeuePKI))
+		health := r.observeHealth(ctx, q, ps)
+		res, err = r.reconcilePostHealth(ctx, q, ps, &health, false, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeuePKI))
 		after := liveCluster(driftQuorum)
 		drifting := meta.FindStatusCondition(after.Status.Conditions, conditionDriftRolling)
 		Expect(drifting).NotTo(BeNil())
@@ -1932,13 +1933,53 @@ var _ = Describe("coordinated drift roll (#48)", func() {
 		q = liveCluster(driftQuorum)
 		ps, err = r.resolvePlacements(ctx, q)
 		Expect(err).NotTo(HaveOccurred())
-		health = r.observeAndProbeHealth(ctx, q, ps)
-		Expect(health.handled).To(BeTrue())
+		health = r.observeHealth(ctx, q, ps)
+		res, err = r.reconcilePostHealth(ctx, q, ps, &health, false, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeueSteady))
 		after = liveCluster(driftQuorum)
 		qh = meta.FindStatusCondition(after.Status.Conditions, conditionQuorumHealthy)
 		Expect(qh).NotTo(BeNil())
 		Expect(qh.Status).To(Equal(metav1.ConditionFalse), "a lost majority is an established loss")
 		Expect(qh.Reason).To(Equal("QuorumLost"))
+	})
+
+	It("reports an unhealthy quorum during pending drift when all Members are ready", func() {
+		threeStalePlanes(driftQuorum)
+
+		_, _, err := runDrift(driftQuorum, driftProbe(driftQuorum, 2))
+		Expect(err).NotTo(HaveOccurred())
+		_, pending := driftIntentOf(driftQuorum)
+		Expect(pending).To(BeTrue())
+		live := liveCluster(driftQuorum)
+		meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+			Type: conditionQuorumHealthy, Status: metav1.ConditionTrue, Reason: testHealthHealthy,
+			Message: "The previous pass observed a healthy quorum",
+		})
+		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
+		memberBack(driftQuorum, 1, false)
+
+		r.buildQuorumProbe = func(context.Context, *etcdclusterv1alpha1.EtcdCluster) (quorumProbe, error) {
+			return driftProbeServing(driftQuorum, 2, 2, 3), nil
+		}
+		q := liveCluster(driftQuorum)
+		ps, err := r.resolvePlacements(ctx, q)
+		Expect(err).NotTo(HaveOccurred())
+		health := r.observeHealth(ctx, q, ps)
+		Expect(health.allReady).To(BeTrue())
+		Expect(health.snap.Healthy).To(BeFalse())
+		Expect(health.snap.HasLeader).To(BeTrue())
+
+		res, err := r.reconcilePostHealth(ctx, q, ps, &health, false, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(requeuePKI))
+		after := liveCluster(driftQuorum)
+		qh := meta.FindStatusCondition(after.Status.Conditions, conditionQuorumHealthy)
+		Expect(qh).NotTo(BeNil())
+		Expect(qh.Status).To(Equal(metav1.ConditionFalse))
+		Expect(qh.Reason).To(Equal("Unhealthy"))
+		_, pending = driftIntentOf(driftQuorum)
+		Expect(pending).To(BeTrue())
 	})
 
 	It("lands the template through the member operator's pod recreation, never fighting it", func() {

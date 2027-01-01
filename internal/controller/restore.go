@@ -221,25 +221,6 @@ func (r *EtcdClusterReconciler) projectRestore(ctx context.Context, q *etcdclust
 	return memberv1alpha1.MemberRestore{SecretName: restoreSecretName}, nil
 }
 
-// finishSnapshotRestore completes a pending restore on the pass whose
-// health gate the restored founding member cleared, and reports whether
-// the quorum should requeue immediately toward spec.members: the next pass
-// earns the founder's applied state (restoreFounderOnly keeps the quorum at
-// its founder until then), and the growth itself is the ordinary placement
-// and learner flows' — one plane admitted per pass. A quorum without a
-// pending restore passes straight through.
-func (r *EtcdClusterReconciler) finishSnapshotRestore(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster, placements []memberPlacement) (bool, error) {
-
-	if !restorePending(q) {
-		return false, nil
-	}
-	if err := r.completeSnapshotRestore(ctx, q, placements); err != nil {
-		return false, err
-	}
-	return q.Spec.Members > 1, nil
-}
-
 // reportRestoreInProgress marks the restore pending while it runs: every
 // pass that ends before the founding member reports healthy with a leader
 // carries SnapshotRestored=False/Restoring, so the state is visible from

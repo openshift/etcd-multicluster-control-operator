@@ -936,7 +936,7 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 		return ctrl.Result{RequeueAfter: requeuePKI}, nil
 	}
 	if pending {
-		resolved, err := r.resolveDriftRestart(ctx, q, intent, set)
+		resolved, err := r.resolveDriftRestart(ctx, q, intent, set, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1054,6 +1054,32 @@ func (r *EtcdClusterReconciler) reconcileDrift(ctx context.Context, q *etcdclust
 	// the template it renders, and the restarted etcd rejoins on its
 	// retained data.
 	return r.restartDriftMember(ctx, q, choice, members[choice.Member], c, set)
+}
+
+// reportSettledDrift withdraws a standing drift verdict after observation on
+// a pass that cannot start another disruption.
+func (r *EtcdClusterReconciler) reportSettledDrift(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
+	placements []memberPlacement, status *etcdclusterv1alpha1.EtcdClusterStatus) {
+
+	if meta.FindStatusCondition(q.Status.Conditions, conditionDriftRolling) == nil {
+		return
+	}
+	for _, p := range settledPlacements(placements) {
+		remote, err := r.dataplaneClient(ctx, p.DataPlane)
+		if err != nil {
+			return
+		}
+		var qm memberv1alpha1.Member
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: r.fleetNamespace(ctx, q), Name: p.Member}, &qm); err != nil {
+			return
+		}
+		if podTemplateStale(&qm) {
+			return
+		}
+	}
+	setCondition(ctx, r, q, conditionDriftRolling, metav1.ConditionFalse, "Completed",
+		"Every member runs the pod template its data plane renders")
+	mirrorCondition(q, status, conditionDriftRolling)
 }
 
 // restartDriftMember dispatches the one restart the pass chose (#68).
@@ -1281,7 +1307,7 @@ func (r *EtcdClusterReconciler) retryCommittedDelete(ctx context.Context, remote
 // The errors that still end the pass are the ones about a write: the CAS
 // on the record, and a retried delete whose outcome is unknown.
 func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcdclusterv1alpha1.EtcdCluster,
-	intent *driftIntent, set func(metav1.ConditionStatus, string, string)) (bool, error) {
+	intent *driftIntent, set func(metav1.ConditionStatus, string, string), allowRetry bool) (bool, error) {
 
 	hold := func(why string) bool {
 		set(metav1.ConditionTrue, reasonDriftRolling, fmt.Sprintf(
@@ -1333,6 +1359,9 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 	case original && pod.UID == types.UID(intent.PodUID) && !pod.DeletionTimestamp.IsZero():
 		return hold("the original pod is still terminating"), nil
 	case original && pod.UID == types.UID(intent.PodUID):
+		if !allowRetry {
+			return false, nil
+		}
 		// The committed delete never landed: the retry passes the same
 		// disruption precondition as the first attempt — identity and
 		// owner, the recorded cluster and seat, a majority that survives
@@ -1436,7 +1465,7 @@ func (r *EtcdClusterReconciler) resolveDriftRestart(ctx context.Context, q *etcd
 // holds with a clear reason — it is never discarded as implicit consent
 // to proceed.
 func (r *EtcdClusterReconciler) resolvePendingDriftRestart(ctx context.Context,
-	q *etcdclusterv1alpha1.EtcdCluster) error {
+	q *etcdclusterv1alpha1.EtcdCluster, allowRetry bool) error {
 
 	intent, pending, err := parseDriftIntent(q)
 	if !pending {
@@ -1452,7 +1481,7 @@ func (r *EtcdClusterReconciler) resolvePendingDriftRestart(ctx context.Context,
 	set := func(conditionStatus metav1.ConditionStatus, reason, message string) {
 		setCondition(ctx, r, q, conditionDriftRolling, conditionStatus, reason, message)
 	}
-	_, err = r.resolveDriftRestart(ctx, q, intent, set)
+	_, err = r.resolveDriftRestart(ctx, q, intent, set, allowRetry)
 	return err
 }
 

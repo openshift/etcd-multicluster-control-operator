@@ -939,7 +939,8 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 		if err := r.rememberMembers(ctx, q, ps); err != nil {
 			return nil, ctrl.Result{}, err
 		}
-		if handled, res, err := r.reconcileMembershipPhase(ctx, q, ps); handled {
+		handled, res, changed, err := r.reconcileMembershipPhase(ctx, q, ps)
+		if handled {
 			return nil, res, err
 		}
 		ready, err := r.projectMembers(ctx, q, ps, "")
@@ -950,26 +951,9 @@ var _ = Describe("same-plane automatic replacement lifecycle (#24, OD-2)", func(
 			return nil, ctrl.Result{RequeueAfter: requeuePKI}, nil
 		}
 
-		// The same extracted phase Reconcile runs: observation, the health
-		// gate, the #21 floor, the #24 response, and the degraded-gate
-		// successor drive.
-		health := r.observeAndProbeHealth(ctx, q, ps)
-		if health.handled {
-			return &health.status, health.result, nil
-		}
-		status, snap := health.status, health.snap
-
-		res, err := r.reconcileUpdate(ctx, q, ps, &status)
-		if err != nil {
-			return &status, res, err
-		}
-		if res.RequeueAfter > 0 {
-			return &status, res, nil
-		}
-		q.Status = status
-		setCondition(ctx, r, q, conditionQuorumHealthy, metav1.ConditionTrue, "Healthy",
-			fmt.Sprintf("Quorum of %d members healthy with leader", snap.MemberCount))
-		return &status, ctrl.Result{RequeueAfter: requeueSteady}, nil
+		health := r.observeHealth(ctx, q, ps)
+		res, err = r.reconcilePostHealth(ctx, q, ps, &health, false, false, changed)
+		return &health.status, res, err
 	}
 
 	BeforeEach(func() {
