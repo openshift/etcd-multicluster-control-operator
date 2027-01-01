@@ -1,5 +1,7 @@
 # control — management-cluster operator
 
+<img align="right" width="112" alt="etcd-multicluster-control-operator icon" src="config/assets/etcd-multicluster-control-operator-icon.png">
+
 The `EtcdCluster` operator. It runs on the management cluster, owns the
 desired state of a multi-cluster etcd quorum, and drives member clusters
 (data planes) to realize it.
