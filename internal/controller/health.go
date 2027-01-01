@@ -202,9 +202,9 @@ type voterClientBackend interface {
 	SetEndpoints(...string)
 }
 
-// voterSafeClient retries a voter-only RPC after filtering endpoints that
-// could not identify themselves as voters. Status and Defragment still
-// dial the explicit endpoint supplied by the caller.
+// voterSafeClient is per-pass and should not be shared across goroutines.
+// It retries voter-only RPCs after removing confirmed learners. Status and
+// Defragment still dial the explicit endpoint supplied by the caller.
 type voterSafeClient struct {
 	voterClientBackend
 	mu        sync.Mutex
@@ -244,20 +244,28 @@ func withVoterRetry[T any](ctx context.Context, c *voterSafeClient, call func() 
 	if len(c.endpoints) <= 1 || !isLearnerUnsupportedErr(err) {
 		return resp, err
 	}
-	voters := make([]string, 0, len(c.endpoints))
-	for _, ep := range c.endpoints {
-		sctx, cancel := etcdCallCtx(ctx)
-		st, statusErr := c.Status(sctx, ep)
-		cancel()
-		if statusErr == nil && st != nil && !st.IsLearner {
-			voters = append(voters, ep)
+	learners := make([]bool, len(c.endpoints))
+	var probes sync.WaitGroup
+	for i, ep := range c.endpoints {
+		probes.Go(func() {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			st, statusErr := c.Status(probeCtx, ep)
+			learners[i] = statusErr == nil && st != nil && st.IsLearner
+		})
+	}
+	probes.Wait()
+	remaining := make([]string, 0, len(c.endpoints))
+	for i, ep := range c.endpoints {
+		if !learners[i] {
+			remaining = append(remaining, ep)
 		}
 	}
-	if len(voters) == 0 {
+	if len(remaining) == 0 || len(remaining) == len(c.endpoints) {
 		return resp, err
 	}
-	c.voterClientBackend.SetEndpoints(voters...)
-	c.endpoints = voters
+	c.voterClientBackend.SetEndpoints(remaining...)
+	c.endpoints = remaining
 	// etcd rejects an unsupported learner RPC before it reaches Raft.
 	return call()
 }
