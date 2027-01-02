@@ -14,7 +14,7 @@ require (
 	github.com/aws/smithy-go v1.27.3
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.39.0
-	github.com/openshift/etcd-multicluster-member-operator v0.0.0-20261230143755-89ddf0b61b48
+	github.com/openshift/etcd-multicluster-member-operator v0.1.0
 	github.com/prometheus/client_golang v1.24.0
 	github.com/prometheus/client_model v0.6.2
 	go.etcd.io/etcd/api/v3 v3.7.0
