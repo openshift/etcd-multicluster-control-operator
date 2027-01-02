@@ -166,9 +166,13 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
 
 VERSION ?= 0.1.0
-BUNDLE_IMG ?= ghcr.io/openshift/etcd-multicluster-control-operator-bundle:v$(VERSION)
+BUNDLE_IMG ?= registry.example.com/your-org/etcd-multicluster-control-operator-bundle:v$(VERSION)
 BUNDLE_DIR ?= dist/bundle
 REPLACES_CSV ?=
+
+.PHONY: release-notes
+release-notes: ## Generate release notes (requires RELEASE_TAG=vX.Y.Z).
+	python3 hack/generate-release-notes.py --tag "$(RELEASE_TAG)" --out dist/release-notes.md
 
 .PHONY: bundle
 bundle: manifests ## Generate SDK-free registry+v1 OLM bundle (requires IMG=<repo>@sha256:...).
