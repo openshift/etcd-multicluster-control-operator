@@ -25,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,47 +131,79 @@ func main() {
 	flag.BoolVar(&requireFIPS, "require-fips", true,
 		"Refuse to start unless Go's FIPS 140-3 mode is active. FIPS is the "+
 			"build baseline (ADR-0033); set false only for a deliberate non-FIPS run.")
-	flag.StringVar(&watchNamespace, "watch-namespace", "",
+	// Resolve numeric flag defaults from environment variables before
+	// registering flags so OLM Subscription.spec.config.env configures the
+	// operator cleanly while explicit CLI flags still take precedence.
+	// Malformed numeric env vars fail closed at startup rather than
+	// silently reverting to defaults.
+	defaultMaxPool, err := envIntOrDefault("AWS_NLB_MAX_POOL", endpointalloc.DefaultMaxPool)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defaultMaxConcurrent, err := envIntOrDefault("MAX_CONCURRENT_RECONCILES", controller.DefaultMaxConcurrentReconciles)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defaultPlaneQPS, err := envFloatOrDefault("DATAPLANE_QPS", controller.DefaultPlaneQPS)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defaultPlaneBurst, err := envIntOrDefault("DATAPLANE_BURST", controller.DefaultPlaneBurst)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	flag.StringVar(&watchNamespace, "watch-namespace", envOrDefault("WATCH_NAMESPACE", ""),
 		"Restrict the controller cache to one namespace (empty watches all). "+
-			"Multiple hubs on one management cluster use this to own disjoint quorums.")
-	flag.StringVar(&awsRegion, "aws-region", "",
+			"Multiple hubs on one management cluster use this to own disjoint quorums. "+
+			"Defaults to WATCH_NAMESPACE.")
+	flag.StringVar(&awsRegion, "aws-region", envOrDefault("AWS_REGION", ""),
 		"AWS region of the operator-owned NLB pool, and the default region for "+
 			"Dataplanes using spec.sts when their own region is empty. Setting the "+
 			"--aws-nlb-* flags together enables the aws-nlb endpoint provider; quorums "+
-			"selecting it without these flags report ProviderNotConfigured.")
-	flag.StringVar(&awsSTSRoleARN, "aws-sts-role-arn", "",
+			"selecting it without these flags report ProviderNotConfigured. "+
+			"Defaults to AWS_REGION.")
+	flag.StringVar(&awsSTSRoleARN, "aws-sts-role-arn", envOrDefault("AWS_STS_ROLE_ARN", ""),
 		"Full IAM role ARN the operator assumes for Dataplanes using spec.sts when "+
 			"their own spec.sts.roleARN is empty. A Dataplane's roleARN overrides this "+
-			"flag for that plane. No bare role names are resolved.")
-	flag.StringVar(&awsNLBName, "aws-nlb-name", "",
+			"flag for that plane. No bare role names are resolved. Defaults to AWS_STS_ROLE_ARN.")
+	flag.StringVar(&awsNLBName, "aws-nlb-name", envOrDefault("AWS_NLB_NAME", ""),
 		"Base name of the operator-owned NLB pool (at most 29 characters, conventionally <fleet>-vip): "+
-			"pool member i is <base>-<i>, for example eqo-vip-0, eqo-vip-1.")
-	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", "",
-		"VPC ID the NLB pool lives in — a member VPC, never only the management cluster's (ADR-0010).")
-	flag.StringVar(&awsNLBSubnets, "aws-nlb-subnets", "",
-		"Comma-separated private subnet IDs each pool NLB is placed across.")
-	flag.StringVar(&awsNLBAssumeRoleARN, "aws-nlb-assume-role-arn", "",
+			"pool member i is <base>-<i>, for example eqo-vip-0, eqo-vip-1. Defaults to AWS_NLB_NAME.")
+	flag.StringVar(&awsNLBVPCID, "aws-nlb-vpc-id", envOrDefault("AWS_NLB_VPC_ID", ""),
+		"VPC ID the NLB pool lives in — a member VPC, never only the management cluster's (ADR-0010). "+
+			"Defaults to AWS_NLB_VPC_ID.")
+	flag.StringVar(&awsNLBSubnets, "aws-nlb-subnets", envOrDefault("AWS_NLB_SUBNETS", ""),
+		"Comma-separated private subnet IDs each pool NLB is placed across. Defaults to AWS_NLB_SUBNETS.")
+	flag.StringVar(&awsNLBAssumeRoleARN, "aws-nlb-assume-role-arn", envOrDefault("AWS_NLB_ASSUME_ROLE_ARN", ""),
 		"IAM role ARN to assume for pool NLB operations when the NLBs live in a "+
 			"different AWS account than the management cluster. Empty keeps the default "+
-			"credential chain (IRSA, environment or shared profile).")
-	flag.StringVar(&awsNLBExternalID, "aws-nlb-external-id", "",
+			"credential chain (IRSA, environment or shared profile). Defaults to AWS_NLB_ASSUME_ROLE_ARN.")
+	flag.StringVar(&awsNLBExternalID, "aws-nlb-external-id", envOrDefault("AWS_NLB_EXTERNAL_ID", ""),
 		"External ID the assumed role's trust policy requires. Ignored unless "+
-			"--aws-nlb-assume-role-arn is set.")
-	flag.StringVar(&endpointPortRange, "endpoint-port-range", endpointalloc.DefaultPortRange,
+			"--aws-nlb-assume-role-arn is set. Defaults to AWS_NLB_EXTERNAL_ID.")
+	flag.StringVar(&endpointPortRange, "endpoint-port-range",
+		envOrDefault("ENDPOINT_PORT_RANGE", endpointalloc.DefaultPortRange),
 		"Inclusive first-last range every quorum's client port is assigned from, for both endpoint "+
 			"providers. With aws-nlb the range is the listener-port set of each pool NLB, so its size "+
 			"must be at most 50 (the NLB listener quota); with external it is the port set of the "+
-			"declared VIP host.")
-	flag.IntVar(&awsNLBMaxPool, "aws-nlb-max-pool", endpointalloc.DefaultMaxPool,
+			"declared VIP host. Defaults to ENDPOINT_PORT_RANGE.")
+	flag.IntVar(&awsNLBMaxPool, "aws-nlb-max-pool", defaultMaxPool,
 		"Most NLBs the aws-nlb pool may grow to (1-50). A quorum that finds every port of every pool "+
-			"NLB taken reports EndpointReady=False/PoolExhausted.")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
-		"EtcdClusters reconciled at once. Each quorum still reconciles on one worker at a time.")
-	flag.Float64Var(&dataplaneQPS, "dataplane-qps", controller.DefaultPlaneQPS,
+			"NLB taken reports EndpointReady=False/PoolExhausted. Defaults to AWS_NLB_MAX_POOL.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", defaultMaxConcurrent,
+		"EtcdClusters reconciled at once. Each quorum still reconciles on one worker at a time. "+
+			"Defaults to MAX_CONCURRENT_RECONCILES.")
+	flag.Float64Var(&dataplaneQPS, "dataplane-qps", defaultPlaneQPS,
 		"Sustained requests per second of each data-plane Kubernetes client, for both the kubeconfig "+
-			"and the STS profile. The client-go default is 5.")
-	flag.IntVar(&dataplaneBurst, "dataplane-burst", controller.DefaultPlaneBurst,
-		"Request burst of each data-plane Kubernetes client. The client-go default is 10.")
+			"and the STS profile. The client-go default is 5. Defaults to DATAPLANE_QPS.")
+	flag.IntVar(&dataplaneBurst, "dataplane-burst", defaultPlaneBurst,
+		"Request burst of each data-plane Kubernetes client. The client-go default is 10. "+
+			"Defaults to DATAPLANE_BURST.")
 	flag.DurationVar(&gapDebounce, "dataplane-gap-debounce", controller.DefaultGapDebounce,
 		"How long a Dataplane that was Ready keeps its Ready condition while an operational "+
 			"probe fails (#59): the Available condition is immediate, but a plane losing Ready is a "+
@@ -178,10 +211,12 @@ func main() {
 	flag.DurationVar(&zonePendingThreshold, "dataplane-zone-pending-threshold", controller.DefaultZonePendingThreshold,
 		"How long a member pod on a data plane may stay Pending with PodScheduled=False before its "+
 			"availability zone reports Impaired and new placements skip it (#59).")
-	flag.StringVar(&autoReplaceMode, "auto-replace-mode", etcdclusterv1alpha1.AutoReplaceEnabled,
+	flag.StringVar(&autoReplaceMode, "auto-replace-mode",
+		envOrDefault("AUTO_REPLACE_MODE", etcdclusterv1alpha1.AutoReplaceEnabled),
 		"Fleet default for how the operator responds to a sustained single-member failure (#24): "+
 			"Enabled replaces the member automatically, SuggestOnly only reports a recommendation, "+
-			"Disabled turns the response off. An EtcdCluster's spec.autoReplace overrides it per quorum.")
+			"Disabled turns the response off. An EtcdCluster's spec.autoReplace overrides it per quorum. "+
+			"Defaults to AUTO_REPLACE_MODE.")
 	flag.DurationVar(&autoReplaceHostPathDebounce, "auto-replace-hostpath-debounce",
 		controller.DefaultAutoReplaceHostPathDebounce,
 		"How long a failed hostPath member (its node gone or NotReady, #24) must stay failed before a "+
@@ -533,6 +568,44 @@ func cacheOptions(namespace string) cache.Options {
 		return cache.Options{}
 	}
 	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
+}
+
+// envOrDefault returns the trimmed environment variable value when non-empty,
+// or fallback otherwise. Used so OLM Subscription.spec.config.env configures
+// the operator on ROSA HCP without overriding explicit CLI flags.
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// envIntOrDefault parses a non-empty integer environment variable, failing
+// closed on invalid syntax rather than silently reverting to fallback.
+func envIntOrDefault(key string, fallback int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, v, err)
+	}
+	return n, nil
+}
+
+// envFloatOrDefault parses a non-empty float64 environment variable, failing
+// closed on invalid syntax rather than silently reverting to fallback.
+func envFloatOrDefault(key string, fallback float64) (float64, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, v, err)
+	}
+	return f, nil
 }
 
 // requireDataplaneSTSSettings fails startup when an existing Dataplane uses

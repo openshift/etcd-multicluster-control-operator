@@ -75,11 +75,15 @@ const (
 
 	// memberOperatorName and the fleet-standard object names of the
 	// data-plane member operator the probes read (#59). The RBAC grants
-	// for these reads live in the data planes' control role.
-	memberOperatorName           = "etcd-multicluster-member-operator"
-	memberOperatorNamespace      = memberOperatorName
-	memberOperatorDeployment     = memberOperatorName + "-controller-manager"
-	memberOperatorWebhookService = memberOperatorName + "-webhook-service"
+	// for these reads live in the data planes' control role. Under Classic
+	// OLM webhookdefinitions, OLM names the generated webhook Service
+	// <deployment>-service instead of <operator>-webhook-service, so the
+	// probe accepts either.
+	memberOperatorName              = "etcd-multicluster-member-operator"
+	memberOperatorNamespace         = memberOperatorName
+	memberOperatorDeployment        = memberOperatorName + "-controller-manager"
+	memberOperatorWebhookService    = memberOperatorName + "-webhook-service"
+	memberOperatorOLMWebhookService = memberOperatorDeployment + "-service"
 
 	// endpointSliceServiceLabel names the Service an EndpointSlice belongs
 	// to; the webhook probe selects the member operator's webhook slices by
@@ -418,22 +422,25 @@ func (r *DataplaneReconciler) probeOperationalHealth(ctx context.Context,
 			"deployment %s/%s on %s has no ready replicas", memberOperatorNamespace, memberOperatorDeployment, dp.Name)}
 	}
 
-	var slices discoveryv1.EndpointSliceList
-	if err := remote.List(cctx, &slices, client.InNamespace(memberOperatorNamespace),
-		client.MatchingLabels{endpointSliceServiceLabel: memberOperatorWebhookService}); err != nil {
-		return &planeProbeFailure{reason: reasonWebhookDown, message: fmt.Sprintf(
-			"listing EndpointSlices of service %s/%s on %s: %v",
-			memberOperatorNamespace, memberOperatorWebhookService, dp.Name, err)}
-	}
-	for i := range slices.Items {
-		for _, ep := range slices.Items[i].Endpoints {
-			if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
-				return nil
+	for _, svcName := range []string{memberOperatorWebhookService, memberOperatorOLMWebhookService} {
+		var slices discoveryv1.EndpointSliceList
+		if err := remote.List(cctx, &slices, client.InNamespace(memberOperatorNamespace),
+			client.MatchingLabels{endpointSliceServiceLabel: svcName}); err != nil {
+			return &planeProbeFailure{reason: reasonWebhookDown, message: fmt.Sprintf(
+				"listing EndpointSlices of service %s/%s on %s: %v",
+				memberOperatorNamespace, svcName, dp.Name, err)}
+		}
+		for i := range slices.Items {
+			for _, ep := range slices.Items[i].Endpoints {
+				if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
+					return nil
+				}
 			}
 		}
 	}
 	return &planeProbeFailure{reason: reasonWebhookDown, message: fmt.Sprintf(
-		"service %s/%s on %s has no ready endpoint", memberOperatorNamespace, memberOperatorWebhookService, dp.Name)}
+		"service %s/%s (or %s) on %s has no ready endpoint",
+		memberOperatorNamespace, memberOperatorWebhookService, memberOperatorOLMWebhookService, dp.Name)}
 }
 
 // probeZoneHealth observes each reconciled zone's scheduling health (#59,

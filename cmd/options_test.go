@@ -205,3 +205,43 @@ func TestAvailabilityOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvDefaults(t *testing.T) {
+	t.Run("unset returns fallback", func(t *testing.T) {
+		if got := envOrDefault("TEST_EQO_UNSET_STR", "fallback"); got != "fallback" {
+			t.Fatalf("envOrDefault = %q, want fallback", got)
+		}
+		if got, err := envIntOrDefault("TEST_EQO_UNSET_INT", 42); err != nil || got != 42 {
+			t.Fatalf("envIntOrDefault = (%d, %v), want (42, nil)", got, err)
+		}
+		if got, err := envFloatOrDefault("TEST_EQO_UNSET_FLOAT", 12.5); err != nil || got != 12.5 {
+			t.Fatalf("envFloatOrDefault = (%v, %v), want (12.5, nil)", got, err)
+		}
+	})
+	t.Run("set trims whitespace and parses", func(t *testing.T) {
+		t.Setenv("TEST_EQO_STR", " us-east-2 ")
+		t.Setenv("TEST_EQO_INT", " 16 ")
+		t.Setenv("TEST_EQO_FLOAT", " 75.5 ")
+		if got := envOrDefault("TEST_EQO_STR", "fallback"); got != "us-east-2" {
+			t.Fatalf("envOrDefault = %q, want us-east-2", got)
+		}
+		if got, err := envIntOrDefault("TEST_EQO_INT", 42); err != nil || got != 16 {
+			t.Fatalf("envIntOrDefault = (%d, %v), want (16, nil)", got, err)
+		}
+		if got, err := envFloatOrDefault("TEST_EQO_FLOAT", 12.5); err != nil || got != 75.5 {
+			t.Fatalf("envFloatOrDefault = (%v, %v), want (75.5, nil)", got, err)
+		}
+	})
+	t.Run("malformed numeric env fails closed", func(t *testing.T) {
+		t.Setenv("TEST_EQO_BAD_INT", "eight")
+		t.Setenv("TEST_EQO_BAD_FLOAT", "fast")
+		if _, err := envIntOrDefault("TEST_EQO_BAD_INT", 8); err == nil ||
+			!strings.Contains(err.Error(), "TEST_EQO_BAD_INT") {
+			t.Fatalf("envIntOrDefault(bad) = %v, want error naming TEST_EQO_BAD_INT", err)
+		}
+		if _, err := envFloatOrDefault("TEST_EQO_BAD_FLOAT", 50); err == nil ||
+			!strings.Contains(err.Error(), "TEST_EQO_BAD_FLOAT") {
+			t.Fatalf("envFloatOrDefault(bad) = %v, want error naming TEST_EQO_BAD_FLOAT", err)
+		}
+	})
+}

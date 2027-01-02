@@ -1,0 +1,48 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "14:30"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      kubernetes-and-controller-runtime:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+      aws-sdk:
+        patterns:
+          - "github.com/aws/*"
+      etcd:
+        patterns:
+          - "go.etcd.io/*"
+      testing:
+        patterns:
+          - "github.com/onsi/*"
+      other-go-deps:
+        patterns:
+          - "*"
+    ignore:
+      # Keep k8s.io/* on the same minor series supported by sigs.k8s.io/controller-runtime.
+      # Bump k8s.io/* minor deliberately alongside controller-runtime minor upgrades.
+      - dependency-name: "k8s.io/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # Keep go.etcd.io/* minor upgrades deliberate alongside operand validation.
+      - dependency-name: "go.etcd.io/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "14:30"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      container-bases:
+        patterns:
+          - "*"

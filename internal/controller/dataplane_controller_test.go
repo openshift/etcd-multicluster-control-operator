@@ -1525,5 +1525,41 @@ var _ = Describe("Dataplane operational availability probes (#59)", func() {
 			Expect(zoneAvailability()).To(Equal(map[string]string{zoneAName: "", zoneBName: ""}),
 				"an unreachable plane carries no zone verdict to guess from")
 		})
+
+		It("accepts OLM's generated member webhook Service name during operational probing", func() {
+			newProbeDP()
+			one := int32(1)
+			ready := true
+			olmObjects := []client.Object{
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Namespace: memberOperatorNamespace, Name: memberOperatorDeployment},
+					Spec:       appsv1.DeploymentSpec{Replicas: &one},
+					Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+				},
+				&discoveryv1.EndpointSlice{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: memberOperatorNamespace, Name: memberOperatorOLMWebhookService + "-xyz",
+						Labels: map[string]string{endpointSliceServiceLabel: memberOperatorOLMWebhookService},
+					},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Endpoints:   []discoveryv1.Endpoint{{Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+			}
+			cache := newDataplaneCache(testAWSRegion, "")
+			plane := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(olmObjects...).Build()
+			cache.buildSTS = (&fakeSTSBuilder{client: plane, endpoint: "https://eqo-" + probeDPName}).build
+			r := &DataplaneReconciler{
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				dataplane: cache,
+			}
+			operate(r)
+			var got etcdclusterv1alpha1.Dataplane
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: probeDPName}, &got)).To(Succeed())
+			avail := meta.FindStatusCondition(got.Status.Conditions, etcdclusterv1alpha1.ConditionDataplaneAvailable)
+			Expect(avail).NotTo(BeNil())
+			Expect(avail.Status).To(Equal(metav1.ConditionTrue))
+			Expect(avail.Reason).To(Equal(reasonOperational))
+		})
 	})
 })
